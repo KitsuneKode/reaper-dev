@@ -1,5 +1,5 @@
 //! Quick-Annotate: a native Liquid Glass window that marks up one screenshot and hands it
-//! back flattened at full resolution, without starting the web Studio.
+//! back at full resolution, with editable marks above a redacted image.
 
 use crate::bridge_client::{runtime_dir, BridgeClient};
 use crate::glass::{self, GlassTheme, Rgba};
@@ -19,6 +19,10 @@ use gtk4::{
     EventControllerScrollFlags, EventSequenceState, GestureClick, GestureDrag, Label, Orientation,
     Overlay, Popover, PositionType, PropagationPhase, Revealer, RevealerTransitionType, TextView,
     WindowHandle, WrapMode,
+};
+use reaper_core::project::{
+    load_project, save_project_cas_with, AnnotationItem, AnnotationPoint, ReaperProject, SaveError,
+    ScreenshotProject,
 };
 use std::cell::{Cell, RefCell};
 use std::f64::consts::TAU;
@@ -1494,9 +1498,18 @@ fn draw_step(
 /// Burns redactions into a copy of the pixels, draws every vector mark on top at 1:1, then
 /// crops. Nothing is downsampled.
 pub fn flatten(img: &Image, snap: &Snapshot) -> Result<cairo::ImageSurface> {
-    let data = img.redacted(&snap.redactions());
-    let full = img.surface_from(data)?;
-    {
+    render_pixels(img, snap, true)
+}
+
+fn crop_pixels(img: &Image, snap: &Snapshot) -> [i32; 4] {
+    snap.crop
+        .and_then(|crop| crop.pixels(img.width, img.height))
+        .unwrap_or([0, 0, img.width, img.height])
+}
+
+fn render_pixels(img: &Image, snap: &Snapshot, with_marks: bool) -> Result<cairo::ImageSurface> {
+    let full = img.surface_from(img.redacted(&snap.redactions()))?;
+    if with_marks {
         let cr = cairo::Context::new(&full)?;
         let unit = unit_for(img.width, img.height);
         for mark in &snap.marks {
@@ -1504,9 +1517,7 @@ pub fn flatten(img: &Image, snap: &Snapshot) -> Result<cairo::ImageSurface> {
         }
     }
     full.flush();
-    let Some([x, y, w, h]) = snap.crop.and_then(|c| c.pixels(img.width, img.height)) else {
-        return Ok(full);
-    };
+    let [x, y, w, h] = crop_pixels(img, snap);
     if [x, y, w, h] == [0, 0, img.width, img.height] {
         return Ok(full);
     }
@@ -1519,6 +1530,137 @@ pub fn flatten(img: &Image, snap: &Snapshot) -> Result<cairo::ImageSurface> {
     }
     out.flush();
     Ok(out)
+}
+
+fn editable_annotations(snap: &Snapshot, [ox, oy, w, h]: [i32; 4]) -> Vec<AnnotationItem> {
+    let norm = |(x, y): (f64, f64)| AnnotationPoint {
+        x: (x - f64::from(ox)) / f64::from(w),
+        y: (y - f64::from(oy)) / f64::from(h),
+    };
+    let channel = |v: f64| (v * 255.0).round() as u8;
+    snap.marks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, mark)| {
+            let mut item = AnnotationItem {
+                id: format!("qa-{index}"),
+                kind: String::new(),
+                x1: 0.0,
+                y1: 0.0,
+                x2: 0.0,
+                y2: 0.0,
+                color: format!(
+                    "#{:02X}{:02X}{:02X}",
+                    channel(mark.color.r),
+                    channel(mark.color.g),
+                    channel(mark.color.b)
+                ),
+                stroke_width: match mark.size {
+                    Size::Small => 3.0,
+                    Size::Medium => 4.0,
+                    Size::Large => 6.0,
+                },
+                text: None,
+                step_number: None,
+                points: None,
+                redact_style: None,
+                font: None,
+                pill: None,
+            };
+            let area = |a: Area| (a.corner(0), a.corner(3));
+            let (kind, (a, b)) = match &mark.shape {
+                Shape::Redact { .. } => return None,
+                Shape::Arrow { from, to } => ("arrow", (*from, *to)),
+                Shape::Rect(a) => ("rect", area(*a)),
+                Shape::Ellipse(a) => ("ellipse", area(*a)),
+                Shape::Highlight(a) => ("highlight", area(*a)),
+                Shape::Pen(points) => {
+                    item.points = Some(points.iter().copied().map(norm).collect());
+                    ("pen", area(Area::bbox(points)?))
+                }
+                Shape::Step { at, n } => {
+                    item.step_number = Some(*n);
+                    ("step", (*at, *at))
+                }
+                Shape::Text {
+                    at,
+                    text,
+                    font,
+                    pill,
+                } => {
+                    item.text = Some(text.clone());
+                    item.font = Some(
+                        match font {
+                            TextFont::Sans => "sans",
+                            TextFont::Display => "display",
+                            TextFont::Mono => "mono",
+                        }
+                        .into(),
+                    );
+                    item.pill = Some(*pill);
+                    ("text", (*at, *at))
+                }
+            };
+            let (a, b) = (norm(a), norm(b));
+            item.kind = kind.into();
+            (item.x1, item.y1, item.x2, item.y2) = (a.x, a.y, b.x, b.y);
+            Some(item)
+        })
+        .collect()
+}
+
+fn load_mark(item: &AnnotationItem, (w, h): (i32, i32)) -> Option<Mark> {
+    let px = |x, y| (x * f64::from(w), y * f64::from(h));
+    let a = px(item.x1, item.y1);
+    let b = px(item.x2, item.y2);
+    let bounds = Area::between(a, b);
+    let shape = match item.kind.as_str() {
+        "arrow" => Shape::Arrow { from: a, to: b },
+        "rect" => Shape::Rect(bounds),
+        "ellipse" => Shape::Ellipse(bounds),
+        "highlight" => Shape::Highlight(bounds),
+        "pen" => Shape::Pen(
+            item.points
+                .as_ref()?
+                .iter()
+                .map(|point| px(point.x, point.y))
+                .collect(),
+        ),
+        "step" => Shape::Step {
+            at: a,
+            n: item.step_number.unwrap_or(1),
+        },
+        "text" => Shape::Text {
+            at: a,
+            text: item.text.clone().unwrap_or_default(),
+            font: match item.font.as_deref() {
+                Some("mono") => TextFont::Mono,
+                Some("display") => TextFont::Display,
+                _ => TextFont::Sans,
+            },
+            pill: item.pill.unwrap_or(true),
+        },
+        "blur" => Shape::Redact {
+            area: bounds,
+            style: match item.redact_style.as_deref() {
+                Some("solid") => Redact::Solid,
+                Some("blur") => Redact::Blur,
+                _ => Redact::Pixelate,
+            },
+        },
+        _ => return None,
+    };
+    Some(Mark {
+        shape,
+        color: gdk::RGBA::parse(&item.color).map_or(SWATCHES[0].1, Rgba::from),
+        size: if item.stroke_width <= 3.0 {
+            Size::Small
+        } else if item.stroke_width >= 6.0 {
+            Size::Large
+        } else {
+            Size::Medium
+        },
+    })
 }
 
 /// Wraps a flattened screenshot surface in a CleanShot-style studio gradient backdrop,
@@ -1665,6 +1807,7 @@ pub struct Stored {
 
 const JOURNAL: &str = ".annotate-pending.json";
 const STAGED_PNG: &str = ".annotate-pending.png";
+const STAGED_BASE: &str = ".annotate-pending-base.png";
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SaveJournal {
@@ -1672,6 +1815,16 @@ struct SaveJournal {
     picture: String,
     project_id: String,
     fresh: bool,
+    #[serde(default)]
+    project: Option<ScreenshotProject>,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+}
+
+struct LayeredSave<'a> {
+    base: &'a [u8],
+    project: ScreenshotProject,
+    expected_revision: Option<u64>,
 }
 
 fn image_name(path: &Path, parent: &Path) -> Result<String> {
@@ -1723,28 +1876,68 @@ fn finish_journal(folders: &Folders, journal: SaveJournal) -> Result<Stored> {
     image_name(&media, &folders.media)?;
     image_name(&picture, &folders.pictures)?;
     let staged = folders.media.join(STAGED_PNG);
+    let staged_base = folders.media.join(STAGED_BASE);
     let png = fs::read(&staged)?;
-    // Replace the public copy first. Recovery always rolls forward with these same flattened pixels.
-    replace_file(&picture, &png).context("save annotated picture")?;
-    replace_file(&media, &png).context("save annotated media")?;
+    let base = journal
+        .project
+        .as_ref()
+        .map(|_| fs::read(&staged_base))
+        .transpose()?;
     let links = provenance::Links {
         picture: Some(picture.clone()),
         project_id: Some(journal.project_id.clone()),
     };
-    replace_file(
-        &provenance::links_path(&media),
-        &serde_json::to_vec(&links)?,
-    )
-    .context("link the annotated capture")?;
-    fs::remove_file(folders.media.join(JOURNAL))?;
-    File::open(&folders.media)?.sync_all()?;
-    fs::remove_file(staged)?;
+    let links_json = serde_json::to_vec(&links)?;
+    let publish_media = || {
+        // Publish the redacted share copy before touching the source pixels.
+        replace_file(&picture, &png)?;
+        replace_file(&media, base.as_deref().unwrap_or(&png))?;
+        replace_file(&provenance::links_path(&media), &links_json)
+    };
+    if let Some(project) = journal.project {
+        let projects = folders
+            .media
+            .parent()
+            .context("missing data folder")?
+            .join("projects");
+        let expected = journal.expected_revision;
+        let committed_revision = expected.unwrap_or_default().saturating_add(1);
+        let project = ReaperProject::Screenshot(project);
+        let already_saved = load_project(&projects, project.id()).is_ok_and(|mut current| {
+            if current.revision() != committed_revision {
+                return false;
+            }
+            current.set_revision(project.revision());
+            serde_json::to_value(current).ok() == serde_json::to_value(&project).ok()
+        });
+        if !already_saved {
+            match save_project_cas_with(&projects, &project, expected, publish_media) {
+                Ok(_) => {}
+                Err(error @ SaveError::Conflict { .. }) => {
+                    remove_staging(folders)?;
+                    return Err(error.into());
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    } else {
+        publish_media()?;
+    }
+    remove_staging(folders)?;
     Ok(Stored {
         media,
         picture,
         project_id: journal.project_id,
         fresh: journal.fresh,
     })
+}
+
+fn remove_staging(folders: &Folders) -> io::Result<()> {
+    fs::remove_file(folders.media.join(JOURNAL))?;
+    File::open(&folders.media)?.sync_all()?;
+    let _ = fs::remove_file(folders.media.join(STAGED_PNG));
+    let _ = fs::remove_file(folders.media.join(STAGED_BASE));
+    Ok(())
 }
 
 fn recover_locked(folders: &Folders) -> Result<()> {
@@ -1758,21 +1951,23 @@ fn recover_locked(folders: &Folders) -> Result<()> {
     Ok(())
 }
 
-pub fn recover_pending_save() -> Result<()> {
+pub fn recover_pending_save() -> Result<bool> {
     let folders = Folders::current();
     if !folders.media.join(JOURNAL).exists() {
-        return Ok(());
+        return Ok(false);
     }
     let _lock = save_lock(&folders)?;
-    recover_locked(&folders)
+    recover_locked(&folders)?;
+    Ok(true)
 }
 
-pub fn commit_store(
+fn commit_store(
     png: &[u8],
     source: &Source,
     folders: &Folders,
     stamp: &str,
     id: &str,
+    layered: Option<LayeredSave<'_>>,
 ) -> Result<Stored> {
     let _lock = save_lock(folders)?;
     fs::create_dir_all(&folders.pictures)?;
@@ -1801,11 +1996,29 @@ pub fn commit_store(
     if fs::symlink_metadata(&link).is_ok_and(|entry| !entry.is_file()) {
         bail!("capture link is not a regular file");
     }
+    let media_name = image_name(&media, &folders.media)?;
+    let picture_name = image_name(&picture, &folders.pictures)?;
+    let (project, expected_revision) = if let Some(LayeredSave {
+        base,
+        mut project,
+        expected_revision,
+    }) = layered
+    {
+        project.id = project_id.clone();
+        project.image_path = media.to_string_lossy().into_owned();
+        project.picture_path = Some(picture.to_string_lossy().into_owned());
+        replace_file(&folders.media.join(STAGED_BASE), base)?;
+        (Some(project), expected_revision)
+    } else {
+        (None, None)
+    };
     let journal = SaveJournal {
-        media: image_name(&media, &folders.media)?,
-        picture: image_name(&picture, &folders.pictures)?,
+        media: media_name,
+        picture: picture_name,
         project_id,
         fresh,
+        project,
+        expected_revision,
     };
     replace_file(&folders.media.join(STAGED_PNG), png)?;
     replace_file(&folders.media.join(JOURNAL), &serde_json::to_vec(&journal)?)?;
@@ -1892,6 +2105,7 @@ fn export(
     source: &Source,
     kind: Commit,
     framed: bool,
+    project: Option<ScreenshotProject>,
     mut bridge: BridgeClient,
 ) -> Result<Exported> {
     let raw_flat = flatten(img, snap)?;
@@ -1901,7 +2115,6 @@ fn export(
     } else {
         raw_flat
     };
-    let size = (flat.width(), flat.height());
     let png = encode_png(&flat)?;
     drop(flat);
     if kind == Commit::Copy {
@@ -1911,21 +2124,45 @@ fn export(
     let now = glib::DateTime::now_local()?;
     let stamp = now.format("%Y%m%d_%H%M%S")?;
     let id = format!("shot-{}{:06}", now.to_unix(), now.microsecond());
-    let stored = commit_store(&png, source, &Folders::current(), &stamp, &id)?;
-    if stored.fresh {
-        let title = format!("Capture {}", now.format("%H:%M")?);
-        let created = now.to_utc()?.format_iso8601()?;
-        let project = provenance::screenshot_project(
-            &stored.project_id,
-            &title,
-            created.as_str(),
-            &stored.media.to_string_lossy(),
-            size,
-        );
-        if let Err(error) = bridge.register_screenshot(&project) {
-            eprintln!("reaper-overlay: project registration failed: {error}");
-        }
-    }
+    let crop = crop_pixels(img, snap);
+    let base = encode_png(&render_pixels(img, snap, false)?)?;
+    let expected_revision = project.as_ref().map(|project| project.revision);
+    let mut project = match project {
+        Some(project) => project,
+        None => ScreenshotProject {
+            id: String::new(),
+            revision: 0,
+            title: format!("Capture {}", now.format("%H:%M")?),
+            created_at: now.to_utc()?.format_iso8601()?.to_string(),
+            image_path: String::new(),
+            picture_path: None,
+            ocr_text: None,
+            width: 0,
+            height: 0,
+            backdrop: Default::default(),
+            frame: Default::default(),
+            annotations: Vec::new(),
+            crop: None,
+        },
+    };
+    project.annotations = editable_annotations(snap, crop);
+    project.width = crop[2] as u32;
+    project.height = crop[3] as u32;
+    project.crop = None;
+    project.ocr_text = None;
+    let stored = commit_store(
+        &png,
+        source,
+        &Folders::current(),
+        &stamp,
+        &id,
+        Some(LayeredSave {
+            base: &base,
+            project,
+            expected_revision,
+        }),
+    )?;
+    bridge.signal_catalog_change();
     Ok(Exported::Saved(stored))
 }
 
@@ -2127,6 +2364,8 @@ fn next_token() -> u64 {
 struct Editor {
     app: Application,
     client: Rc<RefCell<BridgeClient>>,
+    project: Option<ScreenshotProject>,
+    initial: Snapshot,
     source: Source,
     win: ApplicationWindow,
     canvas: DrawingArea,
@@ -2754,15 +2993,17 @@ impl Editor {
         self.text_pop.popdown();
         self.win.set_visible(false);
         let source = self.source.clone();
+        let project = self.project.clone();
         let bridge = self.client.borrow().clone();
         let framed = self.framed.get();
         let busy = crate::BusyGuard::new();
         let token = self.live.get();
         let ed = Rc::clone(self);
         glib::spawn_future_local(async move {
-            let result =
-                gio::spawn_blocking(move || export(&img, &snap, &source, kind, framed, bridge))
-                    .await;
+            let result = gio::spawn_blocking(move || {
+                export(&img, &snap, &source, kind, framed, project, bridge)
+            })
+            .await;
             drop(busy);
             ed.exporting.set(false);
             if let Some(ui) = crate::ui() {
@@ -2801,7 +3042,7 @@ impl Editor {
             match (kind, done) {
                 (Commit::Pin, Some(Exported::Saved(stored))) => {
                     sfx::play(Sound::Pin);
-                    crate::open_floating_pin(&app, &stored.media, false);
+                    crate::open_floating_pin(&app, &stored.picture, false);
                 }
                 (Commit::Studio, Some(Exported::Saved(stored))) => {
                     crate::open_studio_project(Some(&stored.project_id));
@@ -3449,12 +3690,24 @@ fn float_on_hyprland(size: (i32, i32)) {
 
 /// Opens Quick-Annotate on `source` in its own floating window: a real toplevel, so
 /// Super+Q closes it, its edges resize it and it maximizes like any app. The window shows at
-/// once; the pixels decode behind it. A draft is deleted the moment the window closes.
-pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, source: Source) {
+/// once; the pixels decode behind it. Edited drafts require confirmation before closing.
+pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: Source) {
     if gdk::Display::default().is_none() {
         discard_draft(&source, &runtime_dir());
         crate::open_studio_window();
         return;
+    }
+    let project = source.media.as_ref().and_then(|media| {
+        let id = source.project_id.as_deref()?;
+        match load_project(&reaper_core::project::projects_dir(), id).ok()? {
+            ReaperProject::Screenshot(project) if Path::new(&project.image_path) == media => {
+                Some(project)
+            }
+            _ => None,
+        }
+    });
+    if let Some(media) = source.media.as_ref().filter(|_| project.is_some()) {
+        source.path = media.clone();
     }
     let dims = Pixbuf::file_info(&source.path)
         .map(|(_, w, h)| (w, h))
@@ -3464,6 +3717,22 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, source: Sourc
         crate::show_shot_status(app, "Couldn't open that screenshot");
         return;
     };
+
+    let mut initial = Snapshot::default();
+    if let Some(project) = &project {
+        let marks = project
+            .annotations
+            .iter()
+            .map(|item| load_mark(item, dims))
+            .collect::<Option<Vec<_>>>();
+        match (project.crop.as_ref(), marks) {
+            (None, Some(marks)) => initial.marks = marks,
+            _ => {
+                crate::open_studio_project(Some(&project.id));
+                return;
+            }
+        }
+    }
 
     let (cw, ch) = canvas_size(dims, smallest_monitor());
     let win = ApplicationWindow::builder()
@@ -3489,7 +3758,7 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, source: Sourc
     cancel_btn.add_css_class("qa-cancel");
     cancel_btn.set_valign(Align::Center);
     cancel_btn.update_property(&[A11y::Label("Cancel")]);
-    crate::attach_custom_tooltip(&cancel_btn, "Cancel", "Esc · Super+Q · discards this shot");
+    crate::attach_custom_tooltip(&cancel_btn, "Cancel", "Esc · Super+Q");
     top.append(&cancel_btn);
     let titles = GtkBox::new(Orientation::Horizontal, 8);
     titles.set_valign(Align::Center);
@@ -3674,12 +3943,17 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, source: Sourc
     let ed = Rc::new(Editor {
         app: app.clone(),
         client: Rc::clone(client),
+        project,
+        initial: initial.clone(),
         source,
         win: win.clone(),
         canvas: canvas.clone(),
         dims: Cell::new(dims),
         image: RefCell::new(None),
-        history: RefCell::new(History::default()),
+        history: RefCell::new(History {
+            now: initial,
+            ..History::default()
+        }),
         tool: Cell::new(Tool::Arrow),
         color: Rc::clone(&color),
         size: Cell::new(Size::default()),
@@ -4314,7 +4588,7 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, source: Sourc
             let Some(ed) = keep.borrow().as_ref().cloned() else {
                 return glib::Propagation::Proceed;
             };
-            let dirty = *ed.history.borrow().current() != Snapshot::default()
+            let dirty = *ed.history.borrow().current() != ed.initial
                 || ed.pending_crop.get().is_some()
                 || ed.typing.get()
                 || ed.framed.get();
@@ -4816,7 +5090,14 @@ mod tests {
             draft: false,
         };
 
-        let stored = commit_store(b"annotated", &source, &folders, "20270101_000009", "shot-9")?;
+        let stored = commit_store(
+            b"annotated",
+            &source,
+            &folders,
+            "20270101_000009",
+            "shot-9",
+            None,
+        )?;
         assert_eq!(
             stored,
             Stored {
@@ -4849,7 +5130,7 @@ mod tests {
             path: outside.clone(),
             ..Source::default()
         };
-        let stored = commit_store(b"fresh", &ext, &folders, "20270101_000010", "shot-10")?;
+        let stored = commit_store(b"fresh", &ext, &folders, "20270101_000010", "shot-10", None)?;
         assert_eq!(stored.media, folders.media.join("shot-10.png"));
         assert!(stored.fresh);
         assert_eq!(stored.project_id, "shot-10");
@@ -4909,7 +5190,14 @@ mod tests {
         );
         assert!(stray.exists());
 
-        let stored = commit_store(b"redacted", &source, &folders, "20270101_000011", "shot-11")?;
+        let stored = commit_store(
+            b"redacted",
+            &source,
+            &folders,
+            "20270101_000011",
+            "shot-11",
+            None,
+        )?;
         assert!(stored.fresh, "a draft is a new capture");
         assert_eq!(fs::read(&stored.media)?, b"redacted");
         assert_eq!(fs::read(&stored.picture)?, b"redacted");
@@ -4936,7 +5224,15 @@ mod tests {
             picture: Some(picture.clone()),
             ..Source::default()
         };
-        assert!(commit_store(b"redacted", &source, &folders, "unused", "shot-unused").is_err());
+        assert!(commit_store(
+            b"redacted",
+            &source,
+            &folders,
+            "unused",
+            "shot-unused",
+            None
+        )
+        .is_err());
         assert_eq!(fs::read(&picture)?, b"redacted");
         assert!(folders.media.join(JOURNAL).exists());
         fs::remove_dir(&media)?;
@@ -5129,7 +5425,15 @@ mod tests {
             pictures: root.0.join("pictures"),
         };
         let source = Source::draft(draft.clone());
-        assert!(commit_store(b"png", &source, &folders, "20270101_000012", "shot-12").is_err());
+        assert!(commit_store(
+            b"png",
+            &source,
+            &folders,
+            "20270101_000012",
+            "shot-12",
+            None
+        )
+        .is_err());
         assert!(draft.exists(), "a failed commit leaves the draft to retry");
 
         let media = root.0.join("media");
@@ -5147,7 +5451,15 @@ mod tests {
         };
         for _ in 0..2 {
             assert!(
-                commit_store(b"png", &source, &folders, "20270101_000013", "shot-13").is_err(),
+                commit_store(
+                    b"png",
+                    &source,
+                    &folders,
+                    "20270101_000013",
+                    "shot-13",
+                    None
+                )
+                .is_err(),
                 "the sidecar can't be written"
             );
             assert_eq!(pngs(&media)?, 0, "the fresh media file is removed");

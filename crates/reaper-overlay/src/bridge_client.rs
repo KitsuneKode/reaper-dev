@@ -267,6 +267,12 @@ impl BridgeClient {
             .to_string())
     }
 
+    pub fn signal_catalog_change(&mut self) {
+        self.refresh_token();
+        // An empty open request refreshes the catalog without opening Studio or a project.
+        let _ = self.post_json("/api/studio/open", &serde_json::json!({}));
+    }
+
     pub fn register_screenshot(&mut self, project: &serde_json::Value) -> Result<(), String> {
         self.refresh_token();
         self.post_json("/api/projects", project).map(|_| ())

@@ -112,52 +112,19 @@ Every step has a test before it lands.
    committed marks, rebuilt only when history changes; today every mark is
    redrawn per frame. Measure in the sandbox (below), not on the owner's
    desktop.
-6. **Editable marks after Quick Annotate.** On commit, keep the flat PNG
-   exactly as today (picture folder and clipboard). Also:
-   - Write the capture *unflattened* as the project's `image_path`, with the
-     crop baked in (Quick Annotate's crop is a free rectangle, which the
-     studio's zoom-and-pan crop can't hold). That way the studio can reopen it
-     with every mark live.
-   - Write `picture_path` = the flat PNG.
-   - Convert each `Mark` to an `AnnotationItem`:
-     - coordinates divided by the cropped size
-     - `Size` → `stroke_width` 3, 4, 6
-     - `Redact` → `kind: "blur"` with `redact_style`
-     - `Highlight` → `"highlight"`, `Step` → `"step"` with `step_number`
-     - `Text` → `"text"` with the new optional fields below
-   - Send them in `ScreenshotProject.annotations` through
-     `bridge.register_screenshot`.
+6. **Editable marks after Quick Annotate.** A saved screenshot has two images.
+   `image_path` is the cropped project base with solid, pixelated and blurred
+   redactions baked into its pixels. `picture_path` is the rendered image for
+   sharing, including the visible marks and any Quick Annotate frame. Copy
+   puts the rendered image on the clipboard, and Pin uses the rendered image.
 
-   Schema additions, all optional and defaulting to today's studio look, so
-   old projects read unchanged:
-
-   ```rust
-   // reaper-core AnnotationItem
-   #[serde(default, skip_serializing_if = "Option::is_none")]
-   pub font: Option<String>,   // "sans" | "display" | "mono" | "serif"; None = sans
-   #[serde(default, skip_serializing_if = "Option::is_none")]
-   pub pill: Option<bool>,     // None = true (the studio's only text style)
-   ```
-
-   Text size follows `stroke_width` (`MARK_SPEC.text.fontSizes`, proposed
-   thin 16, regular 20, bold 30). That adds one studio key, so the studio
-   learns S/M/L text before Cairo writes it.
-
-   **Never an unredacted pixel.** The raw capture with redaction marks is the
-   same thing the studio already stores for its own shots. On the studio
-   side, this branch makes every hand-out of pixels read the redacted picture
-   whenever the shot has a redaction or a crop:
-   - `shotFilePath` and drag-out
-   - library thumbnails
-   - OCR
-   - Copy and Save
-
-   The studio has no pin path. Quick Annotate's pins and clipboard must keep
-   using the flat PNG, never `image_path`. A draft
-   (an uncommitted Quick Annotate capture) never writes its raw pixels to
-   persistent disk. If a draft has redactions, the follow-up writes only the
-   flat PNG and leaves `annotations` empty, so the marks are not editable;
-   the owner decides whether that is the right trade.
+   `ScreenshotProject.annotations` keeps arrows, rectangles, ellipses, pen
+   strokes, highlights, text and steps editable over the project base.
+   Coordinates are relative to the cropped pixel bounds. The three mark sizes
+   map to `stroke_width` values of 3, 4 and 6. Text may include `font`
+   (`sans`, `display` or `mono`, defaulting to `sans`) and `pill` (defaulting
+   to true). Reopening an annotated project uses the baked base and these
+   marks. Studio Part D consumes the same fields.
 
 ## Measuring Quick Annotate (sandbox only)
 

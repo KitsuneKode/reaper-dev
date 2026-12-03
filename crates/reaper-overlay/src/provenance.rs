@@ -96,6 +96,16 @@ fn lives_in(path: &Path, dir: &Path, prefix: &str) -> bool {
     parent == dir && named(path, prefix, ".png") && regular(path)
 }
 
+/// The flattened copy for handing pixels to other apps. The media path still identifies the project.
+pub fn share_path(path: &Path) -> PathBuf {
+    if let Some(picture) = read_links(path).and_then(|links| links.picture) {
+        if lives_in(&picture, &crate::pins_tray::pictures_dir(), "Reaper_") {
+            return picture;
+        }
+    }
+    path.to_owned()
+}
+
 fn link_files(media_dir: &Path) -> Vec<PathBuf> {
     fs::read_dir(media_dir)
         .map(|entries| {

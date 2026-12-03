@@ -198,7 +198,15 @@ pub fn scan_captures(media: &Path, pictures: &Path, limit: usize) -> Vec<Capture
         if name.starts_with("shot-") && name.ends_with(".png") {
             if let Some((modified, size)) = regular_file(&path) {
                 found.push(Capture {
-                    thumb: Some(path.clone()),
+                    thumb: Some(
+                        crate::provenance::read_links(&path)
+                            .and_then(|links| links.picture)
+                            .filter(|picture| {
+                                picture.parent() == Some(pictures)
+                                    && regular_file(picture).is_some()
+                            })
+                            .unwrap_or_else(|| path.clone()),
+                    ),
                     path,
                     kind: CaptureKind::Image,
                     modified,
@@ -761,7 +769,12 @@ impl PinsTray {
                 let Some(tray) = tray.upgrade() else {
                     return;
                 };
-                let paths = tray.selection.borrow().clone();
+                let paths: Vec<_> = tray
+                    .selection
+                    .borrow()
+                    .iter()
+                    .map(|path| crate::provenance::share_path(path))
+                    .collect();
                 let n = paths.len();
                 let text = uri_list(&paths);
                 let weak = Rc::downgrade(&tray);
@@ -785,7 +798,12 @@ impl PinsTray {
             let tray = Rc::downgrade(self);
             source.connect_prepare(move |_, _, _| {
                 let tray = tray.upgrade()?;
-                let paths = tray.selection.borrow().clone();
+                let paths: Vec<_> = tray
+                    .selection
+                    .borrow()
+                    .iter()
+                    .map(|path| crate::provenance::share_path(path))
+                    .collect();
                 (!paths.is_empty()).then(|| uri_provider(&paths))
             });
             drag_btn.add_controller(source);
@@ -1148,9 +1166,11 @@ impl PinsTray {
                 let tray = tray.upgrade()?;
                 let sel = tray.selection.borrow();
                 let paths = if sel.contains(&path) {
-                    sel.clone()
+                    sel.iter()
+                        .map(|path| crate::provenance::share_path(path))
+                        .collect()
                 } else {
-                    vec![path.clone()]
+                    vec![crate::provenance::share_path(&path)]
                 };
                 Some(uri_provider(&paths))
             });
@@ -1251,7 +1271,7 @@ impl PinsTray {
         }
         match capture.kind {
             CaptureKind::Image => {
-                let path = capture.path.clone();
+                let path = crate::provenance::share_path(&capture.path);
                 let flash = flash.clone();
                 in_background(
                     move || copy_image_file(&path),

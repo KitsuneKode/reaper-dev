@@ -955,6 +955,13 @@ pub(crate) fn open_floating_pin(app: &Application, image: &Path, is_video: bool)
     let Some(monitor) = recording_overlay_monitor() else {
         return;
     };
+    let rendered;
+    let image = if is_video {
+        image
+    } else {
+        rendered = provenance::share_path(image);
+        &rendered
+    };
     let win = surface_window(app, "reaper-pin-window", "reaper-pin", Layer::Top);
     win.set_monitor(Some(&monitor));
     win.set_anchor(Edge::Top, true);
@@ -2374,8 +2381,12 @@ fn build_ui(
     initial: Option<IpcCommand>,
 ) {
     install_css();
-    if let Err(error) = quick_annotate::recover_pending_save() {
-        eprintln!("reaper-overlay: could not finish an annotation save: {error:#}");
+    match quick_annotate::recover_pending_save() {
+        Ok(true) => {
+            thread::spawn(|| BridgeClient::from_env().signal_catalog_change());
+        }
+        Ok(false) => {}
+        Err(error) => eprintln!("reaper-overlay: could not finish an annotation save: {error:#}"),
     }
     provenance::sweep_drafts(&runtime_dir());
     provenance::sweep_ocr_scratch(&pins_tray::media_dir());

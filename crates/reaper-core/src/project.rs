@@ -249,6 +249,10 @@ pub struct AnnotationItem {
     pub points: Option<Vec<AnnotationPoint>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redact_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pill: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1037,6 +1041,16 @@ pub fn save_project_cas(
     project: &ReaperProject,
     expected_revision: Option<u64>,
 ) -> Result<ReaperProject, SaveError> {
+    save_project_cas_with(dir, project, expected_revision, || Ok(()))
+}
+
+/// Checks the project revision before publishing its associated media under the same lock.
+pub fn save_project_cas_with(
+    dir: &Path,
+    project: &ReaperProject,
+    expected_revision: Option<u64>,
+    publish_media: impl FnOnce() -> std::io::Result<()>,
+) -> Result<ReaperProject, SaveError> {
     let safe = validate_project_id(project.id())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let lock = project_lock(dir, &safe);
@@ -1068,6 +1082,7 @@ pub fn save_project_cas(
             v.telemetry = None;
         }
     }
+    publish_media()?;
     save_project_unlocked(dir, &safe, &next)?;
     Ok(next)
 }
@@ -1476,6 +1491,8 @@ mod tests {
                     AnnotationPoint { x: 0.6, y: 0.5 },
                 ]),
                 redact_style: Some("solid".into()),
+                font: None,
+                pill: None,
             }],
             crop: None,
         });

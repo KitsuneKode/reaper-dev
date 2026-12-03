@@ -14,6 +14,7 @@ gtk4 = { version = "0.11", features = ["v4_12"] }
 gtk4-layer-shell = { version = "0.9", features = ["v1_3"] }
 pangocairo = "0.22.9"
 reaper-capture = { path = "../reaper-capture" }
+reaper-core = { path = "../reaper-core" }
 serde.workspace = true
 serde_json.workspace = true
 ureq = { version = "3", default-features = false, features = ["json"] }
