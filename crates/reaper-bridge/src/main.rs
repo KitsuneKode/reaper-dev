@@ -42,6 +42,7 @@ const MAX_MEDIA_CLIENTS: usize = 4;
 const MAX_EVENT_CLIENTS: usize = 4;
 const MAX_UPLOADS: usize = 2;
 const VOICEOVER_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const PNG_UPLOAD_MAX_BYTES: u64 = 96 * 1024 * 1024;
 const UPLOAD_DEADLINE: Duration = Duration::from_secs(60);
 const EVENT_INTERVAL: Duration = Duration::from_millis(400);
 const MIX_SAVE_ATTEMPTS: usize = 4;
@@ -977,7 +978,9 @@ fn request_lane(method: &Method, url: &str) -> RequestLane {
     match method {
         Method::Get if path == "/api/events" => RequestLane::Events,
         Method::Get if path.starts_with("/api/media/") => RequestLane::Media,
-        Method::Post if path == "/api/media/voiceover" => RequestLane::Upload,
+        Method::Post if path == "/api/media/voiceover" || path == "/api/export/png" => {
+            RequestLane::Upload
+        }
         Method::Post if path == "/api/export/cancel" || path == "/api/export/video/start" => {
             RequestLane::Control
         }
@@ -1980,6 +1983,83 @@ fn read_bounded(
     }
 }
 
+fn is_png_body(req: &Request) -> bool {
+    header_value(req, "Content-Type")
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|essence| essence.trim().eq_ignore_ascii_case("image/png"))
+}
+
+/// Copies (when asked) and saves a finished screenshot under a name that never overwrites.
+fn png_export_response(
+    dir: &Path,
+    bytes: &[u8],
+    safe_name: &str,
+    copy: bool,
+    origin: Option<&str>,
+) -> Response<io::Cursor<Vec<u8>>> {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return json_response(
+            400,
+            serde_json::json!({"error": "invalid PNG image data"}).to_string(),
+            origin,
+        );
+    }
+    let copied = copy && copy_png_bytes_to_clipboard(bytes).is_ok();
+    match write_unique_png(dir, safe_name, bytes) {
+        Ok(out) => json_response(
+            200,
+            serde_json::json!({"path": out.to_string_lossy(), "copied": copied}).to_string(),
+            origin,
+        ),
+        Err(e) => json_response(500, serde_json::json!({"error": e}).to_string(), origin),
+    }
+}
+
+/// `POST /api/export/png?filename=<name>&copy=1` with the PNG itself as the body, so the
+/// studio sends bytes rather than a base64 data URL.
+fn save_png_upload(
+    dir: &Path,
+    req: &mut Request,
+    query: Option<&str>,
+    origin: Option<&str>,
+) -> Response<io::Cursor<Vec<u8>>> {
+    let fail = |status: u16, msg: &str| {
+        json_response(
+            status,
+            serde_json::json!({"error": msg}).to_string(),
+            origin,
+        )
+    };
+    let raw_name = query
+        .and_then(|q| extract_query_param(q, "filename"))
+        .map_or_else(
+            || format!("reaper-shot-{}.png", epoch_secs()),
+            str::to_string,
+        );
+    let safe_name = match sanitize_filename(&raw_name) {
+        Ok(name) => name,
+        Err(e) => return fail(400, &e),
+    };
+    let copy = query
+        .and_then(|q| extract_query_param(q, "copy"))
+        .is_some_and(|v| v == "1" || v == "true");
+    if req
+        .body_length()
+        .is_some_and(|n| n as u64 > PNG_UPLOAD_MAX_BYTES)
+    {
+        return fail(413, "the picture is too large");
+    }
+    match read_bounded(
+        req.as_reader(),
+        PNG_UPLOAD_MAX_BYTES,
+        Instant::now() + UPLOAD_DEADLINE,
+    ) {
+        Ok(bytes) => png_export_response(dir, &bytes, &safe_name, copy, origin),
+        Err((413, _)) => fail(413, "the picture is too large"),
+        Err((status, msg)) => fail(status, msg),
+    }
+}
+
 fn voiceover_extension(content_type: Option<&str>) -> Option<&'static str> {
     let essence = content_type?.split(';').next()?.trim().to_ascii_lowercase();
     match essence.as_str() {
@@ -2294,6 +2374,17 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
 
     if method == Method::Post && path_str == "/api/media/voiceover" {
         let resp = save_voiceover(&mut req, query_opt.as_deref(), origin_ref);
+        let _ = req.respond(resp);
+        return;
+    }
+
+    if method == Method::Post && path_str == "/api/export/png" && is_png_body(&req) {
+        let resp = save_png_upload(
+            &screenshots_dir(),
+            &mut req,
+            query_opt.as_deref(),
+            origin_ref,
+        );
         let _ = req.respond(resp);
         return;
     }
@@ -2961,29 +3052,13 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                     .unwrap_or_else(|| format!("reaper-shot-{}.png", epoch_secs()));
                 match sanitize_filename(&raw_name) {
                     Ok(safe_name) => match decode_data_url(&payload.data_url) {
-                        Ok(bytes) => {
-                            if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-                                json_response(
-                                    400,
-                                    serde_json::json!({"error": "invalid PNG image data"}).to_string(),
-                                    origin_ref,
-                                )
-                            } else {
-                                let copied = if payload.copy.unwrap_or(false) {
-                                    copy_png_bytes_to_clipboard(&bytes).is_ok()
-                                } else {
-                                    false
-                                };
-                                match write_unique_png(&screenshots_dir(), &safe_name, &bytes) {
-                                    Ok(out) => json_response(
-                                        200,
-                                        serde_json::json!({"path": out.to_string_lossy(), "copied": copied}).to_string(),
-                                        origin_ref,
-                                    ),
-                                    Err(e) => json_response(500, serde_json::json!({"error": e}).to_string(), origin_ref),
-                                }
-                            }
-                        }
+                        Ok(bytes) => png_export_response(
+                            &screenshots_dir(),
+                            &bytes,
+                            &safe_name,
+                            payload.copy.unwrap_or(false),
+                            origin_ref,
+                        ),
                         Err(e) => json_response(400, serde_json::json!({"error": e}).to_string(), origin_ref),
                     },
                     Err(e) => json_response(400, serde_json::json!({"error": e}).to_string(), origin_ref),
@@ -4169,6 +4244,49 @@ mod tests {
         assert_eq!(
             request_lane(&Method::Post, "/api/screenshot/scroll-stitch"),
             RequestLane::Heavy
+        );
+    }
+
+    #[test]
+    fn png_exports_arrive_as_bytes_and_never_overwrite() {
+        let base = scratch("reaper-png-upload-test");
+        let png = [b"\x89PNG\r\n\x1a\n".as_slice(), &[0u8; 32]].concat();
+        let saved = png_export_response(&base.0, &png, "shot.png", false, None);
+        assert_eq!(saved.status_code().0, 200);
+        let again = png_export_response(&base.0, &png, "shot.png", false, None);
+        assert_eq!(again.status_code().0, 200);
+        assert_eq!(fs::read(base.0.join("shot.png")).unwrap(), png);
+        assert_eq!(fs::read(base.0.join("shot-2.png")).unwrap(), png);
+        let junk = png_export_response(&base.0, b"GIF89a", "junk.png", false, None);
+        assert_eq!(junk.status_code().0, 400);
+        assert!(!base.0.join("junk.png").exists());
+
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let state = Arc::new(test_state(server.server_addr().to_ip().unwrap().port()));
+        let traversal = serve_one(
+            &state,
+            &server,
+            "POST /api/export/png?filename=..%2Fescape.png HTTP/1.1\r\nHost: {addr}\r\nX-Reaper-Token: test-token\r\nContent-Type: image/png\r\nContent-Length: 8\r\nConnection: close\r\n\r\n\x7fPNGJUNK",
+        );
+        assert!(traversal.starts_with("HTTP/1.1 400"), "{traversal}");
+        let unauthenticated = serve_one(
+            &state,
+            &server,
+            "POST /api/export/png?filename=a.png HTTP/1.1\r\nHost: {addr}\r\nContent-Type: image/png\r\nContent-Length: 4\r\nConnection: close\r\n\r\nJUNK",
+        );
+        assert!(
+            unauthenticated.starts_with("HTTP/1.1 401"),
+            "{unauthenticated}"
+        );
+        let oversized = format!(
+            "POST /api/export/png?filename=a.png HTTP/1.1\r\nHost: {{addr}}\r\nX-Reaper-Token: test-token\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            PNG_UPLOAD_MAX_BYTES + 1
+        );
+        assert!(serve_one(&state, &server, &oversized).starts_with("HTTP/1.1 413"));
+        assert_eq!(
+            request_lane(&Method::Post, "/api/export/png?filename=a.png&copy=1"),
+            RequestLane::Upload,
+            "copying a screenshot never waits behind a video export"
         );
     }
 

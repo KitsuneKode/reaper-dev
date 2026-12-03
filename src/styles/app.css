@@ -613,6 +613,15 @@
     background: var(--stage);
   }
 
+  .shot-preview {
+    opacity: 0;
+    transition: opacity var(--dur-fast) var(--ease-out);
+  }
+
+  .shot-preview[data-painted] {
+    opacity: 1;
+  }
+
   .stage:fullscreen {
     background: #000;
     border-radius: 0;

@@ -1,11 +1,14 @@
 import { drawDemoReleasePage } from "../lib/artwork";
 import type { AnnotationItem, AnnotationPoint, RedactStyle, ScreenshotProject } from "../lib/types";
-import { paintBackdrop } from "./composite";
+import { MARK_SPEC as S } from "./markSpec";
 
 export type { RedactStyle };
 
+type Ctx2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+
 export const REDACT_STYLES: readonly RedactStyle[] = ["pixelate", "blur", "solid"];
-export const REDACT_SOLID_FILL = "#000000";
+export const REDACT_SOLID_FILL = S.redact.solid;
+export const FONT_STACK = S.fontFamily;
 
 export function isRedactStyle(v: unknown): v is RedactStyle {
   return REDACT_STYLES.some((s) => s === v);
@@ -16,12 +19,22 @@ export function redactStyleOf(a: Pick<AnnotationItem, "redact_style" | "text">):
   return isRedactStyle(a.text) ? a.text : "pixelate";
 }
 
-export function needsDerivedLayers(annotations: readonly AnnotationItem[]): boolean {
+export function needsRedactionCells(annotations: readonly AnnotationItem[]): boolean {
   return annotations.some((a) => a.kind === "blur" && redactStyleOf(a) !== "solid");
 }
 
+/** Changes whenever what a redaction hides changes: its box, its style, or the crop. */
+export function privacySignature(p: Pick<ScreenshotProject, "annotations" | "crop">): string {
+  let key = `${p.crop?.zoom ?? 1},${p.crop?.x ?? 0},${p.crop?.y ?? 0}|`;
+  for (const a of p.annotations) {
+    if (a.kind !== "blur") continue;
+    key += `${a.x1},${a.y1},${a.x2},${a.y2},${redactStyleOf(a)};`;
+  }
+  return key;
+}
+
 export function shotUnit(w: number, h: number): number {
-  return Math.max(w, h) / 1440;
+  return Math.max(w, h) / S.unitBasis;
 }
 
 export function shotGeometry(p: Pick<ScreenshotProject, "width" | "height" | "frame">) {
@@ -31,8 +44,14 @@ export function shotGeometry(p: Pick<ScreenshotProject, "width" | "height" | "fr
   return { W, H, pad, outW: W + pad * 2, outH: H + pad * 2 };
 }
 
+export type ShotGeometry = ReturnType<typeof shotGeometry>;
+
+export function frameRadius(p: Pick<ScreenshotProject, "frame">, W: number, H: number): number {
+  return Math.max(0, Math.min(p.frame.radius, W / 2, H / 2));
+}
+
 export function strokeOf(a: AnnotationItem, u: number): number {
-  return a.stroke_width * 1.5 * u;
+  return a.stroke_width * S.strokePerWidth * u;
 }
 
 export function arrowGeometry(a: AnnotationItem, W: number, H: number, u: number) {
@@ -41,21 +60,31 @@ export function arrowGeometry(a: AnnotationItem, W: number, H: number, u: number
   const x2 = a.x2 * W;
   const y2 = a.y2 * H;
   const sw = strokeOf(a, u);
-  const len = Math.hypot(x2 - x1, y2 - y1) || 1;
-  const headLen = Math.min(len * 0.6, Math.max(16 * u, sw * 3.6));
-  const headHalf = headLen * 0.52;
-  const ux = (x2 - x1) / len;
-  const uy = (y2 - y1) / len;
-  const bx = x2 - ux * headLen;
-  const by = y2 - uy * headLen;
-  const shaftEndX = x2 - ux * headLen * 0.6;
-  const shaftEndY = y2 - uy * headLen * 0.6;
-  const head: [number, number][] = [
-    [x2, y2],
-    [bx - uy * headHalf, by + ux * headHalf],
-    [bx + uy * headHalf, by - ux * headHalf],
+  const len = Math.hypot(x2 - x1, y2 - y1);
+  const k = S.arrow;
+  const ux = len > 0 ? (x2 - x1) / len : 1;
+  const uy = len > 0 ? (y2 - y1) / len : 0;
+  const nx = -uy;
+  const ny = ux;
+  const head = Math.min(sw * k.head, len * k.headMaxOfLength);
+  const wing = Math.max(Math.min(sw * k.wing, len * k.wingMaxOfLength), sw * k.wingMin);
+  const sweep = head * k.sweep;
+  const bx = x2 - ux * head;
+  const by = y2 - uy * head;
+  const at = (px: number, py: number, along: number, side: number): [number, number] => [
+    px + ux * along + nx * side,
+    py + uy * along + ny * side,
   ];
-  return { x1, y1, shaftEndX, shaftEndY, head, sw };
+  const outline: [number, number][] = [
+    at(x1, y1, 0, sw * k.tail),
+    at(bx, by, sweep, sw * k.neck),
+    at(bx, by, -sweep, wing),
+    [x2, y2],
+    at(bx, by, -sweep, -wing),
+    at(bx, by, sweep, -sw * k.neck),
+    at(x1, y1, 0, -sw * k.tail),
+  ];
+  return { x1, y1, x2, y2, sw, len, outline };
 }
 
 export function rectOf(a: AnnotationItem, W: number, H: number) {
@@ -123,46 +152,69 @@ export function pointsBounds(points: readonly AnnotationPoint[]) {
 }
 
 export function stepRadius(u: number) {
-  return 17 * u;
+  return S.step.radius * u;
 }
 
-export const FONT_STACK = `"Geist Variable", "Inter", ui-sans-serif, system-ui, sans-serif`;
-let measureCtx: CanvasRenderingContext2D | null = null;
-
 export function textFont(u: number) {
-  return `600 ${Math.round(20 * u)}px ${FONT_STACK}`;
+  return `${S.text.fontWeight} ${Math.round(S.text.fontSize * u)}px ${FONT_STACK}`;
+}
+
+export function stepFont(u: number) {
+  return `${S.step.fontWeight} ${Math.round(S.step.fontSize * u)}px ${FONT_STACK}`;
+}
+
+let measureCtx: Ctx2D | null = null;
+
+function measurer(): Ctx2D | null {
+  if (measureCtx) return measureCtx;
+  if (typeof OffscreenCanvas !== "undefined") measureCtx = new OffscreenCanvas(1, 1).getContext("2d");
+  else if (typeof document !== "undefined")
+    measureCtx = document.createElement("canvas").getContext("2d");
+  return measureCtx;
 }
 
 export function textBox(a: AnnotationItem, W: number, H: number, u: number) {
-  if (!measureCtx) measureCtx = document.createElement("canvas").getContext("2d");
   const label = a.text ?? "";
+  const ctx = measurer();
   let tw = label.length * 11 * u;
-  if (measureCtx) {
-    measureCtx.font = textFont(u);
-    tw = measureCtx.measureText(label).width;
+  if (ctx) {
+    ctx.font = textFont(u);
+    tw = ctx.measureText(label).width;
   }
-  const padX = 12 * u;
-  const h = 38 * u;
-  return { x: a.x1 * W, y: a.y1 * H - h / 2, w: tw + padX * 2, h, padX, r: 9 * u };
+  const padX = S.text.padX * u;
+  const h = S.text.height * u;
+  return { x: a.x1 * W, y: a.y1 * H - h / 2, w: tw + padX * 2, h, padX, r: S.text.radius * u };
 }
 
 export function inkOn(color: string): string {
   const hex = color.replace("#", "");
-  if (hex.length !== 6) return "#ffffff";
+  if (hex.length !== 6) return S.ink.light;
   const r = parseInt(hex.slice(0, 2), 16) / 255;
   const g = parseInt(hex.slice(2, 4), 16) / 255;
   const b = parseInt(hex.slice(4, 6), 16) / 255;
   const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-  return lum > 0.6 ? "#0A0A0A" : "#FFFFFF";
+  return lum > S.ink.lumaThreshold ? S.ink.dark : S.ink.light;
 }
 
-export interface DerivedLayers {
-  pixelate: HTMLCanvasElement;
-  blur: HTMLCanvasElement;
+/** Small images a redaction is painted from: one cell per mosaic block, and a soft blur. */
+export interface RedactionCells {
+  pixelate: CanvasImageSource;
+  blur: CanvasImageSource;
 }
 
-const derivedCache = new WeakMap<object, DerivedLayers>();
-const artCache = new Map<string, HTMLCanvasElement>();
+export function redactionCellSizes(W: number, H: number) {
+  const u = shotUnit(W, H);
+  const r = S.redact;
+  const cells = (f: number): [number, number] => [
+    Math.max(1, Math.round(W / f)),
+    Math.max(1, Math.round(H / f)),
+  ];
+  return {
+    pixelate: cells(Math.max(r.pixelateCellMin, r.pixelateCell * u)),
+    blurCoarse: cells(Math.max(r.blurCoarseMin, r.blurCoarse * u)),
+    blurFine: cells(Math.max(r.blurFineMin, r.blurFine * u)),
+  };
+}
 
 export function croppedTransform(W: number, H: number, zoom: number, x: number, y: number) {
   const z = Math.max(1, Math.min(2.5, zoom || 1));
@@ -174,6 +226,51 @@ export function croppedTransform(W: number, H: number, zoom: number, x: number, 
     ty: H / 2 + cy * H * (z - 1),
   };
 }
+
+export function cropOf(p: Pick<ScreenshotProject, "crop">, W: number, H: number) {
+  const zoom = p.crop?.zoom ?? 1;
+  return zoom > 1.001 ? croppedTransform(W, H, zoom, p.crop?.x ?? 0, p.crop?.y ?? 0) : null;
+}
+
+/** Redactions live in source-image space; the frame shows that image through the crop. */
+export function sourceToFrame(
+  p: Pick<ScreenshotProject, "crop">,
+  W: number,
+  H: number,
+  x: number,
+  y: number,
+) {
+  const t = cropOf(p, W, H);
+  if (!t) return { x, y };
+  return { x: ((x * W - W / 2) * t.zoom + t.tx) / W, y: ((y * H - H / 2) * t.zoom + t.ty) / H };
+}
+
+export function frameToSource(
+  p: Pick<ScreenshotProject, "crop">,
+  W: number,
+  H: number,
+  x: number,
+  y: number,
+) {
+  const t = cropOf(p, W, H);
+  if (!t) return { x, y };
+  return { x: ((x * W - t.tx) / t.zoom + W / 2) / W, y: ((y * H - t.ty) / t.zoom + H / 2) / H };
+}
+
+/** A redaction's box as it shows in the frame (crop applied), for hit-testing and outlines. */
+export function redactionInFrame(
+  p: Pick<ScreenshotProject, "crop">,
+  a: AnnotationItem,
+  W: number,
+  H: number,
+): AnnotationItem {
+  if (!cropOf(p, W, H)) return a;
+  const a1 = sourceToFrame(p, W, H, a.x1, a.y1);
+  const a2 = sourceToFrame(p, W, H, a.x2, a.y2);
+  return { ...a, x1: a1.x, y1: a1.y, x2: a2.x, y2: a2.y };
+}
+
+const artCache = new Map<string, HTMLCanvasElement>();
 
 export function demoArtwork(W: number, H: number): HTMLCanvasElement {
   const key = `${W}x${H}`;
@@ -188,247 +285,191 @@ export function demoArtwork(W: number, H: number): HTMLCanvasElement {
   return c;
 }
 
-function resample(
-  source: CanvasImageSource,
-  W: number,
-  H: number,
-  factor: number,
-  smooth: boolean,
-) {
-  const sw = Math.max(1, Math.round(W / factor));
-  const sh = Math.max(1, Math.round(H / factor));
-  const small = document.createElement("canvas");
-  small.width = sw;
-  small.height = sh;
-  const sctx = small.getContext("2d")!;
-  sctx.imageSmoothingEnabled = true;
-  sctx.imageSmoothingQuality = "high";
-  sctx.drawImage(source, 0, 0, sw, sh);
-  const out = document.createElement("canvas");
-  out.width = W;
-  out.height = H;
-  const octx = out.getContext("2d")!;
-  octx.imageSmoothingEnabled = smooth;
-  if (smooth) octx.imageSmoothingQuality = "high";
-  octx.drawImage(small, 0, 0, W, H);
-  return out;
+function shadowPass(ctx: Ctx2D, u: number, paint: () => void) {
+  ctx.save();
+  ctx.translate(0, S.shadow.dy * u);
+  ctx.globalAlpha *= S.shadow.alpha;
+  ctx.strokeStyle = "#000000";
+  ctx.fillStyle = "#000000";
+  paint();
+  ctx.restore();
 }
 
-export function derivedLayers(
-  source: CanvasImageSource & object,
-  W: number,
-  H: number,
-): DerivedLayers {
-  const hit = derivedCache.get(source);
-  if (hit && hit.pixelate.width === W && hit.pixelate.height === H) return hit;
-  const u = shotUnit(W, H);
-  const layers = {
-    pixelate: resample(source, W, H, Math.max(12, 20 * u), false),
-    blur: resample(
-      resample(source, W, H, Math.max(12, 24 * u), true),
-      W,
-      H,
-      Math.max(6, 10 * u),
-      true,
-    ),
+function strokeWithShadow(ctx: Ctx2D, color: string, width: number, u: number, path: () => void) {
+  ctx.lineWidth = width;
+  shadowPass(ctx, u, () => {
+    path();
+    ctx.stroke();
+  });
+  path();
+  ctx.strokeStyle = color;
+  ctx.stroke();
+}
+
+function sheen(ctx: Ctx2D, y0: number, y1: number, top: number, stop: number) {
+  const g = ctx.createLinearGradient(0, y0, 0, y1);
+  g.addColorStop(0, `rgba(255, 255, 255, ${top})`);
+  g.addColorStop(stop, "rgba(255, 255, 255, 0)");
+  return g;
+}
+
+function drawArrow(ctx: Ctx2D, a: AnnotationItem, W: number, H: number, u: number) {
+  const g = arrowGeometry(a, W, H, u);
+  if (g.len < 1) return;
+  const path = () => {
+    ctx.beginPath();
+    g.outline.forEach(([x, y], i) => (i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
+    ctx.closePath();
   };
-  derivedCache.set(source, layers);
-  return layers;
+  shadowPass(ctx, u, () => {
+    path();
+    ctx.lineWidth = S.arrow.shadowSpread * u;
+    ctx.fill();
+    ctx.stroke();
+  });
+  path();
+  ctx.fillStyle = a.color;
+  ctx.fill();
 }
 
-export function drawAnnotation(
-  ctx: CanvasRenderingContext2D,
+function drawStep(ctx: Ctx2D, a: AnnotationItem, W: number, H: number, u: number) {
+  const k = S.step;
+  const rad = stepRadius(u);
+  const cx = a.x1 * W;
+  const cy = a.y1 * H;
+  for (const s of k.shadows) {
+    ctx.beginPath();
+    ctx.arc(cx, cy + k.shadowDy * u, rad + s.spread * u, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(0, 0, 0, ${s.alpha})`;
+    ctx.fill();
+  }
+  ctx.beginPath();
+  ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+  ctx.fillStyle = a.color;
+  ctx.fill();
+  ctx.fillStyle = sheen(ctx, cy - rad, cy + rad, k.sheenTop, k.sheenStop);
+  ctx.fill();
+  ctx.lineWidth = k.ring * u;
+  ctx.strokeStyle = k.ringColor;
+  ctx.stroke();
+  ctx.fillStyle = inkOn(a.color);
+  ctx.font = stepFont(u);
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(String(a.step_number ?? 1), cx, cy + k.baselineNudge * u);
+}
+
+function drawText(ctx: Ctx2D, a: AnnotationItem, W: number, H: number, u: number) {
+  if (!a.text) return;
+  const k = S.text;
+  const b = textBox(a, W, H, u);
+  for (const s of k.shadows) {
+    const d = s.spread * u;
+    ctx.beginPath();
+    ctx.roundRect(b.x - d, b.y - d + s.dy * u, b.w + d * 2, b.h + d * 2, b.r + d);
+    ctx.fillStyle = `rgba(0, 0, 0, ${s.alpha})`;
+    ctx.fill();
+  }
+  ctx.beginPath();
+  ctx.roundRect(b.x, b.y, b.w, b.h, b.r);
+  ctx.fillStyle = a.color;
+  ctx.fill();
+  ctx.fillStyle = sheen(ctx, b.y, b.y + b.h, k.sheenTop, k.sheenStop);
+  ctx.fill();
+  ctx.fillStyle = inkOn(a.color);
+  ctx.font = textFont(u);
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText(a.text, b.x + b.padX, b.y + b.h / 2 + k.baselineNudge * u);
+}
+
+export function drawRedaction(
+  ctx: Ctx2D,
   a: AnnotationItem,
   W: number,
   H: number,
-  derived: DerivedLayers | null,
+  cells: RedactionCells | null,
 ) {
+  const u = shotUnit(W, H);
+  const r = rectOf(a, W, H);
+  if (r.w <= 0 || r.h <= 0) return;
+  ctx.save();
+  ctx.beginPath();
+  ctx.roundRect(r.x, r.y, r.w, r.h, Math.min(S.redact.radius * u, r.w / 2, r.h / 2));
+  ctx.clip();
+  const style = redactStyleOf(a);
+  const layer = cells && style !== "solid" ? cells[style] : null;
+  if (layer) {
+    ctx.imageSmoothingEnabled = style === "blur";
+    if (style === "blur") ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(layer, 0, 0, W, H);
+  } else {
+    ctx.fillStyle = style === "solid" ? S.redact.solid : S.redact.pending;
+    ctx.fillRect(r.x, r.y, r.w, r.h);
+  }
+  ctx.restore();
+}
+
+export function drawAnnotation(
+  ctx: Ctx2D,
+  a: AnnotationItem,
+  W: number,
+  H: number,
+  cells: RedactionCells | null,
+) {
+  if (a.kind === "blur") {
+    drawRedaction(ctx, a, W, H, cells);
+    return;
+  }
   const u = shotUnit(W, H);
   ctx.save();
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
   if (a.kind === "arrow") {
-    const g = arrowGeometry(a, W, H, u);
-    ctx.strokeStyle = a.color;
-    ctx.fillStyle = a.color;
-    ctx.lineWidth = g.sw;
-    ctx.beginPath();
-    ctx.moveTo(g.x1, g.y1);
-    ctx.lineTo(g.shaftEndX, g.shaftEndY);
-    ctx.stroke();
-    const [p0, p1, p2] = g.head;
-    if (p0 && p1 && p2) {
-      ctx.beginPath();
-      ctx.moveTo(p0[0], p0[1]);
-      ctx.lineTo(p1[0], p1[1]);
-      ctx.lineTo(p2[0], p2[1]);
-      ctx.closePath();
-      ctx.lineWidth = g.sw * 0.5;
-      ctx.fill();
-      ctx.stroke();
-    }
+    drawArrow(ctx, a, W, H, u);
   } else if (a.kind === "rect") {
     const r = rectOf(a, W, H);
-    ctx.strokeStyle = a.color;
-    ctx.lineWidth = strokeOf(a, u);
-    ctx.beginPath();
-    ctx.roundRect(r.x, r.y, r.w, r.h, 8 * u);
-    ctx.stroke();
+    const rad = Math.min(S.rect.radius * u, r.w / 2, r.h / 2);
+    strokeWithShadow(ctx, a.color, strokeOf(a, u), u, () => {
+      ctx.beginPath();
+      ctx.roundRect(r.x, r.y, r.w, r.h, rad);
+    });
   } else if (a.kind === "ellipse") {
     const e = ellipseOf(a, W, H);
-    ctx.strokeStyle = a.color;
-    ctx.lineWidth = strokeOf(a, u);
-    ctx.beginPath();
-    ctx.ellipse(e.cx, e.cy, e.rx, e.ry, 0, 0, Math.PI * 2);
-    ctx.stroke();
+    strokeWithShadow(ctx, a.color, strokeOf(a, u), u, () => {
+      ctx.beginPath();
+      ctx.ellipse(e.cx, e.cy, e.rx, e.ry, 0, 0, Math.PI * 2);
+    });
   } else if (a.kind === "pen" && a.points?.length) {
-    ctx.strokeStyle = a.color;
-    ctx.lineWidth = strokeOf(a, u);
-    ctx.beginPath();
-    tracePen(ctx, a.points, W, H);
-    ctx.stroke();
+    const points = a.points;
+    strokeWithShadow(ctx, a.color, strokeOf(a, u), u, () => {
+      ctx.beginPath();
+      tracePen(ctx, points, W, H);
+    });
   } else if (a.kind === "highlight") {
     const r = rectOf(a, W, H);
-    ctx.globalAlpha = 0.34;
+    ctx.globalAlpha = S.highlight.alpha;
     ctx.fillStyle = a.color;
     ctx.beginPath();
-    ctx.roundRect(r.x, r.y, r.w, r.h, 4 * u);
+    ctx.roundRect(r.x, r.y, r.w, r.h, Math.min(S.highlight.radius * u, r.w / 2, r.h / 2));
     ctx.fill();
   } else if (a.kind === "spotlight") {
     const r = rectOf(a, W, H);
-    ctx.fillStyle = "rgba(8, 8, 12, 0.56)";
+    const rad = Math.min(S.spotlight.radius * u, r.w / 2, r.h / 2);
+    ctx.fillStyle = S.spotlight.dim;
     ctx.beginPath();
     ctx.rect(0, 0, W, H);
-    ctx.roundRect(r.x, r.y, r.w, r.h, 10 * u);
+    ctx.roundRect(r.x, r.y, r.w, r.h, rad);
     ctx.fill("evenodd");
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.28)";
-    ctx.lineWidth = 1.5 * u;
+    ctx.strokeStyle = S.spotlight.line;
+    ctx.lineWidth = S.spotlight.lineWidth * u;
     ctx.beginPath();
-    ctx.roundRect(r.x, r.y, r.w, r.h, 10 * u);
+    ctx.roundRect(r.x, r.y, r.w, r.h, rad);
     ctx.stroke();
-  } else if (a.kind === "blur") {
-    const r = rectOf(a, W, H);
-    ctx.beginPath();
-    ctx.roundRect(r.x, r.y, r.w, r.h, 6 * u);
-    ctx.clip();
-    const style = redactStyleOf(a);
-    const layer = derived && style !== "solid" ? derived[style] : null;
-    if (layer) {
-      ctx.drawImage(layer, 0, 0, W, H);
-    } else {
-      ctx.fillStyle = style === "solid" ? REDACT_SOLID_FILL : "#1B1B1F";
-      ctx.fillRect(r.x, r.y, r.w, r.h);
-    }
   } else if (a.kind === "step") {
-    const rad = stepRadius(u);
-    const cx = a.x1 * W;
-    const cy = a.y1 * H;
-    ctx.beginPath();
-    ctx.arc(cx, cy, rad, 0, Math.PI * 2);
-    ctx.fillStyle = a.color;
-    ctx.fill();
-    ctx.lineWidth = 2.5 * u;
-    ctx.strokeStyle = "#FFFFFF";
-    ctx.stroke();
-    ctx.fillStyle = inkOn(a.color);
-    ctx.font = `700 ${Math.round(17 * u)}px ${FONT_STACK}`;
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText(String(a.step_number ?? 1), cx, cy + u);
-  } else if (a.kind === "text" && a.text) {
-    const b = textBox(a, W, H, u);
-    ctx.fillStyle = a.color;
-    ctx.beginPath();
-    ctx.roundRect(b.x, b.y, b.w, b.h, b.r);
-    ctx.fill();
-    ctx.fillStyle = inkOn(a.color);
-    ctx.font = textFont(u);
-    ctx.textAlign = "left";
-    ctx.textBaseline = "middle";
-    ctx.fillText(a.text, b.x + b.padX, b.y + b.h / 2 + u);
-  }
-  ctx.restore();
-}
-
-export function renderShotComposite(
-  canvas: HTMLCanvasElement,
-  project: ScreenshotProject,
-  source: (CanvasImageSource & object) | null,
-  targetW?: number,
-  opts: { annotations?: "all" | "redactions" | "none" } = {},
-) {
-  const { W, H, pad, outW, outH } = shotGeometry(project);
-  const scale = targetW ? targetW / outW : 1;
-  canvas.width = Math.round(outW * scale);
-  canvas.height = Math.round(outH * scale);
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-  ctx.setTransform(scale, 0, 0, scale, 0, 0);
-  ctx.imageSmoothingQuality = "high";
-
-  if (project.backdrop.kind !== "transparent") paintBackdrop(ctx, outW, outH, project.backdrop);
-
-  const src = source ?? (!project.image_path ? demoArtwork(W, H) : null);
-  const radius = Math.max(0, Math.min(project.frame.radius, W / 2, H / 2));
-
-  ctx.save();
-  if (project.frame.shadow > 0) {
-    ctx.shadowColor = `rgba(0,0,0,${0.16 + project.frame.shadow * 0.45})`;
-    ctx.shadowBlur = project.frame.shadow * 64 * scale;
-    ctx.shadowOffsetY = project.frame.shadow * 22 * scale;
-  }
-  ctx.beginPath();
-  ctx.roundRect(pad, pad, W, H, radius);
-  ctx.fillStyle = "#FFFFFF";
-  ctx.fill();
-  ctx.restore();
-
-  ctx.save();
-  ctx.beginPath();
-  ctx.roundRect(pad, pad, W, H, radius);
-  ctx.clip();
-  ctx.translate(pad, pad);
-  const cropZoom = Math.max(1, Math.min(2.5, project.crop?.zoom ?? 1));
-  const cropX = Math.max(-0.5, Math.min(0.5, project.crop?.x ?? 0));
-  const cropY = Math.max(-0.5, Math.min(0.5, project.crop?.y ?? 0));
-  const mode = opts.annotations ?? "all";
-
-  // Draw redactions in source-image space BEFORE crop so cropping/zooming never uncovers redacted pixels.
-  let sourceDerived: DerivedLayers | null = null;
-  if (mode !== "none" && src && needsDerivedLayers(project.annotations)) {
-    try {
-      sourceDerived = derivedLayers(src, W, H);
-    } catch {
-      sourceDerived = null;
-    }
-  }
-  if (cropZoom > 1.001) {
-    ctx.save();
-    const t = croppedTransform(W, H, cropZoom, cropX, cropY);
-    ctx.translate(t.tx, t.ty);
-    ctx.scale(t.zoom, t.zoom);
-    ctx.translate(-W / 2, -H / 2);
-    if (src) ctx.drawImage(src, 0, 0, W, H);
-    if (mode !== "none") {
-      for (const a of project.annotations) {
-        if (a.kind === "blur") drawAnnotation(ctx, a, W, H, sourceDerived);
-      }
-    }
-    ctx.restore();
-    if (mode === "all") {
-      for (const a of project.annotations) {
-        if (a.kind === "blur") continue;
-        drawAnnotation(ctx, a, W, H, null);
-      }
-    }
-  } else {
-    if (src) ctx.drawImage(src, 0, 0, W, H);
-    if (mode !== "none") {
-      for (const a of project.annotations) {
-        if (mode === "redactions" && a.kind !== "blur") continue;
-        drawAnnotation(ctx, a, W, H, sourceDerived);
-      }
-    }
+    drawStep(ctx, a, W, H, u);
+  } else if (a.kind === "text") {
+    drawText(ctx, a, W, H, u);
   }
   ctx.restore();
 }

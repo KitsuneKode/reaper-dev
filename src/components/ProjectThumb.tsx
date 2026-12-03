@@ -1,10 +1,10 @@
 import { FileX } from "lucide-react";
 import { memo, useEffect, useRef, useState } from "react";
-import { renderShotComposite } from "../editor/annotations";
 import { drawVideoComposite, onBackdropImageReady, outputGeometry } from "../editor/composite";
+import { loadShotSource, prepareShot, renderShotComposite } from "../editor/shotRender";
 import { mediaUrl } from "../lib/bridge";
 import { backdropCss } from "../lib/presets";
-import type { ReaperProject } from "../lib/types";
+import type { ReaperProject, ScreenshotProject } from "../lib/types";
 
 const THUMB_W = 560;
 const NEAR_VIEWPORT = "400px";
@@ -28,29 +28,83 @@ function useNearViewport<T extends Element>() {
 }
 const POSTER_MS = 6400;
 
-function CanvasThumb({ project, scrub }: { project: ReaperProject; scrub: number | null }) {
+function CanvasThumb({
+  project,
+  scrub,
+  onMissing,
+}: {
+  project: ReaperProject;
+  scrub: number | null;
+  onMissing: () => void;
+}) {
   const ref = useRef<HTMLCanvasElement>(null);
   const at = project.kind === "video" && scrub !== null ? scrub * project.duration_ms : POSTER_MS;
   useEffect(() => {
     const c = ref.current;
-    if (!c) return;
+    if (!c || project.kind !== "video") return;
     const draw = () => {
-      if (project.kind === "video") {
-        const geo = outputGeometry(project);
-        c.width = THUMB_W;
-        c.height = Math.round((THUMB_W * geo.outH) / geo.outW);
-        drawVideoComposite(c, project, at);
-      } else {
-        renderShotComposite(c, project, null, THUMB_W);
-      }
+      const geo = outputGeometry(project);
+      c.width = THUMB_W;
+      c.height = Math.round((THUMB_W * geo.outH) / geo.outW);
+      drawVideoComposite(c, project, at);
     };
     draw();
     if ("fonts" in document) void document.fonts.ready.then(draw);
-    return project.kind === "video" && project.backdrop.kind === "image"
-      ? onBackdropImageReady(draw)
-      : undefined;
+    return project.backdrop.kind === "image" ? onBackdropImageReady(draw) : undefined;
   }, [project, at]);
+  if (project.kind === "screenshot")
+    return <ShotCompositeThumb project={project} onMissing={onMissing} />;
   return <canvas ref={ref} className="block h-full w-full object-cover" />;
+}
+
+/**
+ * A screenshot with marks, a crop or redactions, drawn as it exports. Nothing but the backdrop
+ * shows until the composite is ready, so a redacted pixel never reaches the library.
+ */
+function ShotCompositeThumb({
+  project,
+  onMissing,
+}: {
+  project: ScreenshotProject;
+  onMissing: () => void;
+}) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  const [ready, setReady] = useState(false);
+  const src = mediaUrl(project.image_path);
+  useEffect(() => {
+    const c = ref.current;
+    if (!c) return;
+    let alive = true;
+    let owned: ImageBitmap | null = null;
+    const draw = async () => {
+      const source = src ? await loadShotSource(src, THUMB_W * 2) : null;
+      if (source instanceof ImageBitmap) owned = source;
+      const input = await prepareShot(project, source);
+      if (!alive) return;
+      renderShotComposite(c, input, { width: THUMB_W });
+      setReady(true);
+    };
+    draw().catch(() => {
+      if (alive) onMissing();
+    });
+    const off = project.backdrop.kind === "image" ? onBackdropImageReady(() => void draw()) : undefined;
+    return () => {
+      alive = false;
+      off?.();
+      owned?.close();
+    };
+  }, [project, src, onMissing]);
+  return (
+    <canvas
+      ref={ref}
+      className="block h-full w-full object-cover"
+      style={{ visibility: ready ? "visible" : "hidden" }}
+    />
+  );
+}
+
+function needsComposite(project: ScreenshotProject): boolean {
+  return project.annotations.length > 0 || (project.crop?.zoom ?? 1) > 1.001;
 }
 
 export const ProjectThumb = memo(function ProjectThumb({
@@ -73,17 +127,18 @@ export const ProjectThumb = memo(function ProjectThumb({
     if (v.readyState >= 1 && Number.isFinite(t)) v.currentTime = t;
   }, [scrub, durationMs]);
 
-  if (sample) {
-    return (
-      <div className="absolute inset-0" style={{ background: backdropCss(project.backdrop) }}>
-        <CanvasThumb project={project} scrub={scrub} />
-      </div>
-    );
-  }
   const src =
     project.kind === "video"
       ? mediaUrl(project.proxy_path || project.video_path)
       : mediaUrl(project.image_path);
+  const composite = project.kind === "screenshot" && needsComposite(project);
+  if (sample || (composite && view.near && src && missing !== src)) {
+    return (
+      <div className="absolute inset-0" style={{ background: backdropCss(project.backdrop) }}>
+        <CanvasThumb project={project} scrub={scrub} onMissing={() => setMissing(src)} />
+      </div>
+    );
+  }
   const padPct = Math.min(14, (project.frame.padding / Math.max(1, project.width)) * 100 * 1.2);
   if (!src || missing === src) {
     return (
@@ -93,7 +148,7 @@ export const ProjectThumb = memo(function ProjectThumb({
       </div>
     );
   }
-  const load = view.near || scrub !== null;
+  const load = !composite && (view.near || scrub !== null);
   return (
     <div
       ref={view.ref}

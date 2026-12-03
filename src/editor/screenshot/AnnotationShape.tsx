@@ -1,138 +1,52 @@
 import type { PointerEvent, ReactElement } from "react";
-import type { AnnotationItem } from "../../lib/types";
+import type { AnnotationItem, ScreenshotProject } from "../../lib/types";
 import {
   arrowGeometry,
   ellipseOf,
-  FONT_STACK,
-  inkOn,
   penPathData,
   rectOf,
+  redactionInFrame,
   stepRadius,
   strokeOf,
   textBox,
-  textFont,
 } from "../annotations";
-import { selectionRect, spotlightPath } from "./geometry";
+import { selectionRect } from "./geometry";
 
+/**
+ * Marks are painted on the canvas by the same code as the export. These shapes are only
+ * where the pointer can grab them: transparent, a little wider than the ink.
+ */
 interface ShapeProps {
   a: AnnotationItem;
+  project: Pick<ScreenshotProject, "crop">;
   W: number;
   H: number;
   u: number;
-  isDraft: boolean;
   cursor: string;
   onPointerDown: (e: PointerEvent<SVGElement>) => void;
   onEditText: (a: AnnotationItem) => void;
 }
 
-function ArrowShape({ a, W, H, u, cursor, onPointerDown }: ShapeProps) {
+const HIT = "transparent";
+
+function ArrowHit({ a, W, H, u, cursor, onPointerDown }: ShapeProps) {
   const g = arrowGeometry(a, W, H, u);
   return (
-    <g onPointerDown={onPointerDown} style={{ cursor }}>
-      <line
-        x1={g.x1}
-        y1={g.y1}
-        x2={g.shaftEndX}
-        y2={g.shaftEndY}
-        stroke="transparent"
-        strokeWidth={Math.max(g.sw * 4, 18 * u)}
-        strokeLinecap="round"
-      />
-      <line
-        x1={g.x1}
-        y1={g.y1}
-        x2={g.shaftEndX}
-        y2={g.shaftEndY}
-        stroke={a.color}
-        strokeWidth={g.sw}
-        strokeLinecap="round"
-      />
-      <polygon
-        points={g.head.map((pt) => pt.join(",")).join(" ")}
-        fill={a.color}
-        stroke={a.color}
-        strokeWidth={g.sw * 0.5}
-        strokeLinejoin="round"
-      />
-    </g>
-  );
-}
-
-function BoxShape({ a, W, H, u, cursor, onPointerDown }: ShapeProps) {
-  const r = rectOf(a, W, H);
-  const sw = strokeOf(a, u);
-  return (
-    <g onPointerDown={onPointerDown} style={{ cursor }}>
-      <rect
-        x={r.x}
-        y={r.y}
-        width={r.w}
-        height={r.h}
-        rx={8 * u}
-        fill="none"
-        stroke="transparent"
-        strokeWidth={Math.max(sw * 4, 16 * u)}
-      />
-      <rect
-        x={r.x}
-        y={r.y}
-        width={r.w}
-        height={r.h}
-        rx={8 * u}
-        fill="none"
-        stroke={a.color}
-        strokeWidth={sw}
-      />
-    </g>
-  );
-}
-
-function EllipseShape({ a, W, H, u, cursor, onPointerDown }: ShapeProps) {
-  const e = ellipseOf(a, W, H);
-  const sw = strokeOf(a, u);
-  return (
-    <g onPointerDown={onPointerDown} style={{ cursor }}>
-      <ellipse
-        cx={e.cx}
-        cy={e.cy}
-        rx={e.rx}
-        ry={e.ry}
-        fill="none"
-        stroke="transparent"
-        strokeWidth={Math.max(sw * 4, 16 * u)}
-      />
-      <ellipse
-        cx={e.cx}
-        cy={e.cy}
-        rx={e.rx}
-        ry={e.ry}
-        fill="none"
-        stroke={a.color}
-        strokeWidth={sw}
-      />
-    </g>
-  );
-}
-
-function PenShape({ a, W, H, u, cursor, onPointerDown }: ShapeProps) {
-  if (!a.points?.length) return null;
-  const d = penPathData(a.points, W, H);
-  const sw = strokeOf(a, u);
-  return (
-    <g
+    <line
       onPointerDown={onPointerDown}
       style={{ cursor }}
-      fill="none"
+      x1={g.x1}
+      y1={g.y1}
+      x2={g.x2}
+      y2={g.y2}
+      stroke={HIT}
+      strokeWidth={Math.max(g.sw * 4, 18 * u)}
       strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <path d={d} stroke="transparent" strokeWidth={Math.max(sw * 4, 18 * u)} />
-      <path d={d} stroke={a.color} strokeWidth={sw} />
-    </g>
+    />
   );
 }
 
-function HighlightShape({ a, W, H, u, cursor, onPointerDown }: ShapeProps) {
+function BoxHit({ a, W, H, u, cursor, onPointerDown }: ShapeProps) {
   const r = rectOf(a, W, H);
   return (
     <rect
@@ -142,135 +56,155 @@ function HighlightShape({ a, W, H, u, cursor, onPointerDown }: ShapeProps) {
       y={r.y}
       width={r.w}
       height={r.h}
-      rx={4 * u}
-      fill={a.color}
-      fillOpacity={0.32}
+      fill="none"
+      stroke={HIT}
+      strokeWidth={Math.max(strokeOf(a, u) * 4, 16 * u)}
     />
   );
 }
 
-function RedactShape({ a, W, H, u, isDraft, cursor, onPointerDown }: ShapeProps) {
+function EllipseHit({ a, W, H, u, cursor, onPointerDown }: ShapeProps) {
+  const e = ellipseOf(a, W, H);
+  return (
+    <ellipse
+      onPointerDown={onPointerDown}
+      style={{ cursor }}
+      cx={e.cx}
+      cy={e.cy}
+      rx={e.rx}
+      ry={e.ry}
+      fill="none"
+      stroke={HIT}
+      strokeWidth={Math.max(strokeOf(a, u) * 4, 16 * u)}
+    />
+  );
+}
+
+function PenHit({ a, W, H, u, cursor, onPointerDown }: ShapeProps) {
+  if (!a.points?.length) return null;
+  return (
+    <path
+      onPointerDown={onPointerDown}
+      style={{ cursor }}
+      d={penPathData(a.points, W, H)}
+      fill="none"
+      stroke={HIT}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      strokeWidth={Math.max(strokeOf(a, u) * 4, 18 * u)}
+    />
+  );
+}
+
+function AreaHit({ a, W, H, cursor, onPointerDown }: ShapeProps) {
   const r = rectOf(a, W, H);
   return (
     <rect
       onPointerDown={onPointerDown}
       style={{ cursor }}
+      x={r.x}
+      y={r.y}
+      width={r.w}
+      height={r.h}
+      fill={HIT}
+    />
+  );
+}
+
+function RedactHit(props: ShapeProps) {
+  return <AreaHit {...props} a={redactionInFrame(props.project, props.a, props.W, props.H)} />;
+}
+
+function StepHit({ a, W, H, u, cursor, onPointerDown }: ShapeProps) {
+  return (
+    <circle
+      onPointerDown={onPointerDown}
+      style={{ cursor }}
+      cx={a.x1 * W}
+      cy={a.y1 * H}
+      r={stepRadius(u)}
+      fill={HIT}
+    />
+  );
+}
+
+function TextHit({ a, W, H, u, cursor, onPointerDown, onEditText }: ShapeProps) {
+  if (!a.text) return null;
+  const b = textBox(a, W, H, u);
+  return (
+    <rect
+      onPointerDown={onPointerDown}
+      onDoubleClick={(e) => {
+        e.stopPropagation();
+        onEditText(a);
+      }}
+      style={{ cursor }}
+      x={b.x}
+      y={b.y}
+      width={b.w}
+      height={b.h}
+      rx={b.r}
+      fill={HIT}
+    />
+  );
+}
+
+const HITS: Record<AnnotationItem["kind"], (props: ShapeProps) => ReactElement | null> = {
+  arrow: ArrowHit,
+  rect: BoxHit,
+  ellipse: EllipseHit,
+  pen: PenHit,
+  highlight: AreaHit,
+  blur: RedactHit,
+  step: StepHit,
+  text: TextHit,
+  spotlight: BoxHit,
+};
+
+export function AnnotationShape(props: ShapeProps) {
+  const Hit = HITS[props.a.kind];
+  return (
+    <g data-mark={props.a.id}>
+      <Hit {...props} />
+    </g>
+  );
+}
+
+interface OutlineProps {
+  a: AnnotationItem;
+  project: Pick<ScreenshotProject, "crop">;
+  W: number;
+  H: number;
+  u: number;
+}
+
+function inFrame({ a, project, W, H }: OutlineProps) {
+  return a.kind === "blur" ? redactionInFrame(project, a, W, H) : a;
+}
+
+/** The bounds of a redaction while it is dragged out; its real pixels are on the canvas. */
+export function DraftOutline(props: OutlineProps) {
+  const { W, H, u } = props;
+  const r = rectOf(inFrame(props), W, H);
+  return (
+    <rect
       x={r.x}
       y={r.y}
       width={r.w}
       height={r.h}
       rx={6 * u}
-      fill={isDraft ? "rgba(127,127,127,0.25)" : "transparent"}
-      stroke={isDraft ? "rgba(255,255,255,0.9)" : "none"}
+      fill="none"
+      stroke="var(--annot-halo)"
       strokeDasharray={`${6 * u} ${4 * u}`}
       strokeWidth={1.5 * u}
+      style={{ mixBlendMode: "difference", pointerEvents: "none" }}
     />
   );
 }
 
-function StepShape({ a, W, H, u, cursor, onPointerDown }: ShapeProps) {
-  return (
-    <g onPointerDown={onPointerDown} style={{ cursor }}>
-      <circle
-        cx={a.x1 * W}
-        cy={a.y1 * H}
-        r={stepRadius(u)}
-        fill={a.color}
-        stroke="var(--annot-halo)"
-        strokeWidth={2.5 * u}
-      />
-      <text
-        x={a.x1 * W}
-        y={a.y1 * H + u}
-        textAnchor="middle"
-        dominantBaseline="central"
-        fill={inkOn(a.color)}
-        style={{
-          font: `700 ${Math.round(17 * u)}px ${FONT_STACK}`,
-          pointerEvents: "none",
-        }}
-      >
-        {a.step_number ?? 1}
-      </text>
-    </g>
-  );
-}
-
-function TextShape({ a, W, H, u, cursor, onPointerDown, onEditText }: ShapeProps) {
-  if (!a.text) return null;
-  const b = textBox(a, W, H, u);
-  return (
-    <g
-      onPointerDown={onPointerDown}
-      style={{ cursor }}
-      onDoubleClick={(e) => {
-        e.stopPropagation();
-        onEditText(a);
-      }}
-    >
-      <rect x={b.x} y={b.y} width={b.w} height={b.h} rx={b.r} fill={a.color} />
-      <text
-        x={b.x + b.padX}
-        y={b.y + b.h / 2 + u}
-        dominantBaseline="central"
-        fill={inkOn(a.color)}
-        style={{ font: textFont(u), pointerEvents: "none" }}
-      >
-        {a.text}
-      </text>
-    </g>
-  );
-}
-
-function SpotlightShape({ a, W, H, u, cursor, onPointerDown }: ShapeProps) {
-  const r = rectOf(a, W, H);
-  const rad = 10 * u;
-  return (
-    <g onPointerDown={onPointerDown} style={{ cursor }}>
-      <path d={spotlightPath(r, W, H, rad)} fill="var(--annot-spot)" fillRule="evenodd" />
-      <rect
-        x={r.x}
-        y={r.y}
-        width={r.w}
-        height={r.h}
-        rx={rad}
-        fill="none"
-        stroke="var(--annot-spot-line)"
-        strokeWidth={1.5 * u}
-      />
-    </g>
-  );
-}
-
-const SHAPES: Record<AnnotationItem["kind"], (props: ShapeProps) => ReactElement | null> = {
-  arrow: ArrowShape,
-  rect: BoxShape,
-  ellipse: EllipseShape,
-  pen: PenShape,
-  highlight: HighlightShape,
-  blur: RedactShape,
-  step: StepShape,
-  text: TextShape,
-  spotlight: SpotlightShape,
-};
-
-export function AnnotationShape(props: ShapeProps) {
-  const Shape = SHAPES[props.a.kind];
-  return <Shape {...props} />;
-}
-
-export function SelectionOutline({
-  a,
-  W,
-  H,
-  u,
-}: {
-  a: AnnotationItem;
-  W: number;
-  H: number;
-  u: number;
-}) {
-  const r = selectionRect(a, W, H, u);
+export function SelectionOutline(props: OutlineProps) {
+  const { W, H, u } = props;
+  const r = selectionRect(inFrame(props), W, H, u);
   const pad = 6 * u;
   return (
     <rect

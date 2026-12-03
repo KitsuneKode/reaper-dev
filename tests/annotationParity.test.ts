@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
-  type DerivedLayers,
   drawAnnotation,
   ellipseOf,
-  needsDerivedLayers,
+  needsRedactionCells,
+  type RedactionCells,
   penPathData,
   REDACT_SOLID_FILL,
   redactStyleOf,
@@ -169,7 +169,7 @@ describe("pen", () => {
     expect(penPathData([], 100, 100)).toBe("");
   });
 
-  test("exports as a crisp round-capped Canvas2D stroke", () => {
+  test("exports as a crisp round-capped Canvas2D stroke over its drop shadow", () => {
     const { ctx, calls } = recorder();
     const a = mark({
       kind: "pen",
@@ -186,7 +186,9 @@ describe("pen", () => {
     const order = names(calls).filter((n) =>
       ["beginPath", "moveTo", "quadraticCurveTo", "lineTo", "stroke"].includes(n),
     );
-    expect(order).toEqual(["beginPath", "moveTo", "quadraticCurveTo", "lineTo", "stroke"]);
+    const trace = ["beginPath", "moveTo", "quadraticCurveTo", "lineTo", "stroke"];
+    expect(order).toEqual([...trace, ...trace]);
+    expect(argsOf(calls, "set:strokeStyle").at(-1)).toEqual(["#FF453A"]);
   });
 
   test("a pen without points draws nothing", () => {
@@ -216,7 +218,7 @@ describe("redact styles", () => {
   const derived = {
     pixelate: { tag: "pixelate" },
     blur: { tag: "blur" },
-  } as unknown as DerivedLayers;
+  } as unknown as RedactionCells;
 
   test("existing projects default to pixelate; legacy text and redact_style both read", () => {
     expect(redactStyleOf(redact())).toBe("pixelate");
@@ -226,13 +228,15 @@ describe("redact styles", () => {
     expect(redactStyleOf(redact({ redact_style: "solid", text: "blur" }))).toBe("solid");
   });
 
-  test("pixelate and blur paint their derived layer clipped to the box", () => {
+  test("pixelate and blur paint their cells clipped to the box, stretched over the image", () => {
     for (const style of ["pixelate", "blur"] as const) {
       const { ctx, calls } = recorder();
       drawAnnotation(ctx, redact({ redact_style: style }), W, H, derived);
       expect(names(calls)).toContain("clip");
       const [args] = argsOf(calls, "drawImage");
       expect(args?.[0]).toBe(derived[style]);
+      expect(args?.slice(1)).toEqual([0, 0, W, H]);
+      expect(argsOf(calls, "set:imageSmoothingEnabled")).toContainEqual([style === "blur"]);
     }
   });
 
@@ -247,11 +251,11 @@ describe("redact styles", () => {
     [0.1 * W, 0.2 * H, 0.4 * W, 0.4 * H].forEach((v, i) => expect(box?.[i]).toBeCloseTo(v, 6));
   });
 
-  test("derived layers are only built when a pixelate or blur redaction needs them", () => {
-    expect(needsDerivedLayers([redact({ redact_style: "solid" }), mark({})])).toBe(false);
-    expect(needsDerivedLayers([redact()])).toBe(true);
-    expect(needsDerivedLayers([redact({ redact_style: "blur" })])).toBe(true);
-    expect(needsDerivedLayers([])).toBe(false);
+  test("redaction cells are only built when a pixelate or blur redaction needs them", () => {
+    expect(needsRedactionCells([redact({ redact_style: "solid" }), mark({})])).toBe(false);
+    expect(needsRedactionCells([redact()])).toBe(true);
+    expect(needsRedactionCells([redact({ redact_style: "blur" })])).toBe(true);
+    expect(needsRedactionCells([])).toBe(false);
   });
 
   test("the inspector offers all three styles", () => {

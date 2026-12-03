@@ -375,6 +375,29 @@ export async function exportPng(
   }
 }
 
+/** Saves (and optionally copies) a PNG sent as raw bytes: no base64 on either side. */
+export async function exportPngBlob(
+  png: Blob,
+  filename: string,
+  copy: boolean,
+): Promise<{ path?: string; copied: boolean }> {
+  const q = new URLSearchParams({ filename, copy: copy ? "1" : "0" });
+  try {
+    return await httpJson(`/api/export/png?${q.toString()}`, {
+      method: "POST",
+      body: png,
+      headers: { "Content-Type": "image/png" },
+    });
+  } catch (err) {
+    if (copy && navigator.clipboard && "ClipboardItem" in window) {
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
+      return { copied: true };
+    }
+    if (err instanceof Error) throw err;
+    throw new Error("PNG export failed", { cause: err });
+  }
+}
+
 export async function revealInFiles(path: string): Promise<void> {
   await httpJson<{ ok: boolean }>("/api/reveal", {
     method: "POST",

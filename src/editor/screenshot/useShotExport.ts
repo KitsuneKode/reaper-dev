@@ -1,23 +1,23 @@
 import { type RefObject, useCallback, useRef, useState } from "react";
 import type { EditorNote } from "../../hooks/useEditorNote";
-import { exportPng, ocrImageRemote } from "../../lib/bridge";
+import { exportPngBlob } from "../../lib/bridge";
 import { errorText } from "../../lib/dom";
 import { fileName, isAbsolutePath } from "../../lib/files";
-import { safeFileName } from "../../lib/shotActions";
+import { ocrScreenshot, safeFileName } from "../../lib/shotActions";
 import type { ScreenshotProject } from "../../lib/types";
-import { renderShotComposite } from "../annotations";
+import { encodeShotPng, prepareShot, type ShotSource } from "../shotRender";
 
 export type ShotTask = "copy" | "save" | "ocr";
 
 interface ExportDeps {
   projectRef: RefObject<ScreenshotProject>;
-  img: HTMLImageElement | null;
+  source: ShotSource | null;
   onChange: (next: ScreenshotProject) => void;
   onBack: () => void;
   notify: (note: EditorNote) => void;
 }
 
-export function useShotExport({ projectRef, img, onChange, onBack, notify }: ExportDeps) {
+export function useShotExport({ projectRef, source, onChange, onBack, notify }: ExportDeps) {
   const [busy, setBusy] = useState<ShotTask | null>(null);
   const busyRef = useRef(false);
   const flash = notify;
@@ -26,17 +26,18 @@ export function useShotExport({ projectRef, img, onChange, onBack, notify }: Exp
     async (copy: boolean, closeAfter = false) => {
       if (busyRef.current) return;
       const p = projectRef.current;
-      if (p.image_path && (!img?.complete || img.naturalWidth === 0)) {
+      if (p.image_path && !source) {
         flash({ text: "Image is still loading", error: true });
         return;
       }
       busyRef.current = true;
       setBusy(copy ? "copy" : "save");
       try {
-        const c = document.createElement("canvas");
-        renderShotComposite(c, p, img, undefined, { annotations: "all" });
+        const png = await encodeShotPng(await prepareShot(p, source));
+        performance.mark("reaper:shot-encoded");
         const name = `${safeFileName(p.title || p.id, p.id)}.png`;
-        const res = await exportPng(c.toDataURL("image/png"), name, copy);
+        const res = await exportPngBlob(png, name, copy);
+        performance.mark("reaper:shot-exported");
         const cur = projectRef.current;
         if (isAbsolutePath(res.path) && res.path !== cur.picture_path)
           onChange({ ...cur, picture_path: res.path });
@@ -50,7 +51,7 @@ export function useShotExport({ projectRef, img, onChange, onBack, notify }: Exp
         setBusy(null);
       }
     },
-    [flash, img, onBack, onChange, projectRef],
+    [flash, source, onBack, onChange, projectRef],
   );
 
   const recognizeText = useCallback(async () => {
@@ -63,21 +64,7 @@ export function useShotExport({ projectRef, img, onChange, onBack, notify }: Exp
     busyRef.current = true;
     setBusy("ocr");
     try {
-      const hasRedactions = p.annotations.some((a) => a.kind === "blur");
-      const hasCrop = (p.crop?.zoom ?? 1) > 1.001;
-      let dataUrl: string | undefined;
-      if ((hasRedactions || hasCrop) && img?.complete && img.naturalWidth > 0) {
-        const c = document.createElement("canvas");
-        renderShotComposite(
-          c,
-          { ...p, frame: { ...p.frame, padding: 0, radius: 0, shadow: 0 } },
-          img,
-          undefined,
-          { annotations: "redactions" },
-        );
-        dataUrl = c.toDataURL("image/png");
-      }
-      const res = await ocrImageRemote(p.image_path, true, dataUrl);
+      const res = await ocrScreenshot(p, source);
       if (!res.text) {
         flash({ text: "No text detected" });
         return;
@@ -91,7 +78,7 @@ export function useShotExport({ projectRef, img, onChange, onBack, notify }: Exp
       busyRef.current = false;
       setBusy(null);
     }
-  }, [flash, img, onChange, projectRef]);
+  }, [flash, source, onChange, projectRef]);
 
   return { busy, flash, exportImage, recognizeText };
 }

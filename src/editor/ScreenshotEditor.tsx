@@ -2,7 +2,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useEditorNote } from "../hooks/useEditorNote";
 import { mediaUrl } from "../lib/bridge";
 import type { AnnotationItem, AnnotationTool, ScreenshotProject } from "../lib/types";
-import { type RedactStyle, shotGeometry, shotUnit } from "./annotations";
+import {
+  demoArtwork,
+  privacySignature,
+  type RedactStyle,
+  shotGeometry,
+  shotUnit,
+} from "./annotations";
 import { DEFAULT_COLOR } from "./screenshot/constants";
 import { keepSelection } from "./screenshot/geometry";
 import { ShotCanvas, type ShotDims } from "./screenshot/ShotCanvas";
@@ -12,7 +18,7 @@ import { ShotToolbar } from "./screenshot/ShotToolbar";
 import { useShotDrawing } from "./screenshot/useShotDrawing";
 import { useShotExport } from "./screenshot/useShotExport";
 import { useShotHistory } from "./screenshot/useShotHistory";
-import { useShotImage } from "./screenshot/useShotImage";
+import { useRedactionCells, useShotImage } from "./screenshot/useShotImage";
 import { useShotKeyboard } from "./screenshot/useShotKeyboard";
 
 interface ScreenshotEditorProps {
@@ -22,12 +28,33 @@ interface ScreenshotEditorProps {
   canReveal?: boolean;
 }
 
+/** An exported picture stops standing for the shot once what its redactions hide changes. */
+function useStalePictureGuard(
+  project: ScreenshotProject,
+  onChange: (next: ScreenshotProject) => void,
+) {
+  const privacy = useRef(privacySignature(project));
+  return useCallback(
+    (next: ScreenshotProject) => {
+      const key = privacySignature(next);
+      if (key === privacy.current) {
+        onChange(next);
+        return;
+      }
+      privacy.current = key;
+      onChange(next.picture_path ? { ...next, picture_path: null } : next);
+    },
+    [onChange],
+  );
+}
+
 export function ScreenshotEditor({
   project,
-  onChange,
+  onChange: onProjectChange,
   onBack,
   canReveal = false,
 }: ScreenshotEditorProps) {
+  const onChange = useStalePictureGuard(project, onProjectChange);
   const [tool, setTool] = useState<AnnotationTool>("arrow");
   const [color, setColor] = useState(DEFAULT_COLOR);
   const [strokeWidth, setStrokeWidth] = useState(4);
@@ -41,10 +68,12 @@ export function ScreenshotEditor({
 
   const { W, H, pad, outW, outH } = shotGeometry(project);
   const dims: ShotDims = { W, H, pad, outW, outH, u: shotUnit(W, H) };
-  const img = useShotImage(mediaUrl(project.image_path));
+  const loaded = useShotImage(mediaUrl(project.image_path));
+  const source = project.image_path ? loaded : demoArtwork(W, H);
+  const cells = useRedactionCells(source, W, H);
   const history = useShotHistory(projectRef, onChange);
   const notify = useEditorNote(canReveal);
-  const output = useShotExport({ projectRef, img, onChange, onBack, notify });
+  const output = useShotExport({ projectRef, source, onChange, onBack, notify });
   const drawing = useShotDrawing({
     tool,
     color,
@@ -53,7 +82,6 @@ export function ScreenshotEditor({
     W,
     H,
     u: dims.u,
-    annotations: project.annotations,
     projectRef,
     history,
     setSelectedId,
@@ -117,7 +145,8 @@ export function ScreenshotEditor({
       <div className="flex min-h-0 flex-1 flex-col gap-2.5 lg:flex-row">
         <ShotCanvas
           project={project}
-          img={img}
+          source={source}
+          cells={cells}
           dims={dims}
           tool={tool}
           color={color}

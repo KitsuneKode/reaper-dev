@@ -5,11 +5,11 @@ import { Spinner } from "@/components/ui/spinner";
 import { useFlash } from "../../hooks/useFlash";
 import { SPRING_SNAPPY } from "../../lib/motionTokens";
 import { shotGeometry } from "../../editor/annotations";
-import { mediaUrl, ocrImageRemote } from "../../lib/bridge";
+import { mediaUrl } from "../../lib/bridge";
 import { errorText } from "../../lib/dom";
 import { revealPathOf } from "../../lib/files";
 import { isSampleProject } from "../../lib/presets";
-import { copyScreenshot, shotFilePath } from "../../lib/shotActions";
+import { copyScreenshot, ocrScreenshot, shotFilePath } from "../../lib/shotActions";
 import { relativeTime } from "../../lib/time";
 import type { ReaperProject, ScreenshotProject } from "../../lib/types";
 import { Hint } from "../hint";
@@ -83,7 +83,7 @@ function useShotCardActions(
     }
     setBusy("ocr");
     try {
-      const res = await ocrImageRemote(project.image_path, true);
+      const res = await ocrScreenshot(project);
       if (!res.text) {
         onToast("No text found in this shot");
         return;

@@ -3,12 +3,11 @@ import {
   type RefObject,
   useCallback,
   useEffect,
-  useMemo,
   useRef,
   useState,
 } from "react";
 import type { AnnotationItem, AnnotationTool, ScreenshotProject } from "../../lib/types";
-import type { RedactStyle } from "../annotations";
+import { frameToSource, type RedactStyle } from "../annotations";
 import { newAnnotationId } from "./constants";
 import {
   constrainSquare,
@@ -43,7 +42,6 @@ interface DrawingDeps {
   W: number;
   H: number;
   u: number;
-  annotations: AnnotationItem[];
   projectRef: RefObject<ScreenshotProject>;
   history: ShotHistory;
   setSelectedId: (id: string | null) => void;
@@ -85,7 +83,6 @@ export function useShotDrawing({
   W,
   H,
   u,
-  annotations,
   projectRef,
   history,
   setSelectedId,
@@ -119,6 +116,9 @@ export function useShotDrawing({
       y: Math.max(0, Math.min(1, (clientY - r.top) / Math.max(1, r.height))),
     };
   };
+
+  const toSpace = (kind: AnnotationItem["kind"] | AnnotationTool, p: { x: number; y: number }) =>
+    kind === "blur" ? frameToSource(projectRef.current, W, H, p.x, p.y) : p;
 
   const newItem = useCallback(
     (kind: AnnotationItem["kind"], x: number, y: number, extra: Partial<AnnotationItem> = {}) => ({
@@ -200,7 +200,8 @@ export function useShotDrawing({
     }
     e.currentTarget.setPointerCapture(e.pointerId);
     drawPointerRef.current = e.pointerId;
-    setDraft(newItem(tool, p.x, p.y, draftExtras(tool, p, redactStyle)));
+    const at = toSpace(tool, p);
+    setDraft(newItem(tool, at.x, at.y, draftExtras(tool, at, redactStyle)));
   };
 
   const onItemDown = (a: AnnotationItem) => (e: ReactPointerEvent<SVGElement>) => {
@@ -208,7 +209,7 @@ export function useShotDrawing({
     e.stopPropagation();
     setSelectedId(a.id);
     svgRef.current?.setPointerCapture(e.pointerId);
-    const p = toNorm(e.clientX, e.clientY);
+    const p = toSpace(a.kind, toNorm(e.clientX, e.clientY));
     dragRef.current = {
       id: e.pointerId,
       itemId: a.id,
@@ -238,11 +239,14 @@ export function useShotDrawing({
     const p = toNorm(e.clientX, e.clientY);
     const current = draftRef.current;
     if (drawPointerRef.current === e.pointerId && current) {
-      setDraft(growDraft(current, p, e.shiftKey, W, H, u));
+      setDraft(growDraft(current, toSpace(current.kind, p), e.shiftKey, W, H, u));
       return;
     }
     const d = dragRef.current;
-    if (d && d.id === e.pointerId) dragTo(d, p.x, p.y);
+    if (d && d.id === e.pointerId) {
+      const at = toSpace(d.orig.kind, p);
+      dragTo(d, at.x, at.y);
+    }
   };
 
   const onStageUp = (e: SvgPointer) => {
@@ -264,11 +268,6 @@ export function useShotDrawing({
     setDraft(null);
   };
 
-  const visible = useMemo(
-    () => (draft ? [...annotations, draft] : annotations),
-    [draft, annotations],
-  );
-
   return {
     svgRef,
     textInputRef,
@@ -279,7 +278,6 @@ export function useShotDrawing({
     commitText,
     cancelText,
     editText,
-    visible,
     onStageDown,
     onItemDown,
     onStageMove,

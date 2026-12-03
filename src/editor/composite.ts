@@ -287,6 +287,22 @@ function getBackdropImage(path: string | null | undefined): HTMLImageElement | n
   return entry.ready && entry.img.naturalWidth > 0 ? entry.img : null;
 }
 
+export function whenBackdropReady(b: BackdropConfig, timeoutMs = 3000): Promise<void> {
+  if (b.kind !== "image" || getBackdropImage(b.image_path)) return Promise.resolve();
+  const url = mediaUrl(b.image_path);
+  const entry = url ? backdropImages.get(url) : undefined;
+  if (!entry) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      window.clearTimeout(timer);
+      resolve();
+    };
+    const timer = window.setTimeout(done, timeoutMs);
+    entry.img.addEventListener("load", done, { once: true });
+    entry.img.addEventListener("error", done, { once: true });
+  });
+}
+
 export function paintBackdrop(ctx: Ctx2D, w: number, h: number, b: BackdropConfig) {
   if (b.kind === "image") {
     const img = getBackdropImage(b.image_path);

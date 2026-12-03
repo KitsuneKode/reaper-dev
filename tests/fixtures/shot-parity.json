@@ -1,0 +1,622 @@
+{
+ "_doc": "Golden screenshots for the preview/export parity check (scripts/shot-parity.ts). Every mark kind, a crop with redactions under it, marks crossing the rounded corner, one- and two-digit steps, large text at a 3200-px source.",
+ "fixtures": {
+  "every-mark": {
+   "kind": "screenshot",
+   "id": "every-mark",
+   "title": "every-mark",
+   "created_at": "2026-12-03T00:00:00.000Z",
+   "image_path": "/fixture/every-mark.png",
+   "width": 1600,
+   "height": 1000,
+   "backdrop": {
+    "kind": "gradient",
+    "color_a": "#1f294a",
+    "color_b": "#3f5fb5",
+    "color_c": "#bbcce0",
+    "angle": 135,
+    "image_path": null,
+    "image_blur": 0
+   },
+   "frame": {
+    "padding": 80,
+    "radius": 40,
+    "shadow": 0.5,
+    "inset": 0,
+    "aspect": "auto",
+    "browser_bar": false
+   },
+   "annotations": [
+    {
+     "id": "arrow",
+     "kind": "arrow",
+     "x1": 0.62,
+     "y1": 0.78,
+     "x2": 0.46,
+     "y2": 0.52,
+     "color": "#FF453A",
+     "stroke_width": 6
+    },
+    {
+     "id": "rect",
+     "kind": "rect",
+     "x1": 0.3,
+     "y1": 0.3,
+     "x2": 0.52,
+     "y2": 0.48,
+     "color": "#F5A524",
+     "stroke_width": 4
+    },
+    {
+     "id": "ellipse",
+     "kind": "ellipse",
+     "x1": 0.7,
+     "y1": 0.1,
+     "x2": 0.92,
+     "y2": 0.32,
+     "color": "#7FBF7A",
+     "stroke_width": 3
+    },
+    {
+     "id": "pen",
+     "kind": "pen",
+     "x1": 0.08,
+     "y1": 0.57,
+     "x2": 0.34,
+     "y2": 0.67,
+     "color": "#9D8CF0",
+     "stroke_width": 4,
+     "points": [
+      {
+       "x": 0.08,
+       "y": 0.57
+      },
+      {
+       "x": 0.092,
+       "y": 0.5867
+      },
+      {
+       "x": 0.104,
+       "y": 0.6033
+      },
+      {
+       "x": 0.116,
+       "y": 0.62
+      },
+      {
+       "x": 0.128,
+       "y": 0.6367
+      },
+      {
+       "x": 0.14,
+       "y": 0.6533
+      },
+      {
+       "x": 0.152,
+       "y": 0.67
+      },
+      {
+       "x": 0.164,
+       "y": 0.57
+      },
+      {
+       "x": 0.176,
+       "y": 0.5867
+      },
+      {
+       "x": 0.188,
+       "y": 0.6033
+      },
+      {
+       "x": 0.2,
+       "y": 0.62
+      },
+      {
+       "x": 0.212,
+       "y": 0.6367
+      },
+      {
+       "x": 0.224,
+       "y": 0.6533
+      },
+      {
+       "x": 0.236,
+       "y": 0.67
+      },
+      {
+       "x": 0.248,
+       "y": 0.57
+      },
+      {
+       "x": 0.26,
+       "y": 0.5867
+      },
+      {
+       "x": 0.272,
+       "y": 0.6033
+      },
+      {
+       "x": 0.284,
+       "y": 0.62
+      },
+      {
+       "x": 0.296,
+       "y": 0.6367
+      },
+      {
+       "x": 0.308,
+       "y": 0.6533
+      },
+      {
+       "x": 0.32,
+       "y": 0.67
+      },
+      {
+       "x": 0.332,
+       "y": 0.57
+      }
+     ]
+    },
+    {
+     "id": "highlight",
+     "kind": "highlight",
+     "x1": 0.36,
+     "y1": 0.84,
+     "x2": 0.62,
+     "y2": 0.9,
+     "color": "#F5A524",
+     "stroke_width": 4
+    },
+    {
+     "id": "spotlight",
+     "kind": "spotlight",
+     "x1": 0.72,
+     "y1": 0.56,
+     "x2": 0.94,
+     "y2": 0.74,
+     "color": "#FFFFFF",
+     "stroke_width": 4
+    },
+    {
+     "id": "step1",
+     "kind": "step",
+     "x1": 0.3,
+     "y1": 0.3,
+     "x2": 0.3,
+     "y2": 0.3,
+     "color": "#F5A524",
+     "stroke_width": 4,
+     "step_number": 1
+    },
+    {
+     "id": "step12",
+     "kind": "step",
+     "x1": 0.86,
+     "y1": 0.86,
+     "x2": 0.86,
+     "y2": 0.86,
+     "color": "#FFFFFF",
+     "stroke_width": 4,
+     "step_number": 12
+    },
+    {
+     "id": "text",
+     "kind": "text",
+     "x1": 0.08,
+     "y1": 0.12,
+     "x2": 0.08,
+     "y2": 0.12,
+     "color": "#9D8CF0",
+     "stroke_width": 4,
+     "text": "Merge checks passed \u2014 ship it"
+    },
+    {
+     "id": "text-dark",
+     "kind": "text",
+     "x1": 0.4,
+     "y1": 0.66,
+     "x2": 0.4,
+     "y2": 0.66,
+     "color": "#0A0A0A",
+     "stroke_width": 4,
+     "text": "Owner: kuwai"
+    },
+    {
+     "id": "pixelate",
+     "kind": "blur",
+     "x1": 0.06,
+     "y1": 0.22,
+     "x2": 0.24,
+     "y2": 0.34,
+     "color": "#000000",
+     "stroke_width": 4,
+     "redact_style": "pixelate",
+     "text": "pixelate"
+    },
+    {
+     "id": "blurred",
+     "kind": "blur",
+     "x1": 0.06,
+     "y1": 0.4,
+     "x2": 0.24,
+     "y2": 0.5,
+     "color": "#000000",
+     "stroke_width": 4,
+     "redact_style": "blur",
+     "text": "blur"
+    },
+    {
+     "id": "solid",
+     "kind": "blur",
+     "x1": 0.74,
+     "y1": 0.38,
+     "x2": 0.92,
+     "y2": 0.46,
+     "color": "#000000",
+     "stroke_width": 4,
+     "redact_style": "solid",
+     "text": "solid"
+    },
+    {
+     "id": "corner",
+     "kind": "rect",
+     "x1": -0.02,
+     "y1": -0.03,
+     "x2": 0.1,
+     "y2": 0.08,
+     "color": "#FF453A",
+     "stroke_width": 6
+    }
+   ],
+   "crop": null
+  },
+  "crop-redact": {
+   "kind": "screenshot",
+   "id": "crop-redact",
+   "title": "crop-redact",
+   "created_at": "2026-12-03T00:00:00.000Z",
+   "image_path": "/fixture/crop-redact.png",
+   "width": 1600,
+   "height": 1000,
+   "backdrop": {
+    "kind": "gradient",
+    "color_a": "#1f294a",
+    "color_b": "#3f5fb5",
+    "color_c": "#bbcce0",
+    "angle": 135,
+    "image_path": null,
+    "image_blur": 0
+   },
+   "frame": {
+    "padding": 64,
+    "radius": 24,
+    "shadow": 0.35,
+    "inset": 0,
+    "aspect": "auto",
+    "browser_bar": false
+   },
+   "annotations": [
+    {
+     "id": "arrow",
+     "kind": "arrow",
+     "x1": 0.62,
+     "y1": 0.78,
+     "x2": 0.46,
+     "y2": 0.52,
+     "color": "#FF453A",
+     "stroke_width": 6
+    },
+    {
+     "id": "rect",
+     "kind": "rect",
+     "x1": 0.3,
+     "y1": 0.3,
+     "x2": 0.52,
+     "y2": 0.48,
+     "color": "#F5A524",
+     "stroke_width": 4
+    },
+    {
+     "id": "ellipse",
+     "kind": "ellipse",
+     "x1": 0.7,
+     "y1": 0.1,
+     "x2": 0.92,
+     "y2": 0.32,
+     "color": "#7FBF7A",
+     "stroke_width": 3
+    },
+    {
+     "id": "pen",
+     "kind": "pen",
+     "x1": 0.08,
+     "y1": 0.57,
+     "x2": 0.34,
+     "y2": 0.67,
+     "color": "#9D8CF0",
+     "stroke_width": 4,
+     "points": [
+      {
+       "x": 0.08,
+       "y": 0.57
+      },
+      {
+       "x": 0.092,
+       "y": 0.5867
+      },
+      {
+       "x": 0.104,
+       "y": 0.6033
+      },
+      {
+       "x": 0.116,
+       "y": 0.62
+      },
+      {
+       "x": 0.128,
+       "y": 0.6367
+      },
+      {
+       "x": 0.14,
+       "y": 0.6533
+      },
+      {
+       "x": 0.152,
+       "y": 0.67
+      },
+      {
+       "x": 0.164,
+       "y": 0.57
+      },
+      {
+       "x": 0.176,
+       "y": 0.5867
+      },
+      {
+       "x": 0.188,
+       "y": 0.6033
+      },
+      {
+       "x": 0.2,
+       "y": 0.62
+      },
+      {
+       "x": 0.212,
+       "y": 0.6367
+      },
+      {
+       "x": 0.224,
+       "y": 0.6533
+      },
+      {
+       "x": 0.236,
+       "y": 0.67
+      },
+      {
+       "x": 0.248,
+       "y": 0.57
+      },
+      {
+       "x": 0.26,
+       "y": 0.5867
+      },
+      {
+       "x": 0.272,
+       "y": 0.6033
+      },
+      {
+       "x": 0.284,
+       "y": 0.62
+      },
+      {
+       "x": 0.296,
+       "y": 0.6367
+      },
+      {
+       "x": 0.308,
+       "y": 0.6533
+      },
+      {
+       "x": 0.32,
+       "y": 0.67
+      },
+      {
+       "x": 0.332,
+       "y": 0.57
+      }
+     ]
+    },
+    {
+     "id": "highlight",
+     "kind": "highlight",
+     "x1": 0.36,
+     "y1": 0.84,
+     "x2": 0.62,
+     "y2": 0.9,
+     "color": "#F5A524",
+     "stroke_width": 4
+    },
+    {
+     "id": "spotlight",
+     "kind": "spotlight",
+     "x1": 0.72,
+     "y1": 0.56,
+     "x2": 0.94,
+     "y2": 0.74,
+     "color": "#FFFFFF",
+     "stroke_width": 4
+    },
+    {
+     "id": "step1",
+     "kind": "step",
+     "x1": 0.3,
+     "y1": 0.3,
+     "x2": 0.3,
+     "y2": 0.3,
+     "color": "#F5A524",
+     "stroke_width": 4,
+     "step_number": 1
+    },
+    {
+     "id": "step12",
+     "kind": "step",
+     "x1": 0.86,
+     "y1": 0.86,
+     "x2": 0.86,
+     "y2": 0.86,
+     "color": "#FFFFFF",
+     "stroke_width": 4,
+     "step_number": 12
+    },
+    {
+     "id": "text",
+     "kind": "text",
+     "x1": 0.08,
+     "y1": 0.12,
+     "x2": 0.08,
+     "y2": 0.12,
+     "color": "#9D8CF0",
+     "stroke_width": 4,
+     "text": "Merge checks passed \u2014 ship it"
+    },
+    {
+     "id": "text-dark",
+     "kind": "text",
+     "x1": 0.4,
+     "y1": 0.66,
+     "x2": 0.4,
+     "y2": 0.66,
+     "color": "#0A0A0A",
+     "stroke_width": 4,
+     "text": "Owner: kuwai"
+    },
+    {
+     "id": "pixelate",
+     "kind": "blur",
+     "x1": 0.06,
+     "y1": 0.22,
+     "x2": 0.24,
+     "y2": 0.34,
+     "color": "#000000",
+     "stroke_width": 4,
+     "redact_style": "pixelate",
+     "text": "pixelate"
+    },
+    {
+     "id": "blurred",
+     "kind": "blur",
+     "x1": 0.06,
+     "y1": 0.4,
+     "x2": 0.24,
+     "y2": 0.5,
+     "color": "#000000",
+     "stroke_width": 4,
+     "redact_style": "blur",
+     "text": "blur"
+    },
+    {
+     "id": "solid",
+     "kind": "blur",
+     "x1": 0.74,
+     "y1": 0.38,
+     "x2": 0.92,
+     "y2": 0.46,
+     "color": "#000000",
+     "stroke_width": 4,
+     "redact_style": "solid",
+     "text": "solid"
+    },
+    {
+     "id": "under-crop",
+     "kind": "blur",
+     "x1": 0.44,
+     "y1": 0.4,
+     "x2": 0.6,
+     "y2": 0.56,
+     "color": "#000000",
+     "stroke_width": 4,
+     "redact_style": "pixelate",
+     "text": "pixelate"
+    }
+   ],
+   "crop": {
+    "zoom": 1.6,
+    "x": 0.3,
+    "y": -0.2
+   }
+  },
+  "large-text": {
+   "kind": "screenshot",
+   "id": "large-text",
+   "title": "large-text",
+   "created_at": "2026-12-03T00:00:00.000Z",
+   "image_path": "/fixture/large-text.png",
+   "width": 3200,
+   "height": 1000,
+   "backdrop": {
+    "kind": "gradient",
+    "color_a": "#1f294a",
+    "color_b": "#3f5fb5",
+    "color_c": "#bbcce0",
+    "angle": 135,
+    "image_path": null,
+    "image_blur": 0
+   },
+   "frame": {
+    "padding": 100,
+    "radius": 56,
+    "shadow": 0.6,
+    "inset": 0,
+    "aspect": "auto",
+    "browser_bar": false
+   },
+   "annotations": [
+    {
+     "id": "big-text",
+     "kind": "text",
+     "x1": 0.05,
+     "y1": 0.25,
+     "x2": 0.05,
+     "y2": 0.25,
+     "color": "#FF453A",
+     "stroke_width": 4,
+     "text": "Release 0.0.4 is live on every channel"
+    },
+    {
+     "id": "big-step",
+     "kind": "step",
+     "x1": 0.9,
+     "y1": 0.7,
+     "x2": 0.9,
+     "y2": 0.7,
+     "color": "#9D8CF0",
+     "stroke_width": 4,
+     "step_number": 7
+    },
+    {
+     "id": "big-arrow",
+     "kind": "arrow",
+     "x1": 0.6,
+     "y1": 0.85,
+     "x2": 0.75,
+     "y2": 0.55,
+     "color": "#F5A524",
+     "stroke_width": 6
+    },
+    {
+     "id": "big-redact",
+     "kind": "blur",
+     "x1": 0.4,
+     "y1": 0.5,
+     "x2": 0.55,
+     "y2": 0.75,
+     "color": "#000000",
+     "stroke_width": 4,
+     "redact_style": "blur",
+     "text": "blur"
+    }
+   ],
+   "crop": null
+  }
+ }
+}
