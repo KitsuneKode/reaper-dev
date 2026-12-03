@@ -18,6 +18,7 @@ export interface TakeActions {
   onChoose: (id: string) => void;
   onGain: (id: string, gain: number) => void;
   onRemove: (id: string) => void;
+  onTrim: (id: string, next: VoiceOverClip) => void;
 }
 
 export function TakeMenu({

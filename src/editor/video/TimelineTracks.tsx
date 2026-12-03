@@ -12,7 +12,7 @@ import {
 } from "react";
 import { cn } from "@/lib/utils";
 import { Hint } from "../../components/hint";
-import { formatTimecode } from "../../lib/spring";
+import { formatTimecode, sourceToOutputMs } from "../../lib/spring";
 import type {
   CaptionCue,
   ChapterMarker,
@@ -33,6 +33,7 @@ import {
   takeName,
   takeSpan,
   takesInGroup,
+  trimTakeEdge,
 } from "./voiceover";
 import { WAVE_H } from "./constants";
 import {
@@ -740,6 +741,148 @@ export const OverlayTrackRow = memo(function OverlayTrackRow({
   );
 });
 
+/** Narrower than this, a take pill has no room for its trim edges. */
+const TAKE_EDGES_MIN_PX = 28;
+
+function TakeTrimEdge({
+  side,
+  clip,
+  name,
+  trim,
+  dragConfig,
+  onDraft,
+  onTrim,
+}: {
+  side: "start" | "end";
+  clip: VoiceOverClip;
+  name: string;
+  trim: VideoTrimRange;
+  dragConfig: RangeDragConfig;
+  onDraft: (draft: VoiceOverClip | null) => void;
+  onTrim: (next: VoiceOverClip) => void;
+}) {
+  const drag = useRef<{ id: number; downX: number; moved: boolean; next: VoiceOverClip } | null>(
+    null,
+  );
+  const span = takeSpan(clip, trim);
+  const edgeMs = side === "start" ? span.outStart : span.outEnd;
+  const inMs = clip.in_ms ?? 0;
+  const fileMs = side === "start" ? inMs : inMs + takeLength(clip);
+  const outputAt = (clientX: number) => sourceToOutputMs(dragConfig.msAtClientX(clientX), trim);
+  const finish = (keep: boolean) => {
+    const d = drag.current;
+    drag.current = null;
+    onDraft(null);
+    if (keep && d?.moved) onTrim(d.next);
+  };
+  return (
+    <div
+      role="slider"
+      tabIndex={0}
+      className={`ve-block-edge is-${side} ve-vo-edge`}
+      aria-label={side === "start" ? `Start of ${name}` : `End of ${name}`}
+      aria-valuemin={0}
+      aria-valuemax={clip.duration_ms}
+      aria-valuenow={fileMs}
+      aria-valuetext={`${takeLabel(fileMs)} into the take`}
+      onPointerDown={(e) => {
+        if (e.button !== 0) return;
+        e.stopPropagation();
+        e.currentTarget.setPointerCapture(e.pointerId);
+        drag.current = { id: e.pointerId, downX: e.clientX, moved: false, next: clip };
+        dragConfig.onGrab();
+      }}
+      onPointerMove={(e) => {
+        const d = drag.current;
+        if (d?.id !== e.pointerId) return;
+        if (!d.moved && Math.abs(e.clientX - d.downX) < 3) return;
+        d.moved = true;
+        const delta = outputAt(e.clientX) - outputAt(d.downX);
+        d.next = trimTakeEdge(clip, side, edgeMs + delta, trim);
+        onDraft(d.next);
+      }}
+      onPointerUp={(e) => {
+        if (drag.current?.id === e.pointerId) finish(true);
+      }}
+      onPointerCancel={() => finish(false)}
+      onLostPointerCapture={() => finish(false)}
+      onKeyDown={(e) => {
+        if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+        e.preventDefault();
+        e.stopPropagation();
+        const step = (e.shiftKey ? 1000 : 100) * (e.key === "ArrowRight" ? 1 : -1);
+        const next = trimTakeEdge(clip, side, edgeMs + step, trim);
+        if (next !== clip) onTrim(next);
+      }}
+    />
+  );
+}
+
+function TakePill({
+  clip,
+  group,
+  lane,
+  trim,
+  geo,
+  dragConfig,
+  actions,
+}: {
+  clip: VoiceOverClip;
+  group: VoiceOverClip[];
+  lane: number;
+  trim: VideoTrimRange;
+  geo: TrackGeometry;
+  dragConfig: RangeDragConfig;
+  actions: TakeActions;
+}) {
+  const [draft, setDraft] = useState<VoiceOverClip | null>(null);
+  const span = takeSpan(draft ?? clip, trim);
+  const kept = takeSpan(clip, trim);
+  const keptPx = ((kept.srcEnd - kept.srcStart) / geo.totalDur) * geo.trackWidth;
+  const name = takeName(clip, group.length);
+  const edges = draft !== null || keptPx >= TAKE_EDGES_MIN_PX;
+  const onTrim = (next: VoiceOverClip) => actions.onTrim(clip.id, next);
+  return (
+    <div
+      className="ve-vo-pill"
+      data-lane={lane}
+      data-dragging={draft ? "true" : undefined}
+      style={{
+        left: pctOf(span.srcStart, geo.totalDur),
+        width: pctOf(Math.max(1, span.srcEnd - span.srcStart), geo.totalDur),
+      }}
+    >
+      {edges && (
+        <TakeTrimEdge
+          side="start"
+          clip={clip}
+          name={name}
+          trim={trim}
+          dragConfig={dragConfig}
+          onDraft={setDraft}
+          onTrim={onTrim}
+        />
+      )}
+      <Mic strokeWidth={2.25} aria-hidden="true" />
+      <span className="truncate">
+        {name} · {takeLabel(takeLength(draft ?? clip))}
+      </span>
+      <TakeMenu clip={clip} group={group} actions={actions} />
+      {edges && (
+        <TakeTrimEdge
+          side="end"
+          clip={clip}
+          name={name}
+          trim={trim}
+          dragConfig={dragConfig}
+          onDraft={setDraft}
+          onTrim={onTrim}
+        />
+      )}
+    </div>
+  );
+}
+
 export function VoiceOverTrackRow({
   clips,
   trim,
@@ -747,6 +890,7 @@ export function VoiceOverTrackRow({
   live,
   analyser,
   muted,
+  dragConfig,
   actions,
 }: {
   clips: VoiceOverClip[];
@@ -755,6 +899,7 @@ export function VoiceOverTrackRow({
   live: { startMs: number; lengthMs: number } | null;
   analyser: AnalyserNode | null;
   muted: boolean;
+  dragConfig: RangeDragConfig;
   actions: TakeActions;
 }) {
   const shown = useMemo(() => activeTakes(clips), [clips]);
@@ -770,27 +915,18 @@ export function VoiceOverTrackRow({
       data-lanes={[...lanes.values()].includes(1) ? "2" : "1"}
       data-muted={muted ? "true" : undefined}
     >
-      {shown.map((c) => {
-        const span = takeSpan(c, trim);
-        const group = takesInGroup(clips, c.id);
-        return (
-          <div
-            key={c.id}
-            className="ve-vo-pill"
-            data-lane={lanes.get(c.id) ?? 0}
-            style={{
-              left: pctOf(span.srcStart, geo.totalDur),
-              width: pctOf(Math.max(1, span.srcEnd - span.srcStart), geo.totalDur),
-            }}
-          >
-            <Mic strokeWidth={2.25} aria-hidden="true" />
-            <span className="truncate">
-              {takeName(c, group.length)} · {takeLabel(takeLength(c))}
-            </span>
-            <TakeMenu clip={c} group={group} actions={actions} />
-          </div>
-        );
-      })}
+      {shown.map((c) => (
+        <TakePill
+          key={c.id}
+          clip={c}
+          group={takesInGroup(clips, c.id)}
+          lane={lanes.get(c.id) ?? 0}
+          trim={trim}
+          geo={geo}
+          dragConfig={dragConfig}
+          actions={actions}
+        />
+      ))}
       {liveSpan && (
         <div
           className="ve-vo-pill"

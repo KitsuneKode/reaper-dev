@@ -496,6 +496,15 @@ export function subscribeExportProgress(
 
 export const VOICEOVER_UPLOAD_TIMEOUT_MS = 90_000;
 
+/** Removes an uploaded take that never made it into the project. */
+export async function deleteVoiceOver(projectId: string, path: string): Promise<void> {
+  const file = path.split("/").pop() ?? "";
+  await httpJson(
+    `/api/media/voiceover?project=${encodeURIComponent(projectId)}&file=${encodeURIComponent(file)}`,
+    { method: "DELETE" },
+  );
+}
+
 /** Sends a take's bytes; the bridge keeps it in the media folder and answers with its path. */
 export async function uploadVoiceOver(projectId: string, take: Blob): Promise<string> {
   const type = take.type.toLowerCase().startsWith("audio/ogg") ? "audio/ogg" : "audio/webm";

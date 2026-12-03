@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from "react";
+import { memo, type RefObject, useEffect, useMemo, useState } from "react";
 import { fileName } from "../../lib/files";
 import type { FlushSave } from "../../lib/saveQueue";
 import type { ChapterMarker, VideoProject, VideoTrimRange } from "../../lib/types";
@@ -37,6 +37,8 @@ interface VideoTimelineProps {
   frames: string[];
   videoSrc: string | null;
   onFlushSave?: FlushSave;
+  /** Set to the voice-over's start/stop, for the V key. */
+  voiceToggle?: RefObject<(() => void) | null>;
 }
 
 const NO_CHAPTERS: ChapterMarker[] = [];
@@ -56,6 +58,7 @@ export const VideoTimeline = memo(function VideoTimeline({
   frames,
   videoSrc,
   onFlushSave,
+  voiceToggle,
 }: VideoTimelineProps) {
   const layout = useTrackLayout(player);
   const mics = useMicDevices();
@@ -66,6 +69,13 @@ export const VideoTimeline = memo(function VideoTimeline({
     deviceId: mics.deviceId,
     onFlushSave,
   });
+  useEffect(() => {
+    if (!voiceToggle) return;
+    voiceToggle.current = voice.toggle;
+    return () => {
+      voiceToggle.current = null;
+    };
+  }, [voiceToggle, voice.toggle]);
   const takes = useMemo(
     () => migrateTakes(project.audio_mix?.voiceovers, project.trim),
     [project.audio_mix?.voiceovers, project.trim],
@@ -85,8 +95,13 @@ export const VideoTimeline = memo(function VideoTimeline({
       ? { startMs: voice.phase.startMs, lengthMs: voice.elapsed }
       : null;
   const takeActions = useMemo(
-    () => ({ onChoose: voice.choose, onGain: voice.setGain, onRemove: voice.remove }),
-    [voice.choose, voice.setGain, voice.remove],
+    () => ({
+      onChoose: voice.choose,
+      onGain: voice.setGain,
+      onRemove: voice.remove,
+      onTrim: voice.trimTake,
+    }),
+    [voice.choose, voice.setGain, voice.remove, voice.trimTake],
   );
   const showVoiceTrack = takes.length > 0 || voice.phase.kind !== "idle";
   const hover = useTimelineHover(player, layout.msAtClientX);
@@ -238,6 +253,7 @@ export const VideoTimeline = memo(function VideoTimeline({
                 live={liveTake}
                 analyser={voice.analyser}
                 muted={Boolean(track.voiceover_mute)}
+                dragConfig={dragConfig}
                 actions={takeActions}
               />
             )}

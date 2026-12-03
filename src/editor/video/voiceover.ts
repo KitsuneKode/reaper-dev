@@ -168,6 +168,43 @@ export function removeTake(clips: VoiceOverClip[] | undefined, id: string): Voic
   return chosen ? rest.map((c) => (c.id === chosen ? { ...c, active: true } : c)) : rest;
 }
 
+/**
+ * The take with one edge moved to `outputMs` on the output clock. The kept audio stays
+ * where it plays: trimming the start moves the take's anchor along with it.
+ */
+export function trimTakeEdge(
+  clip: VoiceOverClip,
+  side: "start" | "end",
+  outputMs: number,
+  trim: VideoTrimRange,
+): VoiceOverClip {
+  const span = takeSpan(clip, trim);
+  const inMs = clip.in_ms ?? 0;
+  const outMs = inMs + takeLength(clip);
+  const fileMs = inMs + (outputMs - span.outStart);
+  if (side === "end") {
+    const out = Math.round(Math.min(clip.duration_ms, Math.max(inMs + MIN_TAKE_MS, fileMs)));
+    return { ...clip, out_ms: out >= clip.duration_ms ? undefined : out };
+  }
+  const nextIn = Math.round(Math.max(0, Math.min(outMs - MIN_TAKE_MS, fileMs)));
+  if (nextIn === inMs) return clip;
+  return {
+    ...clip,
+    in_ms: nextIn > 0 ? nextIn : undefined,
+    start_ms: Math.round(outputToSourceMs(span.outStart + nextIn - inMs, trim)),
+  };
+}
+
+export function setTakeTrim(
+  clips: VoiceOverClip[],
+  id: string,
+  next: Pick<VoiceOverClip, "start_ms" | "in_ms" | "out_ms">,
+): VoiceOverClip[] {
+  return clips.map((c) =>
+    c.id === id ? { ...c, start_ms: next.start_ms, in_ms: next.in_ms, out_ms: next.out_ms } : c,
+  );
+}
+
 export function setTakeGain(clips: VoiceOverClip[], id: string, gain: number): VoiceOverClip[] {
   const g = Math.max(0, Math.min(2, Number.isFinite(gain) ? gain : 1));
   return clips.map((c) => (c.id === id ? { ...c, gain: g } : c));

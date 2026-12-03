@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import { mediaUrl, uploadVoiceOver } from "../../lib/bridge";
+import { deleteVoiceOver, mediaUrl, uploadVoiceOver } from "../../lib/bridge";
 import { errorText } from "../../lib/dom";
 import { browserTakeStore, type PendingTake, type TakeStore } from "../../lib/pendingTakes";
 import type { FlushSave } from "../../lib/saveQueue";
@@ -20,6 +20,7 @@ import {
   type NewTake,
   removeTake,
   setTakeGain,
+  setTakeTrim,
   voiceOverCursor,
   withTake,
 } from "./voiceover";
@@ -180,6 +181,8 @@ export function useVoiceOver({
       await takeStore().remove(take.id);
       if (projectRef.current.id === take.projectId && hasTake(take.id)) {
         mutate((clips) => removeTake(clips, take.id));
+      } else if (take.path) {
+        await deleteVoiceOver(take.projectId, take.path).catch(() => undefined);
       }
     },
     [hasTake, mutate, projectRef],
@@ -448,6 +451,10 @@ export function useVoiceOver({
     (id: string, gain: number) => mutate((c) => setTakeGain(c, id, gain)),
     [mutate],
   );
+  const trimTake = useCallback(
+    (id: string, next: VoiceOverClip) => mutate((c) => setTakeTrim(c, id, next)),
+    [mutate],
+  );
   const toggleTrack = useCallback(
     (which: "mute" | "solo") =>
       edits.updateAudioMix(audition(projectRef.current.audio_mix ?? {}, which)),
@@ -464,6 +471,7 @@ export function useVoiceOver({
     remove,
     choose,
     setGain,
+    trimTake,
     toggleTrack,
   };
 }

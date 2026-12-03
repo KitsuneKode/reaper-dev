@@ -1006,6 +1006,75 @@ pub fn background_jobs_running() -> usize {
     BACKGROUND_JOBS.load(Ordering::SeqCst)
 }
 
+/// The first executable called `name` on `PATH`.
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|p| {
+            fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+}
+
+/// The hardware encoders an ffmpeg build offers, with the binary they were read from.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+struct EncoderList {
+    binary: String,
+    size: u64,
+    modified_ns: i128,
+    nvenc: bool,
+    av1: bool,
+}
+
+/// ffmpeg's encoders, read from `cache` while `bin` is the binary they came from, and
+/// otherwise from `probe` (then saved to `cache`).
+fn ffmpeg_encoders(
+    cache: &Path,
+    bin: &Path,
+    probe: impl FnOnce(&Path) -> Option<String>,
+) -> EncoderList {
+    use std::os::unix::fs::MetadataExt;
+    let Some(real) = fs::canonicalize(bin).ok() else {
+        return EncoderList::default();
+    };
+    let Ok(meta) = fs::metadata(&real) else {
+        return EncoderList::default();
+    };
+    let identity = EncoderList {
+        binary: real.to_string_lossy().into_owned(),
+        size: meta.len(),
+        modified_ns: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
+        ..EncoderList::default()
+    };
+    let same_binary = |c: &EncoderList| {
+        c.binary == identity.binary && c.size == identity.size && c.modified_ns == identity.modified_ns
+    };
+    if let Some(cached) = fs::read(cache)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<EncoderList>(&raw).ok())
+        .filter(same_binary)
+    {
+        return cached;
+    }
+    let Some(list) = probe(&real) else {
+        return EncoderList::default();
+    };
+    let found = EncoderList {
+        nvenc: list.contains("hevc_nvenc") || list.contains("h264_nvenc"),
+        av1: list.contains("av1_nvenc"),
+        ..identity
+    };
+    if let Some(dir) = cache.parent() {
+        if fs::create_dir_all(dir).is_ok() {
+            if let Ok(json) = serde_json::to_vec(&found) {
+                let _ = write_file_durable(cache, &json);
+            }
+        }
+    }
+    found
+}
+
 fn stop_orphaned_recorder(pid: u32) {
     let signal = |sig: &str| {
         let _ = Command::new("kill")
@@ -1222,29 +1291,35 @@ impl RecorderController {
         )
     }
 
+    /// What this machine can do. Tools are looked up on `PATH` without starting anything,
+    /// and ffmpeg's encoder list is remembered for as long as the ffmpeg binary is the same
+    /// one, so opening the Studio starts no ffmpeg.
     pub fn capabilities(&self) -> CaptureCapabilities {
-        let has_cmd = |name: &str| {
-            Command::new("which")
-                .arg(name)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-        };
-        let enc_list = Command::new("ffmpeg")
-            .args(["-hide_banner", "-encoders"])
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        let ffmpeg = find_on_path("ffmpeg");
+        let cache = crate::project::data_dir().join("cache").join("ffmpeg-encoders.json");
+        let encoders = ffmpeg
+            .as_deref()
+            .map(|bin| {
+                ffmpeg_encoders(&cache, bin, |bin| {
+                    Command::new(bin)
+                        .args(["-hide_banner", "-encoders"])
+                        .stdin(Stdio::null())
+                        .stderr(Stdio::null())
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                })
+            })
             .unwrap_or_default();
         CaptureCapabilities {
-            has_grim: has_cmd("grim"),
-            has_slurp: has_cmd("slurp"),
-            has_gsr: has_cmd("gpu-screen-recorder"),
-            has_ffmpeg: has_cmd("ffmpeg"),
-            has_wl_copy: has_cmd("wl-copy"),
-            has_nvenc: enc_list.contains("hevc_nvenc") || enc_list.contains("h264_nvenc"),
-            has_av1: enc_list.contains("av1_nvenc"),
+            has_grim: find_on_path("grim").is_some(),
+            has_slurp: find_on_path("slurp").is_some(),
+            has_gsr: find_on_path("gpu-screen-recorder").is_some(),
+            has_ffmpeg: ffmpeg.is_some(),
+            has_wl_copy: find_on_path("wl-copy").is_some(),
+            has_nvenc: encoders.nvenc,
+            has_av1: encoders.av1,
             monitors: list_monitors().into_iter().map(|m| m.name).collect(),
             bridge_connected: true,
         }
@@ -2473,28 +2548,34 @@ fn spawn_post_capture_jobs(
     video_path: PathBuf,
     on_change: Option<CatalogCallback>,
 ) {
+    let proxy_job = BackgroundJob::start();
+    let (proxy_id, proxy_source, proxy_change) =
+        (project_id.clone(), video_path.clone(), on_change.clone());
+    thread::spawn(move || {
+        let _job = proxy_job;
+        let proxy = generate_preview_proxy(&proxy_source, &proxy_id);
+        patch_project_derivatives(&proxy_id, proxy.as_ref(), None, None, &proxy_change);
+    });
     let job = BackgroundJob::start();
     thread::spawn(move || {
         let _job = job;
-        // Publish fast poster first so Library cards render immediately
         let poster = generate_poster_frame(&video_path, &project_id);
         patch_project_derivatives(&project_id, None, None, poster.as_ref(), &on_change);
-
         let peaks = generate_audio_peaks(&video_path, &project_id, 600);
-        let proxy = generate_preview_proxy(&video_path, &project_id);
-        patch_project_derivatives(
-            &project_id,
-            proxy.as_ref(),
-            peaks.as_ref(),
-            None,
-            &on_change,
-        );
+        patch_project_derivatives(&project_id, None, peaks.as_ref(), None, &on_change);
     });
+}
+
+/// `ffmpeg` at low priority, so a proxy encode leaves the Studio responsive.
+fn background_ffmpeg() -> Command {
+    let mut cmd = pdeathsig_command("nice");
+    cmd.args(["-n", "10", "ffmpeg"]);
+    cmd
 }
 
 fn generate_poster_frame(video_path: &Path, project_id: &str) -> Option<PathBuf> {
     let poster_path = media_dir().join(format!("{project_id}.poster.jpg"));
-    let ok = Command::new("ffmpeg")
+    let ok = pdeathsig_command("ffmpeg")
         .args(["-y", "-loglevel", "error", "-ss", "0.25", "-i"])
         .arg(video_path)
         .args(["-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "4"])
@@ -2509,7 +2590,7 @@ pub fn generate_audio_peaks(
     project_id: &str,
     buckets: usize,
 ) -> Option<PathBuf> {
-    let mut child = Command::new("ffmpeg")
+    let mut child = pdeathsig_command("ffmpeg")
         .args(["-loglevel", "error", "-i"])
         .arg(video_path)
         .args(["-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"])
@@ -2518,50 +2599,132 @@ pub fn generate_audio_peaks(
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let mut raw = Vec::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        let _ = stdout.read_to_end(&mut raw);
+    let mut runs = PeakRuns::default();
+    let read = child.stdout.take().map(|mut stdout| runs.read_s16(&mut stdout));
+    if !matches!(read, Some(Ok(()))) {
+        let _ = child.kill();
     }
     let _ = child.wait();
-    let sample_count = raw.len() / 2;
-    if sample_count < 64 {
-        return None;
-    }
-    let n = buckets.clamp(64, 1200);
-    let step = (sample_count / n).max(1);
-    let mut peaks = Vec::with_capacity(n);
-    let mut max_val = 0.0f32;
-    for i in 0..n {
-        let start = i * step;
-        let end = ((i + 1) * step).min(sample_count);
-        let mut peak = 0.0f32;
-        for s_idx in start..end {
-            let b0 = raw[s_idx * 2];
-            let b1 = raw[s_idx * 2 + 1];
-            let v = (i16::from_le_bytes([b0, b1]) as f32 / 32768.0).abs();
-            if v > peak {
-                peak = v;
-            }
-        }
-        peaks.push(peak);
-        if peak > max_val {
-            max_val = peak;
-        }
-    }
-    if max_val > 0.0 {
-        for p in &mut peaks {
-            *p = ((*p / max_val).sqrt() * 1000.0).round() / 1000.0;
-        }
-    }
+    let peaks = runs.buckets(buckets)?;
     let peaks_path = media_dir().join(format!("{project_id}.peaks.json"));
     let json = serde_json::to_string(&peaks).ok()?;
     write_file_durable(&peaks_path, json.as_bytes()).ok()?;
     Some(peaks_path)
 }
 
+/// Loudest sample over runs of `width` samples, read as the audio streams in. Past
+/// `PeakRuns::LIMIT` runs, neighbours merge and `width` doubles, so a 45 minute take
+/// keeps the same few hundred kilobytes as a one minute one. Short takes keep every
+/// sample.
+struct PeakRuns {
+    width: usize,
+    runs: Vec<f32>,
+    current: f32,
+    filled: usize,
+    samples: usize,
+}
+
+impl Default for PeakRuns {
+    fn default() -> Self {
+        Self {
+            width: 1,
+            runs: Vec::new(),
+            current: 0.0,
+            filled: 0,
+            samples: 0,
+        }
+    }
+}
+
+impl PeakRuns {
+    const LIMIT: usize = 1 << 16;
+
+    fn push(&mut self, v: f32) {
+        self.current = self.current.max(v);
+        self.filled += 1;
+        self.samples += 1;
+        if self.filled < self.width {
+            return;
+        }
+        self.runs.push(self.current);
+        self.current = 0.0;
+        self.filled = 0;
+        if self.runs.len() == Self::LIMIT {
+            let merged: Vec<f32> = self
+                .runs
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[a, b]| a.max(*b))
+                .collect();
+            self.runs = merged;
+            self.width *= 2;
+        }
+    }
+
+    fn read_s16(&mut self, from: &mut impl Read) -> std::io::Result<()> {
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut carry: Option<u8> = None;
+        loop {
+            let n = match from.read(&mut buf) {
+                Ok(0) => return Ok(()),
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            let mut bytes = &buf[..n];
+            if let Some(lo) = carry.take() {
+                self.push((f32::from(i16::from_le_bytes([lo, bytes[0]])) / 32768.0).abs());
+                bytes = &bytes[1..];
+            }
+            let (pairs, rest) = bytes.as_chunks::<2>();
+            for pair in pairs {
+                self.push((f32::from(i16::from_le_bytes(*pair)) / 32768.0).abs());
+            }
+            carry = rest.first().copied();
+        }
+    }
+
+    /// `buckets` (64 to 1200) loudness bars, square-root scaled against the loudest.
+    fn buckets(&self, buckets: usize) -> Option<Vec<f32>> {
+        let sample_count = self.samples;
+        if sample_count < 64 {
+            return None;
+        }
+        let mut runs = self.runs.clone();
+        if self.filled > 0 {
+            runs.push(self.current);
+        }
+        let n = buckets.clamp(64, 1200);
+        let step = (sample_count / n).max(1);
+        let w = self.width;
+        let mut peaks = Vec::with_capacity(n);
+        let mut max_val = 0.0f32;
+        for i in 0..n {
+            let start = (i * step).min(sample_count);
+            let end = ((i + 1) * step).min(sample_count);
+            let first = start / w;
+            let last = end.div_ceil(w).min(runs.len());
+            let peak = runs
+                .get(first..last)
+                .unwrap_or_default()
+                .iter()
+                .fold(0.0f32, |m, v| m.max(*v));
+            peaks.push(peak);
+            max_val = max_val.max(peak);
+        }
+        if max_val > 0.0 {
+            for p in &mut peaks {
+                *p = ((*p / max_val).sqrt() * 1000.0).round() / 1000.0;
+            }
+        }
+        Some(peaks)
+    }
+}
+
 fn generate_preview_proxy(video_path: &Path, project_id: &str) -> Option<PathBuf> {
     let proxy_path = media_dir().join(format!("{project_id}.proxy.mp4"));
-    let nvenc_ok = Command::new("ffmpeg")
+    let nvenc_ok = background_ffmpeg()
         .args(["-y", "-loglevel", "error", "-i"])
         .arg(video_path)
         .args([
@@ -2602,7 +2765,7 @@ fn generate_preview_proxy(video_path: &Path, project_id: &str) -> Option<PathBuf
             .map(|e| e.path())
     });
     if let Some(dev) = vaapi_dev {
-        let vaapi_ok = Command::new("ffmpeg")
+        let vaapi_ok = background_ffmpeg()
             .args(["-y", "-loglevel", "error", "-vaapi_device"])
             .arg(&dev)
             .args(["-i"])
@@ -2634,7 +2797,7 @@ fn generate_preview_proxy(video_path: &Path, project_id: &str) -> Option<PathBuf
             return Some(proxy_path);
         }
     }
-    let sw_ok = Command::new("ffmpeg")
+    let sw_ok = background_ffmpeg()
         .args(["-y", "-loglevel", "error", "-i"])
         .arg(video_path)
         .args([
@@ -3266,6 +3429,94 @@ mod tests {
             "vid-456"
         );
         assert_eq!(marker_project_id("   "), "");
+    }
+
+    /// The peaks as they were made before they streamed: every sample kept.
+    fn exact_peaks(samples: &[f32], buckets: usize) -> Vec<f32> {
+        let n = buckets.clamp(64, 1200);
+        let step = (samples.len() / n).max(1);
+        let raw: Vec<f32> = (0..n)
+            .map(|i| {
+                let end = ((i + 1) * step).min(samples.len());
+                samples[(i * step).min(end)..end]
+                    .iter()
+                    .fold(0.0f32, |m, v| m.max(*v))
+            })
+            .collect();
+        let top = raw.iter().fold(0.0f32, |m, v| m.max(*v));
+        raw.iter()
+            .map(|p| ((p / top).sqrt() * 1000.0).round() / 1000.0)
+            .collect()
+    }
+
+    /// Hands out a byte stream in odd-sized pieces, as a pipe may.
+    struct Dribble<'a>(&'a [u8], usize);
+
+    impl Read for Dribble<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.1 = self.1 % 7 + 1;
+            let n = self.1.min(buf.len()).min(self.0.len());
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn peaks_stream_in_bounded_memory_and_match_the_exact_bars() -> std::io::Result<()> {
+        let wave = |i: usize| ((i * 2_654_435_761) % 65_536) as i16 / 3;
+        for count in [64, 5_000, 40_001] {
+            let pcm: Vec<i16> = (0..count).map(wave).collect();
+            let bytes: Vec<u8> = pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut runs = PeakRuns::default();
+            runs.read_s16(&mut Dribble(&bytes, 0))?;
+            let samples: Vec<f32> = pcm.iter().map(|v| (f32::from(*v) / 32768.0).abs()).collect();
+            assert_eq!(runs.buckets(600), Some(exact_peaks(&samples, 600)), "{count} samples");
+        }
+        let count = 45 * 60 * 8000;
+        let mut runs = PeakRuns::default();
+        let mut samples = Vec::with_capacity(count);
+        for i in 0..count {
+            let v = (f32::from(wave(i)) / 32768.0).abs() * if i % 400_000 < 8_000 { 1.0 } else { 0.2 };
+            runs.push(v);
+            samples.push(v);
+        }
+        assert!(runs.runs.len() < PeakRuns::LIMIT, "{} runs kept", runs.runs.len());
+        let streamed = runs.buckets(600).expect("bars for a long take");
+        let exact = exact_peaks(&samples, 600);
+        let off = streamed
+            .iter()
+            .zip(&exact)
+            .filter(|(a, b)| (*a - *b).abs() > 0.002)
+            .count();
+        assert!(off <= 12, "{off} of 600 bars moved");
+        Ok(())
+    }
+
+    #[test]
+    fn the_encoder_list_is_read_once_per_ffmpeg_binary() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("reaper-enc-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let bin = dir.join("ffmpeg");
+        fs::write(&bin, "#!/bin/sh\n")?;
+        let cache = dir.join("cache").join("encoders.json");
+        let mut probes = 0;
+        let mut read = |listing: &str| {
+            ffmpeg_encoders(&cache, &bin, |_| {
+                probes += 1;
+                Some(listing.to_string())
+            })
+        };
+        let first = read(" V....D h264_nvenc ");
+        assert!(first.nvenc && !first.av1);
+        let again = read(" V....D av1_nvenc ");
+        assert_eq!(again, first, "an unchanged ffmpeg is not asked again");
+        fs::write(&bin, "#!/bin/sh\n# a new build\n")?;
+        let rebuilt = read(" V....D av1_nvenc ");
+        assert!(rebuilt.av1 && !rebuilt.nvenc);
+        assert_eq!(probes, 2);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]

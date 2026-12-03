@@ -2851,6 +2851,19 @@
     opacity: 1;
   }
 
+  .ve-vo-edge {
+    touch-action: none;
+  }
+
+  .ve-vo-edge:focus-visible {
+    outline: 2px solid color-mix(in oklab, var(--ring) 70%, transparent);
+    outline-offset: -2px;
+  }
+
+  .ve-vo-edge:focus-visible::after {
+    opacity: 0.7;
+  }
+
   .ve-track-vo[data-muted="true"] .ve-vo-pill:not([data-live]) {
     opacity: 0.45;
   }
@@ -2966,6 +2979,7 @@
     .ve-ramp-pill:hover .ve-block-edge::after,
     .ve-cap-pill:hover .ve-block-edge::after,
     .ve-cam-pill:hover .ve-block-edge::after,
+    .ve-vo-pill:hover .ve-block-edge::after,
     .ve-block-edge:hover::after {
       opacity: 0.65;
     }

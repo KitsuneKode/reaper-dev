@@ -27,6 +27,7 @@ export interface VideoKeyActions {
   addZoomAtPlayhead: () => void;
   addSpeedRampAtPlayhead: () => void;
   addCaptionAtPlayhead: () => void;
+  toggleVoiceOver: () => void;
   jumpMarker: (dir: -1 | 1) => void;
   deleteSelectedZoom: () => boolean;
   escape: () => void;
@@ -37,7 +38,7 @@ type Command = (e: KeyboardEvent, a: VideoKeyActions) => void;
 const ARROW_REPEAT_MS = 160;
 const SEEK_RUN_MS = 1000;
 
-const COMMANDS: Partial<Record<string, Command>> = {
+export const COMMANDS: Partial<Record<string, Command>> = {
   KeyJ: (_e, a) => a.shuttle(-1),
   KeyK: (_e, a) => {
     if (a.isMoving()) a.shuttle(0);
@@ -50,6 +51,7 @@ const COMMANDS: Partial<Record<string, Command>> = {
   KeyZ: (_e, a) => a.addZoomAtPlayhead(),
   KeyR: (_e, a) => a.addSpeedRampAtPlayhead(),
   KeyC: (_e, a) => a.addCaptionAtPlayhead(),
+  KeyV: (_e, a) => a.toggleVoiceOver(),
   BracketLeft: (_e, a) => a.jumpMarker(-1),
   BracketRight: (_e, a) => a.jumpMarker(1),
   KeyM: (_e, a) => a.toggleMute(),

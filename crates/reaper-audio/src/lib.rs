@@ -1,11 +1,22 @@
 use anyhow::{bail, Context, Result};
 use ebur128::{EbuR128, Mode};
-use nnnoiseless::DenoiseState;
 pub use reaper_scene::{EditDecisionList, SpeedRamp};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::fs::File;
+use std::io::{Seek, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+mod stream;
+
+use stream::{
+    BedProducer, Compressor, Denoiser, Ducker, Helper, Highpass, MicChain,
+    MusicLoop, OpusEncoder, PcmReader, Track, TrackPipe, VoicePlacer, BLOCK_FRAMES,
+};
+
+/// The error a mix stopped by its cancel flag ends with.
+pub const MIX_CANCELLED: &str = "audio mix cancelled";
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: usize = 2;
@@ -129,69 +140,17 @@ impl Default for AudioMixConfig {
 
 /// First-order 80 Hz high-pass filter (removes desk/AC rumble without phase mud).
 pub fn apply_highpass_80hz(interleaved: &mut [f32]) {
-    let rc = 1.0 / (2.0 * std::f32::consts::PI * 80.0);
-    let dt = 1.0 / SAMPLE_RATE as f32;
-    let alpha = rc / (rc + dt);
-    let mut prev_in = [0.0f32; CHANNELS];
-    let mut prev_out = [0.0f32; CHANNELS];
-    for frame in interleaved.as_chunks_mut::<CHANNELS>().0 {
-        for ch in 0..CHANNELS {
-            let y = alpha * (prev_out[ch] + frame[ch] - prev_in[ch]);
-            prev_in[ch] = frame[ch];
-            prev_out[ch] = y;
-            frame[ch] = y;
-        }
-    }
+    Highpass::default().process(interleaved);
 }
 
 /// Pure-Rust RNNoise neural denoiser (480-sample 10 ms frames at 48 kHz) on interleaved stereo.
 pub fn apply_rnnoise_stereo(interleaved: &mut [f32]) {
-    const FRAME: usize = DenoiseState::FRAME_SIZE; // 480 samples
-    let mut state_l = DenoiseState::new();
-    let mut state_r = DenoiseState::new();
-    let mut in_l = [0.0f32; FRAME];
-    let mut in_r = [0.0f32; FRAME];
-    let mut out_l = [0.0f32; FRAME];
-    let mut out_r = [0.0f32; FRAME];
-
-    let frames_total = interleaved.len() / CHANNELS;
-    let mut offset = 0usize;
-    while offset + FRAME <= frames_total {
-        for i in 0..FRAME {
-            in_l[i] = interleaved[(offset + i) * CHANNELS] * 32767.0;
-            in_r[i] = interleaved[(offset + i) * CHANNELS + 1] * 32767.0;
-        }
-        state_l.process_frame(&mut out_l, &in_l);
-        state_r.process_frame(&mut out_r, &in_r);
-        for i in 0..FRAME {
-            interleaved[(offset + i) * CHANNELS] = (out_l[i] / 32767.0).clamp(-1.0, 1.0);
-            interleaved[(offset + i) * CHANNELS + 1] = (out_r[i] / 32767.0).clamp(-1.0, 1.0);
-        }
-        offset += FRAME;
-    }
+    Denoiser::new().process_whole_frames(interleaved);
 }
 
-/// Soft-knee vocal compressor (-18 dBFS threshold, 3:1 ratio) + -1.0 dBTP limiter.
+/// Soft-knee vocal compressor (-18 dBFS threshold, 3:1 ratio).
 pub fn apply_vocal_compressor(interleaved: &mut [f32]) {
-    let thresh = 10.0f32.powf(-18.0 / 20.0);
-    let ratio = 3.0f32;
-    let attack = (-1.0f32 / (0.008 * SAMPLE_RATE as f32)).exp();
-    let release = (-1.0f32 / (0.120 * SAMPLE_RATE as f32)).exp();
-    let mut env = 0.0f32;
-    for frame in interleaved.as_chunks_mut::<CHANNELS>().0 {
-        let peak = frame[0].abs().max(frame[1].abs());
-        let coeff = if peak > env { attack } else { release };
-        env = coeff * env + (1.0 - coeff) * peak;
-        let gain = if env > thresh {
-            let over_db = 20.0 * (env / thresh).log10();
-            let reduced_db = over_db * (1.0 - 1.0 / ratio);
-            10.0f32.powf(-reduced_db / 20.0)
-        } else {
-            1.0
-        };
-        frame[0] *= gain;
-        frame[1] *= gain;
-    }
+    Compressor::default().process(interleaved);
 }
 
 /// Length-preserving equal-power EDL cut assembly (10 ms fade-out + 10 ms fade-in at joins).
@@ -246,36 +205,17 @@ pub fn mix_with_ducked_music(
     music_gain: f32,
     auto_duck: bool,
 ) {
-    if music_loop.is_empty() {
+    if music_loop.len() < CHANNELS {
         return;
     }
-    let music_frames = music_loop.len() / CHANNELS;
-    if music_frames == 0 {
-        return;
-    }
-    let thresh = 10.0f32.powf(-32.0 / 20.0);
-    let duck_floor = 10.0f32.powf(-12.0 / 20.0);
-    let atk = (-1.0f32 / (0.150 * SAMPLE_RATE as f32)).exp();
-    let rel = (-1.0f32 / (0.600 * SAMPLE_RATE as f32)).exp();
-    let mut env = 0.0f32;
-    let mut duck_gain = 1.0f32;
-
-    let frames = voice_and_sys.len() / CHANNELS;
-    for i in 0..frames {
-        let m_idx = (i % music_frames) * CHANNELS;
-        if auto_duck && i * CHANNELS + 1 < voice_detector.len() {
-            let v = voice_detector[i * CHANNELS]
-                .abs()
-                .max(voice_detector[i * CHANNELS + 1].abs());
-            env = 0.995 * env + 0.005 * v;
-            let target = if env > thresh { duck_floor } else { 1.0 };
-            let c = if target < duck_gain { atk } else { rel };
-            duck_gain = c * duck_gain + (1.0 - c) * target;
-        }
-        let g = music_gain * duck_gain;
-        voice_and_sys[i * CHANNELS] += music_loop[m_idx] * g;
-        voice_and_sys[i * CHANNELS + 1] += music_loop[m_idx + 1] * g;
-    }
+    let music: Vec<f32> = music_loop[..music_loop.len() / CHANNELS * CHANNELS]
+        .iter()
+        .copied()
+        .cycle()
+        .take(voice_and_sys.len() / CHANNELS * CHANNELS)
+        .collect();
+    let voice = (auto_duck && voice_detector.len() >= voice_and_sys.len()).then_some(voice_detector);
+    Ducker::default().process(voice_and_sys, voice, &music, music_gain);
 }
 
 /// ITU-R BS.1770-4 / EBU R128 loudness normalization to `target_lufs` + `-1.0 dBTP` ceiling.
@@ -370,50 +310,9 @@ pub fn has_unmuted_source_audio(
         }))
 }
 
+#[cfg(test)]
 fn decode_audio_stream_f32(input_path: &Path, stream_index: usize) -> Result<Vec<f32>> {
-    let map = format!("0:a:{stream_index}");
-    let out = Command::new("ffmpeg")
-        .args(["-loglevel", "error", "-i"])
-        .arg(input_path)
-        .args([
-            "-map",
-            &map,
-            "-vn",
-            "-af",
-            "aresample=async=1:first_pts=0",
-            "-ac",
-            "2",
-            "-ar",
-            "48000",
-            "-f",
-            "f32le",
-            "pipe:1",
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("failed to spawn ffmpeg decode for stream {stream_index}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!(
-            "ffmpeg audio decode failed for stream {stream_index} of {}: {}",
-            input_path.display(),
-            stderr.trim()
-        );
-    }
-    if out.stdout.len() < 8 {
-        bail!(
-            "ffmpeg decoded empty audio stream {stream_index} from {}",
-            input_path.display()
-        );
-    }
-    let samples: Vec<f32> = out
-        .stdout
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&b| f32::from_le_bytes(b))
-        .collect();
-    Ok(samples)
+    stream::Decoder::open(input_path, stream_index)?.read_all()
 }
 
 fn atempo_filter(mut speed: f64) -> Result<Option<String>> {
@@ -479,7 +378,7 @@ fn variable_speed_graph(edl: &EditDecisionList) -> Result<Option<String>> {
     Ok(Some(fc.join(";")))
 }
 
-fn write_pcm_f32le(mut writer: impl Write, samples: &[f32]) -> std::io::Result<()> {
+pub(crate) fn write_pcm_f32le(mut writer: impl Write, samples: &[f32]) -> std::io::Result<()> {
     const CHUNK_BYTES: usize = 64 * 1024;
     let mut bytes = [0u8; CHUNK_BYTES];
     for chunk in samples.chunks(CHUNK_BYTES / size_of::<f32>()) {
@@ -492,187 +391,62 @@ fn write_pcm_f32le(mut writer: impl Write, samples: &[f32]) -> std::io::Result<(
     Ok(())
 }
 
-fn ffmpeg_command() -> Command {
-    if Path::new("/usr/bin/setpriv").is_file() {
-        let mut c = Command::new("/usr/bin/setpriv");
-        c.args(["--pdeathsig=TERM", "--", "ffmpeg"]);
-        c
-    } else {
-        Command::new("ffmpeg")
-    }
-}
-
-fn encode_opus_from_f32(interleaved: &[f32], out_opus: &Path) -> Result<()> {
-    let mut child = ffmpeg_command()
-        .args([
-            "-y",
-            "-loglevel",
-            "error",
-            "-f",
-            "f32le",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            "-i",
-            "pipe:0",
-            "-c:a",
-            "libopus",
-            "-b:a",
-            "160k",
-        ])
-        .arg(out_opus)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("failed to spawn ffmpeg opus encoder")?;
-    let write_result = child
-        .stdin
-        .take()
-        .context("missing FFmpeg encoder stdin")
-        .and_then(|stdin| {
-            write_pcm_f32le(stdin, interleaved).context("failed writing PCM to ffmpeg")
-        });
-    if write_result.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait();
-    write_result?;
-    let st = status?;
-    if !st.success() {
-        bail!("ffmpeg opus encode failed ({st})");
-    }
-    Ok(())
-}
-
 /// Frames on the output clock for an edit, at 48 kHz.
 pub fn output_frames(edl: &EditDecisionList) -> usize {
     (edl.output_duration_ms as usize).saturating_mul(SAMPLE_RATE as usize) / 1000
 }
 
-/// Takes interleaved PCM in kept-source time (cuts removed) to the output clock: every speed
-/// and ramp is applied with pitch kept, and the result is exactly `output_frames(edl)` long.
-fn retime_to_output(
-    interleaved: Vec<f32>,
-    channels: usize,
-    edl: &EditDecisionList,
-) -> Result<Vec<f32>> {
-    let want = output_frames(edl) * channels;
-    let filter = if let Some(graph) = variable_speed_graph(edl)? {
-        Some(("-filter_complex", graph))
-    } else if let Some(tempo) = atempo_filter(edl.speed)? {
+/// The ffmpeg filter that takes kept-source time to the output clock, if speed changes it.
+fn tempo_filter(edl: &EditDecisionList) -> Result<Option<(&'static str, String)>> {
+    if let Some(graph) = variable_speed_graph(edl)? {
+        return Ok(Some(("-filter_complex", graph)));
+    }
+    Ok(atempo_filter(edl.speed)?.map(|tempo| {
         let duration = edl.output_duration_ms as f64 / 1000.0;
-        Some(("-af", format!("{tempo},apad,atrim=duration={duration:.3}")))
-    } else {
-        None
-    };
-    let Some((flag, graph)) = filter else {
-        let mut out = interleaved;
-        out.resize(want, 0.0);
-        return Ok(out);
-    };
-    if interleaved.is_empty() {
-        return Ok(vec![0.0; want]);
-    }
-    let ch = channels.to_string();
-    let mut cmd = ffmpeg_command();
-    cmd.args([
-        "-loglevel",
-        "error",
-        "-f",
-        "f32le",
-        "-ar",
-        "48000",
-        "-ac",
-        &ch,
-    ])
-    .args(["-i", "pipe:0", flag, &graph]);
-    if flag == "-filter_complex" {
-        cmd.args(["-map", "[aout]"]);
-    }
-    let mut child = cmd
-        .args(["-ac", &ch, "-ar", "48000", "-f", "f32le", "pipe:1"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("failed to spawn ffmpeg tempo pass")?;
-    let stdin = child.stdin.take().context("missing FFmpeg tempo stdin")?;
-    let writer = std::thread::spawn(move || write_pcm_f32le(stdin, &interleaved));
-    let mut bytes = Vec::new();
-    let read = child
-        .stdout
-        .take()
-        .context("missing FFmpeg tempo stdout")
-        .and_then(|mut out| {
-            std::io::Read::read_to_end(&mut out, &mut bytes).context("reading the tempo pass")
-        });
-    if read.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
-    let wrote = writer.join();
-    read?;
-    if !status.success() {
-        bail!("ffmpeg tempo pass failed ({status})");
-    }
-    match wrote {
-        Ok(result) => result.context("failed writing PCM to the tempo pass")?,
-        Err(_) => bail!("the tempo pass writer stopped"),
-    }
-    let mut out: Vec<f32> = bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&b| f32::from_le_bytes(b))
-        .collect();
-    out.resize(want, 0.0);
-    Ok(out)
+        ("-af", format!("{tempo},apad,atrim=duration={duration:.3}"))
+    }))
 }
 
-fn decode_studio_tracks(
-    video_path: &Path,
-    audio_tracks: &[String],
-) -> Result<(Vec<f32>, Vec<f32>)> {
+/// Which streams of the source make the system and mic tracks, and the mic's gain.
+struct Sources {
+    system: Vec<usize>,
+    mic: Vec<usize>,
+    mic_gain: f32,
+}
+
+fn plan_sources(video_path: &Path, audio_tracks: &[String], cfg: &AudioMixConfig) -> Result<Sources> {
+    let mut sources = Sources {
+        system: Vec::new(),
+        mic: Vec::new(),
+        mic_gain: cfg.mic_gain,
+    };
     let stream_count = probe_audio_stream_count(video_path)?;
     if stream_count == 0 {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(sources);
     }
     if audio_tracks.is_empty() {
-        let system = decode_audio_stream_f32(video_path, 0)?;
-        let mic = if stream_count > 1 {
-            decode_audio_stream_f32(video_path, 1)?
-        } else {
-            Vec::new()
-        };
-        return Ok((system, mic));
+        sources.system.push(0);
+        if stream_count > 1 {
+            sources.mic.push(1);
+        } else if cfg.mic_gain > 0.0 {
+            sources.mic = std::mem::take(&mut sources.system);
+            sources.mic_gain = cfg.system_gain.max(cfg.mic_gain);
+        }
+        return Ok(sources);
     }
-
     let has_discrete = audio_tracks.iter().any(|r| r == "system" || r == "mic");
-    let mut system = Vec::new();
-    let mut mic = Vec::new();
     for (index, role) in audio_tracks.iter().enumerate() {
         let track = match role.as_str() {
             "mix" if has_discrete => continue,
-            "mix" | "system" => &mut system,
-            "mic" => &mut mic,
+            "mix" | "system" => &mut sources.system,
+            "mic" => &mut sources.mic,
             _ => bail!("unknown audio track role: {role}"),
         };
-        if index >= stream_count {
-            continue;
-        }
-        let pcm = decode_audio_stream_f32(video_path, index)?;
-        if track.is_empty() {
-            *track = pcm;
-        } else {
-            track.resize(track.len().max(pcm.len()), 0.0);
-            for (sample, input) in track.iter_mut().zip(pcm) {
-                *sample += input;
-            }
+        if index < stream_count {
+            track.push(index);
         }
     }
-    Ok((system, mic))
+    Ok(sources)
 }
 
 /// Lays the active narration takes on the output clock: each starts where its source anchor
@@ -684,32 +458,7 @@ pub fn place_voiceovers(
     out_frames: usize,
 ) -> Result<Vec<f32>> {
     let mut out = vec![0.0f32; out_frames * CHANNELS];
-    for clip in clips.iter().filter(|c| c.is_audible()) {
-        let mut pcm = decode_audio_stream_f32(Path::new(&clip.path), 0)
-            .with_context(|| format!("failed to decode voice-over {}", clip.id))?;
-        let frames = pcm.len() / CHANNELS;
-        let at = |ms: u64| (ms as usize).saturating_mul(SAMPLE_RATE as usize) / 1000;
-        let first = clip.in_ms.map_or(0, at).min(frames);
-        let last = clip.out_ms.map_or(frames, at).clamp(first, frames);
-        pcm.truncate(last * CHANNELS);
-        pcm.drain(..first * CHANNELS);
-        // RNNoise answers one frame late: feed a frame of silence past the end, then drop
-        // the frame it delayed so the take starts on its sample.
-        let delay = DenoiseState::FRAME_SIZE * CHANNELS;
-        pcm.resize(pcm.len() + delay, 0.0);
-        apply_highpass_80hz(&mut pcm);
-        apply_rnnoise_stereo(&mut pcm);
-        pcm.drain(..delay.min(pcm.len()));
-        apply_vocal_compressor(&mut pcm);
-        let start_ms = edl.source_to_output_ms(clip.start_ms as f64);
-        let offset = ((start_ms * f64::from(SAMPLE_RATE) / 1000.0).round() as usize) * CHANNELS;
-        if offset >= out.len() {
-            continue;
-        }
-        for (dst, src) in out[offset..].iter_mut().zip(pcm) {
-            *dst += src * clip.gain;
-        }
-    }
+    VoicePlacer::new(clips, edl, out_frames).add_into(0, &mut out)?;
     Ok(out)
 }
 
@@ -731,121 +480,321 @@ pub fn render_studio_mix_with_tracks(
     audio_tracks: &[String],
     out_opus: &Path,
 ) -> Result<f64> {
+    let never = AtomicBool::new(false);
+    render_studio_mix_cancellable(video_path, edl, cfg, audio_tracks, out_opus, &never)
+}
+
+/// Renders the Studio audio mix a block at a time and returns its loudness in LUFS. It
+/// stops with [`MIX_CANCELLED`] soon after `cancel` is set, and every ffmpeg it started is
+/// reaped on the way out.
+pub fn render_studio_mix_cancellable(
+    video_path: &Path,
+    edl: &EditDecisionList,
+    cfg: &AudioMixConfig,
+    audio_tracks: &[String],
+    out_opus: &Path,
+    cancel: &AtomicBool,
+) -> Result<f64> {
+    let scratch = out_opus
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut encoder: Option<OpusEncoder> = None;
+    let lufs = mix_pcm(video_path, edl, cfg, audio_tracks, scratch, cancel, &mut |block| {
+        let enc = match &mut encoder {
+            Some(e) => e,
+            None => encoder.insert(OpusEncoder::open(out_opus)?),
+        };
+        enc.write(block)
+    })?;
+    match encoder {
+        Some(e) => e.finish()?,
+        None => OpusEncoder::open(out_opus)?.finish()?,
+    }
+    Ok(lufs)
+}
+
+type Sink<'a> = &'a mut dyn FnMut(&[f32]) -> Result<()>;
+
+/// The finished mix in blocks to `sink`. Loudness takes two passes: the first measures
+/// the mix while parking it in an unlinked file in `scratch`, the second reads it back
+/// with the gain and the -1 dBTP ceiling applied.
+fn mix_pcm(
+    video_path: &Path,
+    edl: &EditDecisionList,
+    cfg: &AudioMixConfig,
+    audio_tracks: &[String],
+    scratch: &Path,
+    cancel: &AtomicBool,
+    sink: Sink<'_>,
+) -> Result<f64> {
+    if !cfg.normalize_lufs {
+        mix_blocks(video_path, edl, cfg, audio_tracks, cancel, sink)?;
+        return Ok(f64::NEG_INFINITY);
+    }
+    let mut parked = scratch_file(scratch)?;
+    let mut meter =
+        EbuR128::new(CHANNELS as u32, SAMPLE_RATE, Mode::I).context("failed to init EbuR128")?;
+    let mut frames = 0usize;
+    mix_blocks(video_path, edl, cfg, audio_tracks, cancel, &mut |block| {
+        meter
+            .add_frames_f32(block)
+            .context("ebur128 add_frames failed")?;
+        frames += block.len() / CHANNELS;
+        write_pcm_f32le(&parked, block).context("parking the mix")
+    })?;
+    parked.rewind()?;
+    let measured = frames >= 1024;
+    let integrated = meter.loudness_global().unwrap_or(f64::NEG_INFINITY);
+    let gain = (measured && integrated.is_finite() && integrated > -60.0).then(|| {
+        let delta_db = (cfg.target_lufs - integrated).clamp(-18.0, 24.0);
+        10.0f32.powf((delta_db / 20.0) as f32)
+    });
+    let ceiling = 10.0f32.powf(-1.0 / 20.0);
+    let mut after = EbuR128::new(CHANNELS as u32, SAMPLE_RATE, Mode::I)
+        .context("failed to init post-norm EbuR128")?;
+    let mut reader = PcmReader::new(&parked, CHANNELS);
+    let mut block = Vec::with_capacity(BLOCK_FRAMES * CHANNELS);
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            bail!(MIX_CANCELLED);
+        }
+        block.clear();
+        let n = reader.read(BLOCK_FRAMES, &mut block)?;
+        if measured {
+            for s in &mut block {
+                if let Some(lin) = gain {
+                    *s *= lin;
+                }
+                if s.abs() > ceiling {
+                    *s = s.signum() * ceiling;
+                }
+            }
+            after.add_frames_f32(&block)?;
+        }
+        if !block.is_empty() {
+            sink(&block)?;
+        }
+        if n < BLOCK_FRAMES {
+            break;
+        }
+    }
+    if !measured {
+        return Ok(f64::NEG_INFINITY);
+    }
+    Ok(after.loudness_global().unwrap_or(integrated))
+}
+
+/// A private file in `dir` with no name, so it is gone when the mix ends however it ends.
+fn scratch_file(dir: &Path) -> Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let path = dir.join(format!(
+        ".reaper-mix-{}-{}.f32",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("creating the mix scratch file in {}", dir.display()))?;
+    std::fs::remove_file(&path)?;
+    Ok(file)
+}
+
+/// The mix before loudness, in output-clock blocks of at most `BLOCK_FRAMES`.
+fn mix_blocks(
+    video_path: &Path,
+    edl: &EditDecisionList,
+    cfg: &AudioMixConfig,
+    audio_tracks: &[String],
+    cancel: &AtomicBool,
+    emit: Sink<'_>,
+) -> Result<()> {
     let solo = cfg.voiceover_solo;
     let has_music =
         !solo && cfg.music_gain > 0.0 && cfg.music_path.as_deref().is_some_and(|p| !p.is_empty());
-    let (mut sys, mut mic) = if solo {
-        (Vec::new(), Vec::new())
+    let sources = if solo {
+        Sources {
+            system: Vec::new(),
+            mic: Vec::new(),
+            mic_gain: cfg.mic_gain,
+        }
     } else {
-        decode_studio_tracks(video_path, audio_tracks)?
+        plan_sources(video_path, audio_tracks, cfg)?
     };
     let narrate = cfg.narration_audible();
-    if sys.is_empty() && mic.is_empty() && !narrate && !has_music {
+    if sources.system.is_empty() && sources.mic.is_empty() && !narrate && !has_music {
         bail!("video has no audio streams");
     }
-
-    let mut mic_gain = cfg.mic_gain;
-    if audio_tracks.is_empty() && mic.is_empty() && mic_gain > 0.0 {
-        mic = std::mem::take(&mut sys);
-        mic_gain = cfg.system_gain.max(mic_gain);
-    }
-
-    if !mic.is_empty() && mic_gain > 0.0 {
-        if cfg.highpass_mic {
-            apply_highpass_80hz(&mut mic);
-        }
-        if cfg.denoise_mic {
-            apply_rnnoise_stereo(&mut mic);
-        }
-        apply_vocal_compressor(&mut mic);
-    }
-    let edited_mic = assemble_edl_audio(&mic, edl);
-    drop(mic);
-    let edited_sys = assemble_edl_audio(&sys, edl);
-    drop(sys);
-
-    // The bed (system + mic) lives in kept-source time until the tempo pass; the mic rides
-    // along in two extra channels when the music needs it to duck.
-    let duck_on_mic = has_music && cfg.auto_duck_music && mic_gain > 0.0 && !edited_mic.is_empty();
-    let channels = if duck_on_mic { CHANNELS * 2 } else { CHANNELS };
-    let kept_frames = (edited_sys.len().max(edited_mic.len())) / CHANNELS;
-    let mut bed = vec![0.0f32; kept_frames * channels];
-    for (frame, out) in bed.chunks_exact_mut(channels).enumerate() {
-        for ch in 0..CHANNELS {
-            let i = frame * CHANNELS + ch;
-            let mic_s = edited_mic.get(i).copied().unwrap_or(0.0);
-            out[ch] =
-                edited_sys.get(i).copied().unwrap_or(0.0) * cfg.system_gain + mic_s * mic_gain;
-            if duck_on_mic {
-                out[CHANNELS + ch] = mic_s;
-            }
-        }
-    }
-    drop(edited_mic);
-    drop(edited_sys);
-    let bed = retime_to_output(bed, channels, edl)?;
-
+    let mic_gain = sources.mic_gain;
+    let system = (!sources.system.is_empty() && cfg.system_gain != 0.0)
+        .then(|| Track::open(video_path, &sources.system))
+        .transpose()?
+        .map(|t| TrackPipe::new(t, None, edl));
+    let mic = (!sources.mic.is_empty() && mic_gain > 0.0)
+        .then(|| Track::open(video_path, &sources.mic))
+        .transpose()?
+        .map(|t| {
+            let chain = MicChain::new(cfg.highpass_mic, cfg.denoise_mic);
+            TrackPipe::new(t, Some(chain), edl)
+        });
+    let bed = BedProducer {
+        duck_on_mic: has_music && cfg.auto_duck_music && mic.is_some(),
+        system,
+        mic,
+        system_gain: cfg.system_gain,
+        mic_gain,
+    };
     let frames = output_frames(edl);
-    let narration = if narrate {
-        place_voiceovers(&cfg.voiceovers, edl, frames)?
-    } else {
-        Vec::new()
+    let mut out = MixOutput {
+        frames,
+        channels: bed.channels(),
+        narration: narrate.then(|| VoicePlacer::new(&cfg.voiceovers, edl, frames)),
+        music: has_music
+            .then(|| cfg.music_path.as_deref().map(|p| MusicLoop::new(Path::new(p))))
+            .flatten(),
+        music_path: cfg.music_path.clone().unwrap_or_default(),
+        music_gain: cfg.music_gain,
+        duck: has_music && cfg.auto_duck_music,
+        ducker: Ducker::default(),
+        cancel,
     };
-    let mut mixed = vec![0.0f32; frames * CHANNELS];
-    let mut detector = if has_music && cfg.auto_duck_music {
-        vec![0.0f32; frames * CHANNELS]
-    } else {
-        Vec::new()
+    if bed.is_silent() {
+        return out.run(&mut |_, _| Ok(0), emit);
+    }
+    let Some((flag, graph)) = tempo_filter(edl)? else {
+        let mut bed = bed;
+        return out.run(&mut |n, block| bed.read(n, block), emit);
     };
-    for (frame, out) in mixed.as_chunks_mut::<CHANNELS>().0.iter_mut().enumerate() {
-        for (ch, sample) in out.iter_mut().enumerate() {
-            let i = frame * CHANNELS + ch;
-            let voice = narration.get(i).copied().unwrap_or(0.0);
-            *sample = bed.get(frame * channels + ch).copied().unwrap_or(0.0) + voice;
-            if let Some(d) = detector.get_mut(i) {
-                let live = if duck_on_mic {
-                    bed.get(frame * channels + CHANNELS + ch)
-                        .copied()
-                        .unwrap_or(0.0)
-                } else {
-                    0.0
-                };
-                *d = live + voice;
+    let ch = bed.channels().to_string();
+    let mut cmd = stream::ffmpeg_command();
+    cmd.args(["-loglevel", "error", "-f", "f32le", "-ar", "48000", "-ac", &ch])
+        .args(["-i", "pipe:0", flag, &graph]);
+    if flag == "-filter_complex" {
+        cmd.args(["-map", "[aout]"]);
+    }
+    cmd.args(["-ac", &ch, "-ar", "48000", "-f", "f32le", "pipe:1"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped());
+    let mut tempo = Helper::spawn(&mut cmd, "ffmpeg tempo pass")?;
+    let stdin = tempo.stdin()?;
+    let mut reader = PcmReader::new(tempo.stdout()?, bed.channels());
+    std::thread::scope(|scope| {
+        let feeder = scope.spawn(move || bed.feed(stdin, cancel));
+        let mut ended = false;
+        let result = out
+            .run(
+                &mut |n, block| {
+                    if ended {
+                        return Ok(0);
+                    }
+                    let got = reader.read(n, block).context("reading the tempo pass")?;
+                    ended = got < n;
+                    Ok(got)
+                },
+                emit,
+            )
+            .and_then(|()| {
+                let mut rest = Vec::new();
+                while !ended {
+                    rest.clear();
+                    ended = reader.read(BLOCK_FRAMES, &mut rest)? < BLOCK_FRAMES;
+                }
+                Ok(())
+            });
+        if result.is_err() {
+            tempo.kill();
+        }
+        let fed = feeder
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("the tempo pass feeder stopped")));
+        result?;
+        fed?;
+        tempo.finish()
+    })
+}
+
+/// The output clock: bed, narration and ducked music summed block by block.
+struct MixOutput<'a> {
+    frames: usize,
+    channels: usize,
+    narration: Option<VoicePlacer<'a>>,
+    music: Option<MusicLoop>,
+    music_path: String,
+    music_gain: f32,
+    duck: bool,
+    ducker: Ducker,
+    cancel: &'a AtomicBool,
+}
+
+type BedRead<'a> = &'a mut dyn FnMut(usize, &mut Vec<f32>) -> Result<usize>;
+
+impl MixOutput<'_> {
+    fn run(&mut self, read_bed: BedRead<'_>, emit: Sink<'_>) -> Result<()> {
+        let mut bed = Vec::new();
+        let mut voice = Vec::new();
+        let mut mixed = Vec::new();
+        let mut detector = Vec::new();
+        let mut music = Vec::new();
+        let mut bed_ended = false;
+        let mut done = 0;
+        while done < self.frames {
+            if self.cancel.load(Ordering::Relaxed) {
+                bail!(MIX_CANCELLED);
             }
+            let n = BLOCK_FRAMES.min(self.frames - done);
+            bed.clear();
+            if !bed_ended {
+                bed_ended = read_bed(n, &mut bed)? < n;
+            }
+            bed.resize(n * self.channels, 0.0);
+            voice.clear();
+            voice.resize(n * CHANNELS, 0.0);
+            if let Some(placer) = &mut self.narration {
+                placer.add_into(done, &mut voice)?;
+            }
+            mixed.clear();
+            detector.clear();
+            for f in 0..n {
+                for ch in 0..CHANNELS {
+                    let v = voice[f * CHANNELS + ch];
+                    mixed.push(bed[f * self.channels + ch] + v);
+                    if self.duck {
+                        let live = if self.channels > CHANNELS {
+                            bed[f * self.channels + CHANNELS + ch]
+                        } else {
+                            0.0
+                        };
+                        detector.push(live + v);
+                    }
+                }
+            }
+            if let Some(track) = &mut self.music {
+                music.clear();
+                track.read(n, &mut music).with_context(|| {
+                    format!("failed to decode configured music track: {}", self.music_path)
+                })?;
+                let voice = self.duck.then_some(&detector[..]);
+                self.ducker
+                    .process(&mut mixed, voice, &music, self.music_gain);
+            }
+            emit(&mixed)?;
+            done += n;
         }
+        Ok(())
     }
-    drop(bed);
-    drop(narration);
-
-    if has_music {
-        if let Some(music_p) = cfg.music_path.as_deref().filter(|s| !s.is_empty()) {
-            let music_pcm = decode_audio_stream_f32(Path::new(music_p), 0)
-                .with_context(|| format!("failed to decode configured music track: {music_p}"))?;
-            mix_with_ducked_music(
-                &mut mixed,
-                &detector,
-                &music_pcm,
-                cfg.music_gain,
-                cfg.auto_duck_music,
-            );
-        }
-    }
-    drop(detector);
-
-    let final_lufs = if cfg.normalize_lufs {
-        normalize_ebu_r128(&mut mixed, cfg.target_lufs)?
-    } else {
-        f64::NEG_INFINITY
-    };
-
-    encode_opus_from_f32(&mixed, out_opus)?;
-    Ok(final_lufs)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nnnoiseless::DenoiseState;
     use std::fs::{self, DirBuilder};
+    use std::process::Stdio;
     use std::os::unix::fs::DirBuilderExt;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -912,10 +861,461 @@ mod tests {
         }
     }
 
+    /// The mix as it was made before it streamed: every stage on whole buffers. The
+    /// streaming mix must match it.
+    // Takes interleaved PCM in kept-source time (cuts removed) to the output clock: every speed
+    // and ramp is applied with pitch kept, and the result is exactly `output_frames(edl)` long.
+    fn reference_retime(
+        interleaved: Vec<f32>,
+        channels: usize,
+        edl: &EditDecisionList,
+    ) -> Result<Vec<f32>> {
+        let want = output_frames(edl) * channels;
+        let filter = if let Some(graph) = variable_speed_graph(edl)? {
+            Some(("-filter_complex", graph))
+        } else if let Some(tempo) = atempo_filter(edl.speed)? {
+            let duration = edl.output_duration_ms as f64 / 1000.0;
+            Some(("-af", format!("{tempo},apad,atrim=duration={duration:.3}")))
+        } else {
+            None
+        };
+        let Some((flag, graph)) = filter else {
+            let mut out = interleaved;
+            out.resize(want, 0.0);
+            return Ok(out);
+        };
+        if interleaved.is_empty() {
+            return Ok(vec![0.0; want]);
+        }
+        let ch = channels.to_string();
+        let mut cmd = stream::ffmpeg_command();
+        cmd.args([
+            "-loglevel",
+            "error",
+            "-f",
+            "f32le",
+            "-ar",
+            "48000",
+            "-ac",
+            &ch,
+        ])
+        .args(["-i", "pipe:0", flag, &graph]);
+        if flag == "-filter_complex" {
+            cmd.args(["-map", "[aout]"]);
+        }
+        let mut child = cmd
+            .args(["-ac", &ch, "-ar", "48000", "-f", "f32le", "pipe:1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("failed to spawn ffmpeg tempo pass")?;
+        let stdin = child.stdin.take().context("missing FFmpeg tempo stdin")?;
+        let writer = std::thread::spawn(move || write_pcm_f32le(stdin, &interleaved));
+        let mut bytes = Vec::new();
+        let read = child
+            .stdout
+            .take()
+            .context("missing FFmpeg tempo stdout")
+            .and_then(|mut out| {
+                std::io::Read::read_to_end(&mut out, &mut bytes).context("reading the tempo pass")
+            });
+        if read.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait()?;
+        let wrote = writer.join();
+        read?;
+        if !status.success() {
+            bail!("ffmpeg tempo pass failed ({status})");
+        }
+        match wrote {
+            Ok(result) => result.context("failed writing PCM to the tempo pass")?,
+            Err(_) => bail!("the tempo pass writer stopped"),
+        }
+        let mut out: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| f32::from_le_bytes(b))
+            .collect();
+        out.resize(want, 0.0);
+        Ok(out)
+    }
+
+    fn reference_decode_tracks(
+        video_path: &Path,
+        audio_tracks: &[String],
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let stream_count = probe_audio_stream_count(video_path)?;
+        if stream_count == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        if audio_tracks.is_empty() {
+            let system = decode_audio_stream_f32(video_path, 0)?;
+            let mic = if stream_count > 1 {
+                decode_audio_stream_f32(video_path, 1)?
+            } else {
+                Vec::new()
+            };
+            return Ok((system, mic));
+        }
+
+        let has_discrete = audio_tracks.iter().any(|r| r == "system" || r == "mic");
+        let mut system = Vec::new();
+        let mut mic = Vec::new();
+        for (index, role) in audio_tracks.iter().enumerate() {
+            let track = match role.as_str() {
+                "mix" if has_discrete => continue,
+                "mix" | "system" => &mut system,
+                "mic" => &mut mic,
+                _ => bail!("unknown audio track role: {role}"),
+            };
+            if index >= stream_count {
+                continue;
+            }
+            let pcm = decode_audio_stream_f32(video_path, index)?;
+            if track.is_empty() {
+                *track = pcm;
+            } else {
+                track.resize(track.len().max(pcm.len()), 0.0);
+                for (sample, input) in track.iter_mut().zip(pcm) {
+                    *sample += input;
+                }
+            }
+        }
+        Ok((system, mic))
+    }
+
+    // Lays the active narration takes on the output clock: each starts where its source anchor
+    // lands after cuts and speed, then plays at 1x with its pitch, cleaned like the mic and
+    // scaled by its gain. The result is `out_frames` long; a take running past the end is cut.
+    fn reference_place_voiceovers(
+        clips: &[VoiceOverClip],
+        edl: &EditDecisionList,
+        out_frames: usize,
+    ) -> Result<Vec<f32>> {
+        let mut out = vec![0.0f32; out_frames * CHANNELS];
+        for clip in clips.iter().filter(|c| c.is_audible()) {
+            let mut pcm = decode_audio_stream_f32(Path::new(&clip.path), 0)
+                .with_context(|| format!("failed to decode voice-over {}", clip.id))?;
+            let frames = pcm.len() / CHANNELS;
+            let at = |ms: u64| (ms as usize).saturating_mul(SAMPLE_RATE as usize) / 1000;
+            let first = clip.in_ms.map_or(0, at).min(frames);
+            let last = clip.out_ms.map_or(frames, at).clamp(first, frames);
+            pcm.truncate(last * CHANNELS);
+            pcm.drain(..first * CHANNELS);
+            // RNNoise answers one frame late: feed a frame of silence past the end, then drop
+            // the frame it delayed so the take starts on its sample.
+            let delay = DenoiseState::FRAME_SIZE * CHANNELS;
+            pcm.resize(pcm.len() + delay, 0.0);
+            apply_highpass_80hz(&mut pcm);
+            apply_rnnoise_stereo(&mut pcm);
+            pcm.drain(..delay.min(pcm.len()));
+            apply_vocal_compressor(&mut pcm);
+            let start_ms = edl.source_to_output_ms(clip.start_ms as f64);
+            let offset = ((start_ms * f64::from(SAMPLE_RATE) / 1000.0).round() as usize) * CHANNELS;
+            if offset >= out.len() {
+                continue;
+            }
+            for (dst, src) in out[offset..].iter_mut().zip(pcm) {
+                *dst += src * clip.gain;
+            }
+        }
+        Ok(out)
+    }
+
+    // Renders the Studio audio mix, with each role corresponding to an audio stream index.
+    fn reference_mix(
+        video_path: &Path,
+        edl: &EditDecisionList,
+        cfg: &AudioMixConfig,
+        audio_tracks: &[String],
+    ) -> Result<(Vec<f32>, f64)> {
+        let solo = cfg.voiceover_solo;
+        let has_music =
+            !solo && cfg.music_gain > 0.0 && cfg.music_path.as_deref().is_some_and(|p| !p.is_empty());
+        let (mut sys, mut mic) = if solo {
+            (Vec::new(), Vec::new())
+        } else {
+            reference_decode_tracks(video_path, audio_tracks)?
+        };
+        let narrate = cfg.narration_audible();
+        if sys.is_empty() && mic.is_empty() && !narrate && !has_music {
+            bail!("video has no audio streams");
+        }
+
+        let mut mic_gain = cfg.mic_gain;
+        if audio_tracks.is_empty() && mic.is_empty() && mic_gain > 0.0 {
+            mic = std::mem::take(&mut sys);
+            mic_gain = cfg.system_gain.max(mic_gain);
+        }
+
+        if !mic.is_empty() && mic_gain > 0.0 {
+            if cfg.highpass_mic {
+                apply_highpass_80hz(&mut mic);
+            }
+            if cfg.denoise_mic {
+                apply_rnnoise_stereo(&mut mic);
+            }
+            apply_vocal_compressor(&mut mic);
+        }
+        let edited_mic = assemble_edl_audio(&mic, edl);
+        drop(mic);
+        let edited_sys = assemble_edl_audio(&sys, edl);
+        drop(sys);
+
+        // The bed (system + mic) lives in kept-source time until the tempo pass; the mic rides
+        // along in two extra channels when the music needs it to duck.
+        let duck_on_mic = has_music && cfg.auto_duck_music && mic_gain > 0.0 && !edited_mic.is_empty();
+        let channels = if duck_on_mic { CHANNELS * 2 } else { CHANNELS };
+        let kept_frames = (edited_sys.len().max(edited_mic.len())) / CHANNELS;
+        let mut bed = vec![0.0f32; kept_frames * channels];
+        for (frame, out) in bed.chunks_exact_mut(channels).enumerate() {
+            for ch in 0..CHANNELS {
+                let i = frame * CHANNELS + ch;
+                let mic_s = edited_mic.get(i).copied().unwrap_or(0.0);
+                out[ch] =
+                    edited_sys.get(i).copied().unwrap_or(0.0) * cfg.system_gain + mic_s * mic_gain;
+                if duck_on_mic {
+                    out[CHANNELS + ch] = mic_s;
+                }
+            }
+        }
+        drop(edited_mic);
+        drop(edited_sys);
+        let bed = reference_retime(bed, channels, edl)?;
+
+        let frames = output_frames(edl);
+        let narration = if narrate {
+            reference_place_voiceovers(&cfg.voiceovers, edl, frames)?
+        } else {
+            Vec::new()
+        };
+        let mut mixed = vec![0.0f32; frames * CHANNELS];
+        let mut detector = if has_music && cfg.auto_duck_music {
+            vec![0.0f32; frames * CHANNELS]
+        } else {
+            Vec::new()
+        };
+        for (frame, out) in mixed.as_chunks_mut::<CHANNELS>().0.iter_mut().enumerate() {
+            for (ch, sample) in out.iter_mut().enumerate() {
+                let i = frame * CHANNELS + ch;
+                let voice = narration.get(i).copied().unwrap_or(0.0);
+                *sample = bed.get(frame * channels + ch).copied().unwrap_or(0.0) + voice;
+                if let Some(d) = detector.get_mut(i) {
+                    let live = if duck_on_mic {
+                        bed.get(frame * channels + CHANNELS + ch)
+                            .copied()
+                            .unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
+                    *d = live + voice;
+                }
+            }
+        }
+        drop(bed);
+        drop(narration);
+
+        if has_music {
+            if let Some(music_p) = cfg.music_path.as_deref().filter(|s| !s.is_empty()) {
+                let music_pcm = decode_audio_stream_f32(Path::new(music_p), 0)
+                    .with_context(|| format!("failed to decode configured music track: {music_p}"))?;
+                mix_with_ducked_music(
+                    &mut mixed,
+                    &detector,
+                    &music_pcm,
+                    cfg.music_gain,
+                    cfg.auto_duck_music,
+                );
+            }
+        }
+        drop(detector);
+
+        let final_lufs = if cfg.normalize_lufs {
+            normalize_ebu_r128(&mut mixed, cfg.target_lufs)?
+        } else {
+            f64::NEG_INFINITY
+        };
+
+        Ok((mixed, final_lufs))
+    }
+
     impl Drop for AudioFixture {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// Two streams like a recording: a steady system tone and a mic that talks in bursts
+    /// over a little noise.
+    fn two_stream_take(fixture: &AudioFixture, secs: f64) -> Result<PathBuf> {
+        let path = fixture.0.join("take.mka");
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg(format!("sine=frequency=220:sample_rate=48000:duration={secs}"))
+            .args(["-f", "lavfi", "-i"])
+            .arg(format!(
+                "aevalsrc=0.3*sin(2*PI*330*t)*gt(sin(2*PI*0.7*t)\\,0)+0.02*random(0):s=48000:d={secs}"
+            ))
+            .args(["-map", "0", "-map", "1", "-ac", "2", "-c:a", "pcm_s16le"])
+            .arg(&path)
+            .status()?;
+        if !status.success() {
+            bail!("ffmpeg fixture generation failed ({status})");
+        }
+        Ok(path)
+    }
+
+    fn streamed(
+        video: &Path,
+        edl: &EditDecisionList,
+        cfg: &AudioMixConfig,
+        tracks: &[String],
+        scratch: &Path,
+    ) -> Result<(Vec<f32>, f64)> {
+        let mut pcm = Vec::new();
+        let never = AtomicBool::new(false);
+        let lufs = mix_pcm(video, edl, cfg, tracks, scratch, &never, &mut |b| {
+            pcm.extend_from_slice(b);
+            Ok(())
+        })?;
+        Ok((pcm, lufs))
+    }
+
+    #[test]
+    fn the_streamed_cut_matches_the_whole_buffer_cut() {
+        let frames = 3 * SAMPLE_RATE as usize;
+        let src: Vec<f32> = (0..frames * CHANNELS)
+            .map(|i| ((i * 7919) % 1000) as f32 / 1000.0 - 0.5)
+            .collect();
+        let cuts = [[400, 900], [915, 1500], [2000, 2003], [2980, 4000]];
+        for end_ms in [2500, 3000, 4000] {
+            let edl = EditDecisionList::build(0, end_ms, &cuts, 1.0);
+            let whole = assemble_edl_audio(&src, &edl);
+            for block in [1, 333, 4096, 50_000] {
+                let mut asm = stream::EdlAssembler::new(&edl);
+                let mut out = Vec::new();
+                for chunk in src.chunks(block * CHANNELS) {
+                    asm.push(chunk, &mut out);
+                }
+                asm.finish(&mut out);
+                assert_eq!(out.len(), whole.len(), "end {end_ms}, block {block}");
+                assert!(out == whole, "end {end_ms}, block {block}: samples differ");
+            }
+        }
+    }
+
+    #[test]
+    fn the_streamed_mix_matches_the_whole_buffer_mix() -> Result<()> {
+        let fixture = AudioFixture::new()?;
+        let video = two_stream_take(&fixture, 8.0)?;
+        let music = fixture.tone("music", 1.5)?;
+        let narration = fixture.tone("narration", 2.0)?;
+        let roles: Vec<String> = vec!["system".into(), "mic".into()];
+        let ramp = SpeedRamp {
+            id: "r".into(),
+            start_ms: 5000,
+            end_ms: 6500,
+            speed: 2.0,
+        };
+        let cuts = [[2000, 2500], [2515, 4000]];
+        let takes = vec![
+            take("vo-1", &narration, 3000),
+            VoiceOverClip {
+                in_ms: Some(300),
+                out_ms: Some(1700),
+                ..take("vo-2", &narration, 4500)
+            },
+        ];
+        let full = AudioMixConfig {
+            music_path: Some(music.to_string_lossy().into_owned()),
+            voiceovers: takes,
+            ..AudioMixConfig::default()
+        };
+        let cases: Vec<(&str, EditDecisionList, AudioMixConfig, Vec<String>)> = vec![
+            (
+                "ramp, cuts, music, takes",
+                EditDecisionList::build_with_ramps(0, 8_500, &cuts, 1.0, &[ramp]),
+                full.clone(),
+                roles.clone(),
+            ),
+            (
+                "cuts at 1x",
+                EditDecisionList::build(0, 8_000, &cuts, 1.0),
+                full.clone(),
+                roles.clone(),
+            ),
+            (
+                "2x, no normalize, legacy roles",
+                EditDecisionList::build(500, 7_500, &cuts, 2.0),
+                AudioMixConfig {
+                    normalize_lufs: false,
+                    ..full.clone()
+                },
+                Vec::new(),
+            ),
+        ];
+        for (name, edl, cfg, tracks) in cases {
+            let (want, want_lufs) = reference_mix(&video, &edl, &cfg, &tracks)?;
+            let (got, got_lufs) = streamed(&video, &edl, &cfg, &tracks, &fixture.0)?;
+            assert_eq!(got.len(), want.len(), "{name}: length");
+            let differ = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+            assert_eq!(differ, 0, "{name}: samples differ");
+            assert_eq!(got_lufs.to_bits(), want_lufs.to_bits(), "{name}: loudness");
+        }
+        Ok(())
+    }
+
+    /// ffmpeg processes started by this test process that name `needle` on their command line.
+    fn helpers_naming(needle: &Path) -> Vec<String> {
+        let me = std::process::id().to_string();
+        let needle = needle.to_string_lossy().into_owned();
+        fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let stat = fs::read_to_string(e.path().join("stat")).ok()?;
+                let ppid = stat.rsplit(')').next()?.split_whitespace().nth(1)?.to_string();
+                let cmd = fs::read(e.path().join("cmdline")).ok()?;
+                let cmd = String::from_utf8_lossy(&cmd).replace('\0', " ");
+                (ppid == me && cmd.contains(&needle)).then_some(cmd)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_cancelled_mix_stops_and_leaves_no_helper_running() -> Result<()> {
+        let fixture = AudioFixture::new()?;
+        let video = two_stream_take(&fixture, 20.0)?;
+        let ramp = SpeedRamp {
+            id: "r".into(),
+            start_ms: 1000,
+            end_ms: 9000,
+            speed: 2.0,
+        };
+        let edl = EditDecisionList::build_with_ramps(0, 20_000, &[], 1.0, &[ramp]);
+        let cfg = AudioMixConfig::default();
+        let roles: Vec<String> = vec!["system".into(), "mic".into()];
+        let cancel = AtomicBool::new(false);
+        let mut blocks = 0;
+        let err = mix_pcm(&video, &edl, &cfg, &roles, &fixture.0, &cancel, &mut |_| {
+            blocks += 1;
+            cancel.store(true, Ordering::Relaxed);
+            Ok(())
+        })
+        .expect_err("a cancelled mix fails");
+        assert_eq!(err.to_string(), MIX_CANCELLED);
+        assert!(blocks <= 1, "the mix went on for {blocks} blocks");
+        assert_eq!(helpers_naming(&video), Vec::<String>::new());
+        let left: Vec<_> = fs::read_dir(&fixture.0)?
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".reaper-mix"))
+            .collect();
+        assert!(left.is_empty(), "the parked mix stayed behind");
+        Ok(())
     }
 
     #[test]

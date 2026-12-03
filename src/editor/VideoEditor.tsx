@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { useEditorNote } from "../hooks/useEditorNote";
 import { isBool, readJsonPref, writeJsonPref } from "../lib/prefs";
 import { DEFAULT_WEBCAM, type ExportPreset, type VideoProject } from "../lib/types";
@@ -158,6 +158,7 @@ export function VideoEditor({
     ],
   );
 
+  const voiceToggle = useRef<(() => void) | null>(null);
   useVideoKeyboard({
     undo: history.undo,
     redo: history.redo,
@@ -181,6 +182,7 @@ export function VideoEditor({
     addZoomAtPlayhead: edits.addZoomAtPlayhead,
     addSpeedRampAtPlayhead: edits.addSpeedRampAtPlayhead,
     addCaptionAtPlayhead: edits.addCaptionAtPlayhead,
+    toggleVoiceOver: () => voiceToggle.current?.(),
     jumpMarker: edits.jumpMarker,
     deleteSelectedZoom: edits.deleteSelectedZoom,
     escape: edits.escape,
@@ -243,6 +245,7 @@ export function VideoEditor({
           frames={frames}
           videoSrc={sources.videoSrc}
           onFlushSave={onFlushSave}
+          voiceToggle={voiceToggle}
         />
       </div>
     </div>

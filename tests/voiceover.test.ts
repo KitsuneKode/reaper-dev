@@ -11,11 +11,13 @@ import {
   migrateTakes,
   removeTake,
   setTakeGain,
+  setTakeTrim,
   takeLabel,
   takeLanes,
   takeLength,
   takeSpan,
   takesInGroup,
+  trimTakeEdge,
   voiceOverCursor,
   withTake,
 } from "../src/editor/video/voiceover";
@@ -277,5 +279,47 @@ describe("track and take controls", () => {
   test("take lengths read naturally", () => {
     expect(takeLabel(1500)).toBe("1.5s");
     expect(takeLabel(65_000)).toBe("1:05");
+  });
+});
+
+describe("take trim edges", () => {
+  const t = trim({ cuts: [[2500, 3000]], speed_ramps: [{ id: "r", start_ms: 0, end_ms: 1000, speed: 2 }] });
+
+  test("trimming the start leaves the rest of the take where it plays", () => {
+    const clip = take({ duration_ms: 3000 });
+    const before = takeSpan(clip, t);
+    const next = trimTakeEdge(clip, "start", before.outStart + 700, t);
+    expect(next.in_ms).toBe(700);
+    const after = takeSpan(next, t);
+    expect(after.outStart).toBeCloseTo(before.outStart + 700, 0);
+    expect(after.outEnd).toBeCloseTo(before.outEnd, 0);
+    expect(voiceOverCursor(next, before.outStart + 1500, t)).toBeCloseTo(1.5, 2);
+  });
+
+  test("trimming the end shortens the take and never runs past the file", () => {
+    const clip = take({ duration_ms: 3000, in_ms: 500 });
+    const span = takeSpan(clip, t);
+    expect(trimTakeEdge(clip, "end", span.outEnd - 1000, t).out_ms).toBe(2000);
+    expect(trimTakeEdge(clip, "end", span.outEnd + 5000, t).out_ms).toBeUndefined();
+  });
+
+  test("a take keeps at least its minimum length and never starts before its file", () => {
+    const clip = take({ duration_ms: 3000, in_ms: 1000, out_ms: 2000 });
+    const span = takeSpan(clip, t);
+    expect(trimTakeEdge(clip, "start", span.outEnd, t).in_ms).toBe(1600);
+    expect(trimTakeEdge(clip, "end", span.outStart, t).out_ms).toBe(1400);
+    expect(trimTakeEdge(clip, "start", span.outStart - 9000, t).in_ms).toBeUndefined();
+  });
+
+  test("an edge that does not move returns the same take", () => {
+    const clip = take();
+    expect(trimTakeEdge(clip, "start", takeSpan(clip, t).outStart, t)).toBe(clip);
+  });
+
+  test("a trim changes only that take", () => {
+    const clips = [take(), take({ id: "vo-2", start_ms: 9000 })];
+    const next = setTakeTrim(clips, "vo-1", { start_ms: 2300, in_ms: 300, out_ms: 1500 });
+    expect(next[0]).toMatchObject({ start_ms: 2300, in_ms: 300, out_ms: 1500 });
+    expect(next[1]).toBe(clips[1]);
   });
 });

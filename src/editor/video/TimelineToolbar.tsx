@@ -164,7 +164,7 @@ function VoiceOverButton({ voice, mics }: { voice: VoiceOver; mics: MicDevices }
   }
   return (
     <span className="ve-vo-split" data-tour="voiceover">
-      <Hint label="Record a voice-over from the playhead (Esc cancels)">
+      <Hint label="Record a voice-over from the playhead (Esc cancels)" keys={["V"]}>
         <Button
           variant="ghost"
           size="icon-sm"

@@ -571,6 +571,108 @@ fn owned_media_path_in(mdir: &Path, raw: &str) -> Option<PathBuf> {
     (canon.starts_with(&canon_mdir) && canon.is_file()).then_some(canon)
 }
 
+/// The project a narration take's file belongs to, read from its name
+/// (`<project>.vo-<id>.<webm|ogg>`), or `None` when the name is not a take's.
+pub fn take_file_project(name: &str) -> Option<&str> {
+    let (project, rest) = name.split_once('.')?;
+    let (stem, ext) = rest.rsplit_once('.')?;
+    let id = stem.strip_prefix("vo-")?;
+    let well_formed = !project.is_empty()
+        && !id.is_empty()
+        && id.chars().all(|c| c.is_ascii_alphanumeric())
+        && matches!(ext, "webm" | "ogg");
+    (well_formed && validate_project_id(project).is_ok_and(|p| p == project)).then_some(project)
+}
+
+fn referenced_takes(video: &VideoProject) -> std::collections::HashSet<PathBuf> {
+    video
+        .audio_mix
+        .voiceovers
+        .iter()
+        .filter_map(|v| Path::new(&v.path).canonicalize().ok())
+        .collect()
+}
+
+/// What became of a take file the Studio asked to drop.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TakeRemoval {
+    Removed,
+    AlreadyGone,
+    StillInProject,
+    NotATake,
+}
+
+/// Deletes the take file `name` from the media folder when it is one of `video`'s takes
+/// that the project no longer uses.
+pub fn remove_discarded_take(
+    mdir: &Path,
+    video: &VideoProject,
+    name: &str,
+) -> std::io::Result<TakeRemoval> {
+    if take_file_project(name) != Some(video.id.as_str()) {
+        return Ok(TakeRemoval::NotATake);
+    }
+    let path = mdir.join(name);
+    if !path.exists() {
+        return Ok(TakeRemoval::AlreadyGone);
+    }
+    let Some(canon) = owned_media_path_in(mdir, &path.to_string_lossy()) else {
+        return Ok(TakeRemoval::NotATake);
+    };
+    if referenced_takes(video).contains(&canon) {
+        return Ok(TakeRemoval::StillInProject);
+    }
+    fs::remove_file(canon)?;
+    Ok(TakeRemoval::Removed)
+}
+
+/// Removes take files nothing can use: those of projects that no longer exist, and those
+/// their project has not used for `unused_for` (long enough that no pending save or undo
+/// still points at them). Returns how many went.
+pub fn sweep_orphaned_takes(
+    projects: &Path,
+    mdir: &Path,
+    unused_for: std::time::Duration,
+) -> usize {
+    let Ok(entries) = fs::read_dir(mdir) else {
+        return 0;
+    };
+    let mut in_use: HashMap<String, Option<std::collections::HashSet<PathBuf>>> = HashMap::new();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(project) = name.to_str().and_then(take_file_project) else {
+            continue;
+        };
+        let refs = in_use.entry(project.to_string()).or_insert_with(|| {
+            let manifest = projects.join(format!("{project}.reaper.json"));
+            manifest.exists().then(|| match load_project(projects, project) {
+                Ok(ReaperProject::Video(v)) => referenced_takes(&v),
+                _ => std::collections::HashSet::new(),
+            })
+        });
+        let Some(canon) = owned_media_path_in(mdir, &entry.path().to_string_lossy()) else {
+            continue;
+        };
+        let orphan = match refs {
+            None => true,
+            Some(refs) => {
+                !refs.contains(&canon)
+                    && entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age >= unused_for)
+            }
+        };
+        if orphan && fs::remove_file(&canon).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 pub fn owned_voiceovers(mix: &reaper_audio::AudioMixConfig) -> reaper_audio::AudioMixConfig {
     let mut out = mix.clone();
     out.voiceovers
@@ -934,6 +1036,17 @@ pub fn delete_project(dir: &Path, id: &str) -> Result<(), std::io::Error> {
                 {
                     remove_owned_media_path(&mdir, p);
                 }
+                for take in &v.audio_mix.voiceovers {
+                    remove_owned_media_path(&mdir, &take.path);
+                }
+                if let Ok(entries) = fs::read_dir(&mdir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        if name.to_str().and_then(take_file_project) == Some(safe.as_str()) {
+                            remove_owned_media_path(&mdir, &entry.path().to_string_lossy());
+                        }
+                    }
+                }
                 for track in &v.monitor_tracks {
                     remove_owned_media_path(&mdir, &track.video_path);
                     if let Some(ref pp) = track.proxy_path {
@@ -1253,6 +1366,58 @@ mod tests {
             (1080, 1920)
         );
         assert_eq!(resolve_canvas_dims(1920, 1080, None, 64), (2048, 1208));
+    }
+
+    #[test]
+    fn discarded_and_orphaned_take_files_go_and_used_ones_stay() {
+        let root = std::env::temp_dir().join(format!("reaper-takes-{}", Uuid::new_v4()));
+        let (pdir, mdir) = (root.join("projects"), root.join("media"));
+        fs::create_dir_all(&pdir).unwrap();
+        fs::create_dir_all(&mdir).unwrap();
+        let file = |name: &str| {
+            let p = mdir.join(name);
+            fs::write(&p, b"take").unwrap();
+            p
+        };
+        let used = file("rec-1.vo-aaa111.webm");
+        file("rec-1.vo-bbb222.webm");
+        let stale = file("rec-1.vo-ccc333.ogg");
+        let fresh = file("rec-1.vo-ddd444.webm");
+        let lost = file("rec-gone.vo-eee555.webm");
+        let peaks = file("rec-1.peaks.json");
+        let video: VideoProject = serde_json::from_value(serde_json::json!({
+            "id": "rec-1", "title": "t", "created_at": "2026-12-03T00:00:00Z",
+            "video_path": "/nonexistent.mp4", "width": 320, "height": 180, "fps": 30,
+            "duration_ms": 1000, "trim": {"start_ms": 0, "end_ms": 1000, "cuts": [], "speed": 1.0},
+            "zooms": [],
+            "audio_mix": {"voiceovers": [{"id": "vo-1", "path": used.to_string_lossy(), "start_ms": 0}]}
+        }))
+        .unwrap();
+        save_project_cas(&pdir, &ReaperProject::Video(video.clone()), None).unwrap();
+        let drop = |name: &str| remove_discarded_take(&mdir, &video, name).unwrap();
+        assert_eq!(drop("rec-1.vo-aaa111.webm"), TakeRemoval::StillInProject);
+        assert_eq!(drop("rec-1.vo-bbb222.webm"), TakeRemoval::Removed);
+        assert_eq!(drop("rec-1.vo-bbb222.webm"), TakeRemoval::AlreadyGone);
+        for not_ours in [
+            "rec-1.peaks.json",
+            "rec-gone.vo-eee555.webm",
+            "../rec-1.vo-aaa111.webm",
+            "rec-1.vo-a/b.webm",
+        ] {
+            assert_eq!(drop(not_ours), TakeRemoval::NotATake, "{not_ours}");
+        }
+        let month_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 86_400);
+        File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(month_ago)
+            .unwrap();
+        let swept = sweep_orphaned_takes(&pdir, &mdir, std::time::Duration::from_secs(30 * 86_400));
+        assert_eq!(swept, 2);
+        assert!(used.exists() && fresh.exists() && peaks.exists());
+        assert!(!stale.exists() && !lost.exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

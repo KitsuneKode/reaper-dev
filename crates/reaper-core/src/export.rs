@@ -1624,14 +1624,21 @@ pub fn render_with_ffmpeg(
             return Err("all footage is cut; nothing left to export".into());
         }
         let mix = assets.dir.join("studio-audio.opus");
-        reaper_audio::render_studio_mix_with_tracks(
+        reaper_audio::render_studio_mix_cancellable(
             source,
             &edl,
             &owned_mix,
             &project.audio_tracks,
             &mix,
+            cancel,
         )
-        .map_err(|e| format!("rendering Studio audio mix: {e}"))?;
+        .map_err(|e| {
+            if cancel.load(Ordering::Relaxed) {
+                EXPORT_CANCELLED.to_string()
+            } else {
+                format!("rendering Studio audio mix: {e}")
+            }
+        })?;
         Some(mix)
     } else {
         None

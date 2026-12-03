@@ -17,7 +17,7 @@ use reaper_core::project::{
     list_projects_full, load_project, load_project_telemetry, media_dir, new_id, now_iso,
     projects_dir, sanitize_filename, save_project_cas, screenshots_dir, validate_project_id,
     write_file_durable, BackdropConfig, CaptionStyle, ChapterMarker, FrameStyle, ReaperProject,
-    SaveError, ScreenshotProject, VideoProject, VideoTrimRange, WebcamConfig,
+    SaveError, ScreenshotProject, TakeRemoval, VideoProject, VideoTrimRange, WebcamConfig,
 };
 use reaper_core::scroll::stitch_png_files;
 use reaper_core::telemetry::ZoomKeyframe;
@@ -42,6 +42,8 @@ const MAX_EVENT_CLIENTS: usize = 4;
 const MAX_UPLOADS: usize = 2;
 const VOICEOVER_MAX_BYTES: u64 = 32 * 1024 * 1024;
 const UPLOAD_DEADLINE: Duration = Duration::from_secs(60);
+/// How long an upload may send nothing before the bridge gives up on it.
+const UPLOAD_STALL: Duration = Duration::from_secs(15);
 const EVENT_INTERVAL: Duration = Duration::from_millis(400);
 const MIX_SAVE_ATTEMPTS: usize = 4;
 const CODE_TTL_SECS: u64 = 30;
@@ -1849,9 +1851,56 @@ fn read_bounded(
                 out.extend_from_slice(&chunk[..n]);
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                return Err((408, "the upload stalled"));
+            }
             Err(_) => return Err((400, "the upload was interrupted")),
         }
     }
+}
+
+/// The socket a request arrived on, as a duplicate descriptor. tiny_http keeps its sockets
+/// to itself and sets no read timeout, so a client that stops sending mid-upload would
+/// hold the upload lane for good; a timeout set on the duplicate holds for the original,
+/// since it is the same socket. Found among this process's descriptors by its addresses.
+fn request_socket(peer: std::net::SocketAddr, local_port: u16) -> Option<std::net::TcpStream> {
+    use rustix::process::{getpid, pidfd_getfd, pidfd_open, PidfdFlags, PidfdGetfdFlags};
+    let me = pidfd_open(getpid(), PidfdFlags::empty()).ok()?;
+    fs::read_dir("/proc/self/fd").ok()?.flatten().find_map(|entry| {
+        let link = fs::read_link(entry.path()).ok()?;
+        if !link.to_string_lossy().starts_with("socket:") {
+            return None;
+        }
+        let fd = entry.file_name().to_str()?.parse().ok()?;
+        let dup = pidfd_getfd(&me, fd, PidfdGetfdFlags::empty()).ok()?;
+        let stream = std::net::TcpStream::from(dup);
+        let ours = stream.peer_addr().ok()? == peer && stream.local_addr().ok()?.port() == local_port;
+        ours.then_some(stream)
+    })
+}
+
+/// Reads a request body as `read_bounded` does, giving up after `stall` without a byte.
+fn read_upload(
+    req: &mut Request,
+    local_port: u16,
+    stall: Duration,
+) -> Result<Vec<u8>, (u16, &'static str)> {
+    let socket = req
+        .remote_addr()
+        .copied()
+        .and_then(|peer| request_socket(peer, local_port));
+    if let Some(s) = &socket {
+        let _ = s.set_read_timeout(Some(stall));
+    }
+    let read = read_bounded(
+        req.as_reader(),
+        VOICEOVER_MAX_BYTES,
+        Instant::now() + UPLOAD_DEADLINE,
+    );
+    if let Some(s) = &socket {
+        let _ = s.set_read_timeout(None);
+    }
+    read
 }
 
 fn voiceover_extension(content_type: Option<&str>) -> Option<&'static str> {
@@ -1867,6 +1916,7 @@ fn voiceover_extension(content_type: Option<&str>) -> Option<&'static str> {
 fn save_voiceover(
     req: &mut Request,
     query: Option<&str>,
+    local_port: u16,
     origin: Option<&str>,
 ) -> Response<io::Cursor<Vec<u8>>> {
     let fail = |status: u16, msg: &str| {
@@ -1897,11 +1947,7 @@ fn save_voiceover(
     {
         return fail(413, "the take is too large");
     }
-    let bytes = match read_bounded(
-        req.as_reader(),
-        VOICEOVER_MAX_BYTES,
-        Instant::now() + UPLOAD_DEADLINE,
-    ) {
+    let bytes = match read_upload(req, local_port, UPLOAD_STALL) {
         Ok(bytes) if bytes.is_empty() => return fail(400, "the recording is empty"),
         Ok(bytes) => bytes,
         Err((status, msg)) => return fail(status, msg),
@@ -1914,6 +1960,37 @@ fn save_voiceover(
             origin,
         ),
         Err(e) => fail(500, &e.to_string()),
+    }
+}
+
+/// `DELETE /api/media/voiceover?project=<id>&file=<name>`: removes a take the person
+/// discarded before it reached the project. A take the project still uses stays.
+fn delete_voiceover(query: Option<&str>, origin: Option<&str>) -> Response<io::Cursor<Vec<u8>>> {
+    let reply = |status: u16, body: serde_json::Value| json_response(status, body.to_string(), origin);
+    let param = |key| query.and_then(|q| extract_query_param(q, key));
+    let Some(safe_id) = param("project").and_then(|raw| validate_project_id(raw).ok()) else {
+        return reply(400, serde_json::json!({"error": "missing or invalid project"}));
+    };
+    let Some(name) = param("file") else {
+        return reply(400, serde_json::json!({"error": "missing file"}));
+    };
+    let video = match load_project(&projects_dir(), &safe_id) {
+        Ok(ReaperProject::Video(video)) => video,
+        _ => return reply(404, serde_json::json!({"error": "that recording no longer exists"})),
+    };
+    match reaper_core::project::remove_discarded_take(&media_dir(), &video, name) {
+        Ok(TakeRemoval::Removed | TakeRemoval::AlreadyGone) => {
+            reply(200, serde_json::json!({"ok": true}))
+        }
+        Ok(TakeRemoval::StillInProject) => reply(
+            409,
+            serde_json::json!({"error": "the take is still in the project"}),
+        ),
+        Ok(TakeRemoval::NotATake) => reply(
+            400,
+            serde_json::json!({"error": "not a take of this recording"}),
+        ),
+        Err(e) => reply(500, serde_json::json!({"error": e.to_string()})),
     }
 }
 
@@ -2161,7 +2238,7 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
     }
 
     if method == Method::Post && path_str == "/api/media/voiceover" {
-        let resp = save_voiceover(&mut req, query_opt.as_deref(), origin_ref);
+        let resp = save_voiceover(&mut req, query_opt.as_deref(), state.port, origin_ref);
         let _ = req.respond(resp);
         return;
     }
@@ -2486,6 +2563,7 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
             },
             Err(e) => json_response(400, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),
         },
+        (Method::Delete, "/api/media/voiceover") => delete_voiceover(query_opt.as_deref(), origin_ref),
         (Method::Delete, p) if p.starts_with("/api/projects/") => {
             let id = p.trim_start_matches("/api/projects/");
             match delete_project(&projects_dir(), id) {
@@ -3081,6 +3159,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &std::env::temp_dir(),
         Duration::from_secs(24 * 3600),
     );
+    let orphaned_takes = reaper_core::project::sweep_orphaned_takes(
+        &projects_dir(),
+        &media_dir(),
+        Duration::from_secs(30 * 24 * 3600),
+    );
+    if orphaned_takes > 0 {
+        eprintln!("reaper-bridge: removed {orphaned_takes} unused voice-over take(s)");
+    }
     if swept > 0 {
         eprintln!("reaper-bridge: swept {swept} stale temp export artifact(s)");
     }
