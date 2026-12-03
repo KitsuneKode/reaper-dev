@@ -1926,6 +1926,7 @@ fn save_project_from_client(
             if vp.preview_video.is_none() {
                 vp.preview_video = prev.preview_video.clone();
             }
+            vp.camera_parts = prev.camera_parts.clone();
         }
         for tr in &mut vp.monitor_tracks {
             if tr.proxy_path.is_none() {
@@ -3256,6 +3257,7 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                         webcam_path: None,
                         webcam_offset_ms: None,
                         preview_video: None,
+                        camera_parts: Vec::new(),
                         camera_sync: None,
                         telemetry_path: None,
                         cursor_baked_in: false,

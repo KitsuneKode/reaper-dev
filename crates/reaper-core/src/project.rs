@@ -486,6 +486,10 @@ pub struct VideoProject {
     /// The studio's playback file when the take has a camera (`crate::preview`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_video: Option<PreviewVideo>,
+    /// Camera parts recorded after `webcam_path` that a failed join left separate; the
+    /// clock map already counts them, and a background job joins them onto it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub camera_parts: Vec<String>,
     pub telemetry_path: Option<String>,
     #[serde(default)]
     pub cursor_baked_in: bool,
@@ -922,6 +926,23 @@ pub fn save_project(dir: &Path, project: &ReaperProject) -> Result<PathBuf, std:
     save_project_unlocked(dir, &safe, project)
 }
 
+/// Saves `project` only when no project with its id exists; `Ok(false)` leaves the
+/// existing one untouched. Crash recovery uses it so a committed take always wins.
+pub fn create_project(dir: &Path, project: &ReaperProject) -> Result<bool, std::io::Error> {
+    let safe = validate_project_id(project.id())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let lock = project_lock(dir, &safe);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _file_lock = acquire_project_file_lock(dir, &safe)?;
+    if dir.join(format!("{safe}.reaper.json")).exists() {
+        return Ok(false);
+    }
+    save_project_unlocked(dir, &safe, project)?;
+    Ok(true)
+}
+
 pub fn save_project_cas(
     dir: &Path,
     project: &ReaperProject,
@@ -1043,6 +1064,7 @@ fn video_media_paths(v: &VideoProject) -> Vec<&str> {
         .flatten(),
     );
     paths.extend(v.audio_mix.voiceovers.iter().map(|vo| vo.path.as_str()));
+    paths.extend(v.camera_parts.iter().map(String::as_str));
     for track in &v.monitor_tracks {
         paths.push(&track.video_path);
         paths.extend(track.proxy_path.as_deref());
@@ -1089,7 +1111,36 @@ fn remove_owned_media_path_if_unused(
 }
 
 pub fn delete_project(dir: &Path, id: &str) -> Result<(), std::io::Error> {
-    delete_project_in(dir, &media_dir(), id)
+    delete_project_in(dir, &media_dir(), id)?;
+    remove_project_frames(&std::env::temp_dir(), id);
+    Ok(())
+}
+
+/// Removes the frames `export::extract_source_frame` wrote for project `id`
+/// (`reaper-frame-{id}-{ms}-{uuid}.png`), and only those.
+fn remove_project_frames(tmp: &Path, id: &str) {
+    let prefix = format!("reaper-frame-{id}-");
+    let Ok(entries) = fs::read_dir(tmp) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(&prefix)) else {
+            continue;
+        };
+        let ours = rest
+            .strip_suffix(".png")
+            .and_then(|r| r.split_once('-'))
+            .is_some_and(|(ms, uuid)| {
+                !ms.is_empty()
+                    && ms.bytes().all(|b| b.is_ascii_digit())
+                    && uuid.len() == 32
+                    && uuid.bytes().all(|b| b.is_ascii_hexdigit())
+            });
+        if ours {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn delete_project_in(dir: &Path, mdir: &Path, id: &str) -> Result<(), std::io::Error> {
@@ -1452,6 +1503,26 @@ mod tests {
             (1080, 1920)
         );
         assert_eq!(resolve_canvas_dims(1920, 1080, None, 64), (2048, 1208));
+    }
+
+    #[test]
+    fn deleting_a_project_removes_only_its_own_frames() {
+        let tmp = std::env::temp_dir().join(format!("reaper-frames-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let hex = "0123456789abcdef0123456789abcdef";
+        let names = [
+            format!("reaper-frame-vid-a-1500-{hex}.png"),
+            format!("reaper-frame-vid-a-x-1500-{hex}.png"),
+            format!("reaper-frame-vid-ab-1500-{hex}.png"),
+            "reaper-frame-vid-a-notes.txt".to_string(),
+        ];
+        for n in &names {
+            fs::write(tmp.join(n), b"x").unwrap();
+        }
+        remove_project_frames(&tmp, "vid-a");
+        let left: Vec<bool> = names.iter().map(|n| tmp.join(n).exists()).collect();
+        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(left, [false, true, true, true]);
     }
 
     #[test]

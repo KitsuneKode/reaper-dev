@@ -517,6 +517,29 @@ doctor_cmd() {
     return 0
 }
 
+# A running bridge keeps serving the old binary until it restarts: restart it now,
+# unless a take is recording or an export is running.
+restart_idle_bridge() {
+    systemctl --user is-active --quiet reaper-bridge.service 2>/dev/null || return 0
+    if [ -e "$RT_DIR/recording.active" ]; then
+        echo "reaper install: a take is recording, so the running bridge keeps the old version until it restarts" >&2
+        return 0
+    fi
+    if [ -r "$TOKEN_FILE" ]; then
+        local tok export_json
+        tok="$(cat "$TOKEN_FILE")"
+        export_json=$(printf 'header = "X-Reaper-Token: %s"\n' "$tok" \
+            | curl -fsS --max-time 2 -K - "http://127.0.0.1:${PORT}/api/export/status" 2>/dev/null || true)
+        case "$export_json" in
+            *'"active":true'*)
+                echo "reaper install: an export is running, so the running bridge keeps the old version until it restarts" >&2
+                return 0
+                ;;
+        esac
+    fi
+    systemctl --user restart reaper-bridge.service >/dev/null 2>&1 || true
+}
+
 install_cmd() {
     local prefix="${HOME}/.local"
     while [ $# -gt 0 ]; do
@@ -641,6 +664,7 @@ s.sendall(b"quit\n")
 s.close()
 PY
     fi
+    restart_idle_bridge
     echo "Installed Reaper into ${bindir} (CLI: ${bindir}/reaper-studio)"
     if [ -L "$bindir/reaper" ] && [ "$(readlink "$bindir/reaper")" = "reaper-studio" ]; then
         echo "  Alias symlink: ${bindir}/reaper -> reaper-studio"

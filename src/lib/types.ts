@@ -352,6 +352,7 @@ export interface VideoProject {
   webcam_path?: string | null;
   camera_sync?: CameraSync | null;
   preview_video?: PreviewVideo | null;
+  camera_parts?: string[];
   telemetry_path?: string | null;
   cursor_baked_in?: boolean;
   audio_tracks?: string[];

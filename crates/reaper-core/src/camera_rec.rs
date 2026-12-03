@@ -5,6 +5,7 @@
 
 use crate::capture::pdeathsig_command;
 use reaper_scene::{CameraPause, CameraSegment, CameraSync, CAMERA_SYNC_VERSION};
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -181,12 +182,37 @@ fn device_mode(device: &str) -> Option<V4l2Mode> {
     mode
 }
 
-struct Segment {
-    path: PathBuf,
-    log: PathBuf,
-    spawned_realtime_us: u64,
-    paused_before_ms: u64,
-    paused_at_screen_ms: Option<u64>,
+/// One camera segment as the take journal records it: its file, its log (which holds
+/// ffmpeg's first-frame time) and where it sits on the screen clock.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub(crate) struct CameraPart {
+    pub path: PathBuf,
+    pub log: PathBuf,
+    pub spawned_realtime_us: u64,
+    pub paused_before_ms: u64,
+    pub paused_at_screen_ms: Option<u64>,
+}
+
+type Segment = CameraPart;
+
+/// Everything needed to rebuild a camera take after a crash.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub(crate) struct CameraJournal {
+    pub final_path: PathBuf,
+    pub parts: Vec<CameraPart>,
+    pub pauses: Vec<CameraPause>,
+}
+
+/// A finished camera take.
+#[derive(Debug)]
+pub(crate) struct CameraTake {
+    pub path: PathBuf,
+    pub sync: CameraSync,
+    /// Parts not yet joined into `path` because the join failed; the project lists them
+    /// and a later job joins them.
+    pub pending_parts: Vec<PathBuf>,
+    /// Files to remove once the project that points at `path` is durably saved.
+    pub leftovers: Vec<PathBuf>,
 }
 
 struct Running {
@@ -438,76 +464,185 @@ impl CameraRecorder {
         }
     }
 
-    /// Joins the segments into the final file and says how it lines up with a screen
-    /// recording whose first frame was taken at `screen_anchor_realtime_us`.
-    pub(crate) fn finish(
-        mut self,
-        screen_anchor_realtime_us: u64,
-    ) -> Option<(PathBuf, CameraSync)> {
+    /// The parts written so far, the running one included.
+    pub(crate) fn journal(&self) -> CameraJournal {
+        let mut parts: Vec<CameraPart> = self.stopping.iter().map(|(_, seg)| seg.clone()).collect();
+        if let Some(run) = &self.running {
+            parts.push(run.segment.clone());
+        }
+        CameraJournal {
+            final_path: self.final_path.clone(),
+            parts,
+            pauses: self.pauses.clone(),
+        }
+    }
+
+    /// Stops the camera and assembles the take for a screen recording whose first frame
+    /// was taken at `screen_anchor_realtime_us`. Nothing is deleted: the caller removes
+    /// the take's `leftovers` after the project is saved.
+    pub(crate) fn finish(mut self, screen_anchor_realtime_us: u64) -> Option<CameraTake> {
         self.stop();
-        let mut kept = Vec::new();
-        for (_, seg) in self.stopping.drain(..) {
-            let start_us = fs::read_to_string(&seg.log)
-                .ok()
-                .and_then(|log| parse_wallclock_start_us(&log))
-                .filter(|&us| us.abs_diff(seg.spawned_realtime_us) < PLAUSIBLE_START_US)
-                .or(Some(seg.spawned_realtime_us));
-            let _ = fs::remove_file(&seg.log);
-            let duration_ms = probe_duration_ms(&seg.path);
-            match (start_us, duration_ms) {
-                (Some(start_us), Some(duration_ms)) if duration_ms > 0.0 => {
-                    kept.push((seg, start_us, duration_ms));
-                }
-                _ => {
-                    let _ = fs::remove_file(&seg.path);
+        let journal = CameraJournal {
+            final_path: self.final_path.clone(),
+            parts: self.stopping.drain(..).map(|(_, seg)| seg).collect(),
+            pauses: std::mem::take(&mut self.pauses),
+        };
+        assemble_camera(journal, screen_anchor_realtime_us, false)
+    }
+}
+
+/// Builds a camera take from its journal. `strict` (crash recovery) remuxes every part
+/// and decodes its tail, because a truncated fragmented MP4 can still probe at full
+/// length. A part that can't be read is moved to quarantine, never deleted.
+pub(crate) fn assemble_camera(
+    journal: CameraJournal,
+    screen_anchor_realtime_us: u64,
+    strict: bool,
+) -> Option<CameraTake> {
+    let mut leftovers = Vec::new();
+    let mut kept = Vec::new();
+    for seg in journal.parts {
+        let start_us = fs::read_to_string(&seg.log)
+            .ok()
+            .and_then(|log| parse_wallclock_start_us(&log))
+            .filter(|&us| us.abs_diff(seg.spawned_realtime_us) < PLAUSIBLE_START_US)
+            .unwrap_or(seg.spawned_realtime_us);
+        leftovers.push(seg.log.clone());
+        if fs::metadata(&seg.path).map_or(true, |m| m.len() == 0) {
+            leftovers.push(seg.path.clone());
+            continue;
+        }
+        let duration_ms = if strict {
+            salvage(&seg.path)
+        } else {
+            probe_duration_ms(&seg.path).or_else(|| salvage(&seg.path))
+        };
+        match duration_ms {
+            Some(duration_ms) => kept.push((seg, start_us, duration_ms)),
+            None => quarantine(&seg.path),
+        }
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    let mut segments = Vec::with_capacity(kept.len());
+    let mut camera_ms = 0.0;
+    for (seg, start_us, duration_ms) in &kept {
+        let wall_ms = (*start_us as f64 - screen_anchor_realtime_us as f64) / 1000.0;
+        let screen_ms = wall_ms - seg.paused_before_ms as f64;
+        let usable_ms = seg
+            .paused_at_screen_ms
+            .map_or(*duration_ms, |end| duration_ms.min(end as f64 - screen_ms));
+        if usable_ms > 0.0 {
+            segments.push(CameraSegment {
+                screen_ms,
+                camera_ms,
+                duration_ms: usable_ms,
+            });
+        }
+        camera_ms += duration_ms;
+    }
+    let paths: Vec<PathBuf> = kept.iter().map(|(s, _, _)| s.path.clone()).collect();
+    let mut path = journal.final_path.clone();
+    let mut pending_parts = Vec::new();
+    if paths.len() > 1 || paths[0] != journal.final_path {
+        match join_segments(&paths, &journal.final_path, camera_ms) {
+            Ok(()) => leftovers.extend(paths.iter().filter(|p| **p != journal.final_path).cloned()),
+            Err(err) => {
+                eprintln!("reaper: camera parts kept unjoined: {err}");
+                path = paths[0].clone();
+                pending_parts = paths[1..].to_vec();
+            }
+        }
+    }
+    Some(CameraTake {
+        path,
+        sync: CameraSync {
+            version: CAMERA_SYNC_VERSION,
+            segments,
+            pauses: journal.pauses,
+        },
+        pending_parts,
+        leftovers,
+    })
+}
+
+/// Joins `parts` onto the end of `first` (a take whose earlier join failed).
+pub(crate) fn join_pending(first: &Path, parts: &[PathBuf]) -> Result<(), String> {
+    let mut all = vec![first.to_path_buf()];
+    all.extend(parts.iter().cloned());
+    let expected: f64 = all
+        .iter()
+        .map(|p| probe_duration_ms(p).ok_or_else(|| format!("{} is unreadable", p.display())))
+        .sum::<Result<f64, String>>()?;
+    join_segments(&all, first, expected)
+}
+
+/// Remuxes `path` up to its last whole packet and checks that its tail decodes, trimming
+/// the end further if it doesn't. Replaces `path` and returns its duration on success.
+pub(crate) fn salvage(path: &Path) -> Option<f64> {
+    let out = path.with_extension("salvage.mp4");
+    let probed = probe_duration_ms(path);
+    for trim_s in [0.0, 1.0, 3.0] {
+        let mut cmd = pdeathsig_command("ffmpeg");
+        cmd.args(["-y", "-v", "error", "-err_detect", "ignore_err", "-i"])
+            .arg(path);
+        if trim_s > 0.0 {
+            let total = probed? / 1000.0;
+            if total <= trim_s {
+                break;
+            }
+            cmd.args(["-t", &format!("{:.3}", total - trim_s)]);
+        }
+        let ok = cmd
+            .args(["-map", "0", "-c", "copy", "-movflags", "+faststart"])
+            .arg(&out)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok && tail_decodes(&out) {
+            if let Some(ms) = probe_duration_ms(&out) {
+                if fs::rename(&out, path).is_ok() {
+                    return Some(ms);
                 }
             }
         }
-        if kept.is_empty() {
-            return None;
-        }
-        let mut segments = Vec::with_capacity(kept.len());
-        let mut camera_ms = 0.0;
-        for (seg, start_us, duration_ms) in &kept {
-            let wall_ms = (*start_us as f64 - screen_anchor_realtime_us as f64) / 1000.0;
-            let screen_ms = wall_ms - seg.paused_before_ms as f64;
-            let usable_ms = seg
-                .paused_at_screen_ms
-                .map_or(*duration_ms, |end| duration_ms.min(end as f64 - screen_ms));
-            if usable_ms > 0.0 {
-                segments.push(CameraSegment {
-                    screen_ms,
-                    camera_ms,
-                    duration_ms: usable_ms,
-                });
-            }
-            camera_ms += duration_ms;
-        }
-        let paths: Vec<&Path> = kept.iter().map(|(s, _, _)| s.path.as_path()).collect();
-        if paths.len() > 1 || paths[0] != self.final_path {
-            if let Err(err) = join_segments(&paths, &self.final_path) {
-                eprintln!("reaper: could not join camera segments: {err}");
-                for p in &paths {
-                    if *p != self.final_path {
-                        let _ = fs::remove_file(p);
-                    }
-                }
-                return None;
-            }
-            for p in &paths {
-                if *p != self.final_path {
-                    let _ = fs::remove_file(p);
-                }
-            }
-        }
-        Some((
-            self.final_path.clone(),
-            CameraSync {
-                version: CAMERA_SYNC_VERSION,
-                segments,
-                pauses: std::mem::take(&mut self.pauses),
-            },
-        ))
+        let _ = fs::remove_file(&out);
+    }
+    None
+}
+
+/// True when the last two seconds of `path` decode without an error.
+pub(crate) fn tail_decodes(path: &Path) -> bool {
+    pdeathsig_command("ffmpeg")
+        .args(["-v", "error", "-sseof", "-2", "-i"])
+        .arg(path)
+        .args(["-f", "null", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .is_ok_and(|o| o.status.success() && o.stderr.is_empty())
+}
+
+/// Moves a file Reaper could not read into `quarantine/` beside it, so a later tool or
+/// person can still try; it is never deleted.
+pub(crate) fn quarantine(path: &Path) {
+    let Some((dir, name)) = path.parent().zip(path.file_name()) else {
+        return;
+    };
+    let qdir = dir.join("quarantine");
+    let _ = fs::create_dir_all(&qdir);
+    let target = qdir.join(name);
+    match fs::rename(path, &target) {
+        Ok(()) => eprintln!(
+            "reaper: {} could not be read; kept in {}",
+            name.to_string_lossy(),
+            qdir.display()
+        ),
+        Err(e) => eprintln!("reaper: {} could not be read or moved: {e}", path.display()),
     }
 }
 
@@ -577,7 +712,15 @@ fn probe_duration_ms(path: &Path) -> Option<f64> {
     (secs.is_finite() && secs > 0.0).then_some(secs * 1000.0)
 }
 
-fn join_segments(parts: &[&Path], out: &Path) -> Result<(), String> {
+/// Concatenates `parts` into `out` and keeps the result only when its length matches the
+/// parts' (`expected_ms`); on failure every part is left as it was.
+fn join_segments(parts: &[PathBuf], out: &Path, expected_ms: f64) -> Result<(), String> {
+    if parts
+        .iter()
+        .any(|p| p.to_string_lossy().contains(['\n', '\r']))
+    {
+        return Err("a camera part's path holds a line break".into());
+    }
     let list = out.with_extension("concat.txt");
     let joined = out.with_extension("joined.mp4");
     let mut text = String::new();
@@ -605,14 +748,29 @@ fn join_segments(parts: &[&Path], out: &Path) -> Result<(), String> {
         .stderr(Stdio::null())
         .status();
     let _ = fs::remove_file(&list);
+    let fail = |msg: String| {
+        let _ = fs::remove_file(&joined);
+        Err(msg)
+    };
     match status {
-        Ok(s) if s.success() => fs::rename(&joined, out).map_err(|e| e.to_string()),
-        Ok(s) => {
-            let _ = fs::remove_file(&joined);
-            Err(format!("ffmpeg concat exited with {s}"))
-        }
-        Err(e) => Err(e.to_string()),
+        Ok(s) if s.success() => {}
+        Ok(s) => return fail(format!("ffmpeg concat exited with {s}")),
+        Err(e) => return fail(e.to_string()),
     }
+    let tolerance = 100.0 + 40.0 * parts.len() as f64;
+    match probe_duration_ms(&joined) {
+        Some(ms) if (ms - expected_ms).abs() <= tolerance => {}
+        Some(ms) => {
+            return fail(format!(
+                "joined camera is {ms:.0} ms, parts hold {expected_ms:.0} ms"
+            ))
+        }
+        None => return fail("joined camera is unreadable".into()),
+    }
+    if let Ok(f) = fs::File::open(&joined) {
+        let _ = f.sync_all();
+    }
+    fs::rename(&joined, out).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -765,7 +923,26 @@ mod tests {
                 rec.resume(paused_total, real_gap);
             }
         }
-        let (path, sync) = rec.finish(anchor).expect("camera saved");
+        let take = rec.finish(anchor).expect("camera saved");
+        assert!(take.pending_parts.is_empty());
+        let names = |dir: &Path| {
+            let mut n: Vec<_> = fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name())
+                .collect();
+            n.sort();
+            n
+        };
+        assert_eq!(
+            names(&dir).len(),
+            6,
+            "parts and logs stay until the project is saved"
+        );
+        for f in &take.leftovers {
+            fs::remove_file(f).unwrap();
+        }
+        let (path, sync) = (take.path, take.sync);
         assert_eq!(path, final_path);
         assert_eq!(sync.segments.len(), 3);
         let pause_points: Vec<f64> = sync.pauses.iter().map(|p| p.screen_ms).collect();
