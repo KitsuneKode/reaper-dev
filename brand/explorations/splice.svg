@@ -1,5 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96" role="img" aria-labelledby="title">
-  <title id="title">Splice</title>
-  <path fill="#5357de" d="M17 11h44c15 0 25 10 25 24 0 11-6 19-16 23l17 27H66L44 49h16c6 0 10-5 10-11s-4-10-10-10H33v57H17Z"/>
-  <path fill="#fc463e" d="M42 59 58 85H42Z"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" aria-labelledby="title" role="img" viewBox="0 0 96 96"><title id="title">Splice</title><path fill="#5357de" d="M17 11h44c15 0 25 10 25 24 0 11-6 19-16 23l17 27H66L44 49h16c6 0 10-5 10-11s-4-10-10-10H33v57H17Z"/><path fill="#fc463e" d="M42 59 58 85H42Z"/></svg>

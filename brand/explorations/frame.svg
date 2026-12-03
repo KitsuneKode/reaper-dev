@@ -1,5 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96" role="img" aria-labelledby="title">
-  <title id="title">Frame</title>
-  <path fill="#5357de" d="M9 9h44L36 26H26v27L9 70Zm78 17v61H43l17-17h10V43Z"/>
-  <circle cx="48" cy="48" r="12" fill="#fc463e"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" aria-labelledby="title" role="img" viewBox="0 0 96 96"><title id="title">Frame</title><path fill="#5357de" d="M9 9h44L36 26H26v27L9 70Zm78 17v61H43l17-17h10V43Z"/><circle cx="48" cy="48" r="12" fill="#fc463e"/></svg>

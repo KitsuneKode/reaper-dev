@@ -1,5 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96" role="img" aria-labelledby="title">
-  <title id="title">Shutter</title>
-  <path fill="#5357de" d="M8 57C4 29 24 7 48 7c9 0 17 3 23 7L47 37H27Zm80-18c4 28-16 50-40 50-9 0-17-3-23-7l24-23h20Z"/>
-  <path fill="#fc463e" d="m47 43 14 5-12 5-14-5Z"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" aria-labelledby="title" role="img" viewBox="0 0 96 96"><title id="title">Shutter</title><path fill="#5357de" d="M8 57C4 29 24 7 48 7c9 0 17 3 23 7L47 37H27Zm80-18c4 28-16 50-40 50-9 0-17-3-23-7l24-23h20Z"/><path fill="#fc463e" d="m47 43 14 5-12 5-14-5Z"/></svg>

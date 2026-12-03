@@ -1,5 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96" role="img" aria-labelledby="title">
-  <title id="title">Reaper mark</title>
-  <path fill="#4556d9" d="M53 7C28 5 7 24 7 48c0 23 18 41 42 41 21 0 38-15 42-34l-20 5c-4 7-12 12-22 12-14 0-25-10-25-24 0-13 9-23 23-24Z"/>
-  <circle cx="65" cy="41" r="11" fill="#ff3b30"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" aria-labelledby="title" role="img" viewBox="0 0 96 96"><title id="title">Reaper mark</title><path fill="#4556d9" d="M53 7C28 5 7 24 7 48c0 23 18 41 42 41 21 0 38-15 42-34l-20 5c-4 7-12 12-22 12-14 0-25-10-25-24 0-13 9-23 23-24Z"/><circle cx="65" cy="41" r="11" fill="#ff3b30"/></svg>

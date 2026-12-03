@@ -1,4 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96" role="img" aria-labelledby="title">
-  <title id="title">Blade</title>
-  <path fill="#5357de" d="M7 29C27 7 63 3 89 24 64 18 49 30 40 49L23 87 8 80l18-39c3-6 6-11 10-16-10-1-20 0-29 4Z"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" aria-labelledby="title" role="img" viewBox="0 0 96 96"><title id="title">Blade</title><path fill="#5357de" d="M7 29C27 7 63 3 89 24 64 18 49 30 40 49L23 87 8 80l18-39c3-6 6-11 10-16-10-1-20 0-29 4Z"/></svg>
