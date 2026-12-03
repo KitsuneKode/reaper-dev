@@ -1,4 +1,6 @@
-import { type KeyboardEvent, useEffect, useRef } from "react";
+import { Minus, Plus } from "lucide-react";
+import { type KeyboardEvent, type WheelEvent, useEffect, useRef, useState } from "react";
+import { Button } from "@/components/ui/button";
 import { useFitBox } from "../../hooks/useFitBox";
 import type { AnnotationItem, AnnotationTool, ScreenshotProject } from "../../lib/types";
 import { inkOn, renderShotComposite } from "../annotations";
@@ -25,9 +27,13 @@ interface ShotCanvasProps {
 }
 
 const CURSORS: Partial<Record<AnnotationTool, string>> = { select: "default", text: "text" };
+const MIN_SHOT_ZOOM = 1;
+const MAX_SHOT_ZOOM = 3;
+const clampShotZoom = (v: number) =>
+  Math.round(Math.max(MIN_SHOT_ZOOM, Math.min(MAX_SHOT_ZOOM, v)) * 100) / 100;
 
 function shotInset(_el: HTMLElement, width: number): number {
-  return width < 520 ? 16 : 48;
+  return width < 520 ? 14 : 28;
 }
 
 function TextEditor({
@@ -89,7 +95,10 @@ export function ShotCanvas({
   const { W, H, pad, outW, outH, u } = dims;
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [viewZoom, setViewZoom] = useState(1);
   const box = useFitBox(stageRef, outW, outH, shotInset);
+  const displayW = Math.round(box.w * viewZoom);
+  const displayH = Math.round(box.h * viewZoom);
   const radius = Math.max(0, Math.min(project.frame.radius, W / 2, H / 2));
   const clipId = `shot-clip-${project.id.replace(/[^\w-]/g, "")}`;
   const itemCursor = tool === "select" ? "move" : "crosshair";
@@ -98,12 +107,12 @@ export function ShotCanvas({
 
   useEffect(() => {
     const c = canvasRef.current;
-    if (!c || box.w === 0) return;
+    if (!c || displayW === 0) return;
     let alive = true;
     const dpr = Math.min(2.5, window.devicePixelRatio || 1);
     const draw = () => {
       if (!alive) return;
-      renderShotComposite(c, project, img, Math.min(outW, Math.round(box.w * dpr)), {
+      renderShotComposite(c, project, img, Math.min(outW, Math.round(displayW * dpr)), {
         annotations: "redactions",
       });
     };
@@ -112,14 +121,25 @@ export function ShotCanvas({
     return () => {
       alive = false;
     };
-  }, [project, img, box.w, outW]);
+  }, [project, img, displayW, outW]);
+
+  const onWheel = (e: WheelEvent<HTMLDivElement>) => {
+    if (!e.ctrlKey && !e.metaKey) return;
+    e.preventDefault();
+    setViewZoom((z) => clampShotZoom(z + (e.deltaY < 0 ? 0.25 : -0.25)));
+  };
 
   return (
     <div
       ref={stageRef}
-      className="card stage relative flex h-59 shrink-0 items-center justify-center overflow-hidden sm:h-78 lg:h-auto lg:min-w-0 lg:flex-1"
+      onWheel={onWheel}
+      className={
+        viewZoom > 1
+          ? "card stage relative flex h-59 shrink-0 overflow-auto sm:h-78 lg:h-auto lg:min-w-0 lg:flex-1"
+          : "card stage relative flex h-59 shrink-0 items-center justify-center overflow-hidden sm:h-78 lg:h-auto lg:min-w-0 lg:flex-1"
+      }
     >
-      <div className="relative" style={{ width: box.w, height: box.h }}>
+      <div className="relative m-auto shrink-0" style={{ width: displayW, height: displayH }}>
         <canvas ref={canvasRef} className="block h-full w-full" />
         <svg
           ref={drawing.svgRef}
@@ -164,10 +184,50 @@ export function ShotCanvas({
                   onEditText={drawing.editText}
                 />
               ))}
-            {selected && <SelectionOutline a={selected} W={W} H={H} u={u} />}
+            {selected && (
+              <SelectionOutline
+                a={selected}
+                W={W}
+                H={H}
+                u={u}
+                onHandleDown={(handle) => drawing.onHandleDown(selected, handle)}
+              />
+            )}
           </g>
         </svg>
         <TextEditor drawing={drawing} dims={dims} color={editingColor} />
+      </div>
+      <div
+        className="absolute right-3 bottom-3 z-10 flex items-center gap-0.5 rounded-lg border border-border/70 bg-background/80 p-0.5 backdrop-blur-md"
+        role="group"
+        aria-label="Canvas zoom"
+      >
+        <Button
+          variant="ghost"
+          size="icon-xs"
+          aria-label="Zoom out screenshot"
+          disabled={viewZoom <= MIN_SHOT_ZOOM}
+          onClick={() => setViewZoom((z) => clampShotZoom(z - 0.25))}
+        >
+          <Minus className="size-3" strokeWidth={2} />
+        </Button>
+        <Button
+          variant="ghost"
+          size="xs"
+          aria-label="Reset screenshot zoom"
+          onClick={() => setViewZoom((z) => (z === 1 ? 1.5 : 1))}
+        >
+          <span className="tnum">{viewZoom === 1 ? "Fit" : `${Math.round(viewZoom * 100)}%`}</span>
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon-xs"
+          aria-label="Zoom in screenshot"
+          disabled={viewZoom >= MAX_SHOT_ZOOM}
+          onClick={() => setViewZoom((z) => clampShotZoom(z + 0.25))}
+        >
+          <Plus className="size-3" strokeWidth={2} />
+        </Button>
       </div>
     </div>
   );

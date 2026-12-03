@@ -7,7 +7,9 @@ use crate::project::{
     write_file_durable, BackdropConfig, CaptionStyle, FrameStyle, MonitorSwitch, MonitorTrack,
     ReaperProject, ScreenshotProject, VideoProject, VideoTrimRange, WebcamConfig,
 };
-use crate::telemetry::{generate_auto_zooms, CursorSample, KeystrokeEvent, TelemetrySidecar};
+use crate::telemetry::{
+    generate_auto_zooms_with_telemetry, CursorSample, KeystrokeEvent, TelemetrySidecar,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -957,6 +959,33 @@ fn monitor_for_point(monitors: &[(String, Rect)], px: f64, py: f64) -> Option<&(
         })
 }
 
+fn record_monitor_switch(
+    current_monitor: &Arc<Mutex<Option<String>>>,
+    monitor_switches: &Arc<Mutex<Vec<TimedMonitorSwitch>>>,
+    paused_total_ms: &Arc<AtomicU64>,
+    target_mon: &str,
+) {
+    let prev = {
+        let Ok(mut cur) = current_monitor.lock() else {
+            return;
+        };
+        if cur.as_deref() == Some(target_mon) {
+            return;
+        }
+        cur.replace(target_mon.to_string())
+    };
+    if let Some(from_monitor) = prev {
+        if let Ok(mut list) = monitor_switches.lock() {
+            list.push(TimedMonitorSwitch {
+                realtime_us: now_realtime_us(),
+                paused_offset_ms: paused_total_ms.load(Ordering::Relaxed),
+                from_monitor,
+                to_monitor: target_mon.to_string(),
+            });
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_hypr_event_listener(
     stop: Arc<AtomicBool>,
@@ -964,7 +993,7 @@ fn spawn_hypr_event_listener(
     paused_total_ms: Arc<AtomicU64>,
     bounds: Rect,
     tracked_monitors: Vec<(String, Rect)>,
-    initial_monitor: Option<String>,
+    current_monitor: Arc<Mutex<Option<String>>>,
     samples: Arc<Mutex<Vec<TimedCursorSample>>>,
     keystrokes: Arc<Mutex<Vec<TimedKeystroke>>>,
     monitor_switches: Arc<Mutex<Vec<TimedMonitorSwitch>>>,
@@ -974,7 +1003,6 @@ fn spawn_hypr_event_listener(
         return;
     };
     thread::spawn(move || {
-        let mut current_monitor = initial_monitor;
         while !stop.load(Ordering::Relaxed) {
             let Ok(stream) = UnixStream::connect(&sock_path) else {
                 thread::sleep(Duration::from_millis(200));
@@ -997,22 +1025,12 @@ fn spawn_hypr_event_listener(
                                 if !mon_name.is_empty()
                                     && tracked_monitors.iter().any(|(n, _)| n == mon_name)
                                 {
-                                    let changed = current_monitor.as_deref() != Some(mon_name);
-                                    if changed {
-                                        if let Some(prev) =
-                                            current_monitor.replace(mon_name.to_string())
-                                        {
-                                            if let Ok(mut list) = monitor_switches.lock() {
-                                                list.push(TimedMonitorSwitch {
-                                                    realtime_us: now_realtime_us(),
-                                                    paused_offset_ms: paused_total_ms
-                                                        .load(Ordering::Relaxed),
-                                                    from_monitor: prev,
-                                                    to_monitor: mon_name.to_string(),
-                                                });
-                                            }
-                                        }
-                                    }
+                                    record_monitor_switch(
+                                        &current_monitor,
+                                        &monitor_switches,
+                                        &paused_total_ms,
+                                        mon_name,
+                                    );
                                 }
                             }
                             continue;
@@ -1060,7 +1078,8 @@ fn spawn_hypr_event_listener(
                                         None => continue,
                                     }
                                 } else {
-                                    (bounds, current_monitor.clone())
+                                    let mon = current_monitor.lock().ok().and_then(|g| g.clone());
+                                    (bounds, mon)
                                 };
                                 let bx = active_bounds.x as f64;
                                 let by = active_bounds.y as f64;
@@ -1239,7 +1258,7 @@ fn recover_orphaned_recordings_in(
             let _ = fs::remove_file(&ts_path);
             clear_marker_if_matches(marker_path, &meta.project_id);
             if spawn_jobs {
-                spawn_post_capture_jobs(proj.id.clone(), meta.video_path.clone(), None);
+                spawn_post_capture_jobs(proj.id.clone(), meta.video_path.clone(), Vec::new(), None);
             }
             recovered.push(proj.id);
         }
@@ -1741,18 +1760,23 @@ impl RecorderController {
             let initial_shape =
                 active_window().map(|w| infer_cursor_shape(&w.class, false).to_string());
             let cursor_shape_state = Arc::new(Mutex::new(initial_shape));
+            let current_monitor = Arc::new(Mutex::new(primary_monitor_name.clone()));
             let stop_c = Arc::clone(&stop_flag);
             let paused_c = Arc::clone(&paused_flag);
             let paused_tot_c = Arc::clone(&paused_total_ms);
             let samples_c = Arc::clone(&samples);
             let shape_c = Arc::clone(&cursor_shape_state);
+            let cur_mon_c = Arc::clone(&current_monitor);
+            let mon_sw_c = Arc::clone(&monitor_switches);
             let bounds = logical_bounds;
             let tracked_c = tracked_monitors.clone();
             let primary_c = primary_monitor_name.clone();
             thread::spawn(move || {
+                const CURSOR_SWITCH_DWELL: Duration = Duration::from_millis(180);
                 let mut last_emitted_pos: Option<(f64, f64)> = None;
                 let mut last_emitted_monitor: Option<String> = None;
                 let mut last_emitted_at: Option<Instant> = None;
+                let mut pending_switch: Option<(String, Instant)> = None;
                 let mut dwell_ticks: u32 = 0;
                 let poll_period = Duration::from_secs_f64(1.0 / 60.0);
                 while !stop_c.load(Ordering::Relaxed) {
@@ -1767,6 +1791,36 @@ impl RecorderController {
                             } else {
                                 (bounds, primary_c.clone())
                             };
+                            if tracked_c.len() > 1 {
+                                if let Some(ref target_name) = active_mon {
+                                    let is_different = cur_mon_c.lock().ok().is_some_and(|cur| {
+                                        cur.as_deref() != Some(target_name.as_str())
+                                    });
+                                    if is_different {
+                                        let should_switch = match &pending_switch {
+                                            Some((name, since)) if name == target_name => {
+                                                since.elapsed() >= CURSOR_SWITCH_DWELL
+                                            }
+                                            _ => {
+                                                pending_switch =
+                                                    Some((target_name.clone(), Instant::now()));
+                                                false
+                                            }
+                                        };
+                                        if should_switch {
+                                            record_monitor_switch(
+                                                &cur_mon_c,
+                                                &mon_sw_c,
+                                                &paused_tot_c,
+                                                target_name,
+                                            );
+                                            pending_switch = None;
+                                        }
+                                    } else {
+                                        pending_switch = None;
+                                    }
+                                }
+                            }
                             let nx = ((px - active_bounds.x as f64)
                                 / active_bounds.width.max(1) as f64)
                                 .clamp(0.0, 1.0);
@@ -1818,7 +1872,7 @@ impl RecorderController {
                 Arc::clone(&paused_total_ms),
                 logical_bounds,
                 tracked_monitors,
-                primary_monitor_name.clone(),
+                current_monitor,
                 Arc::clone(&samples),
                 Arc::clone(&keystrokes),
                 Arc::clone(&monitor_switches),
@@ -2078,12 +2132,6 @@ impl RecorderController {
         if let Ok(json) = serde_json::to_string_pretty(&sidecar) {
             let _ = write_file_durable(&rec.telemetry_path, json.as_bytes());
         }
-        let zooms = if rec.auto_zoom {
-            generate_auto_zooms(&samples, duration_ms, 1.65)
-        } else {
-            Vec::new()
-        };
-
         let saved_webcam = rec.webcam_path.as_ref().and_then(|p| {
             if p.exists() && fs::metadata(p).map(|m| m.len()).unwrap_or(0) > 1024 {
                 Some(p.to_string_lossy().into_owned())
@@ -2103,6 +2151,10 @@ impl RecorderController {
             ..WebcamConfig::default()
         };
 
+        let extra_proxy_inputs: Vec<(String, PathBuf)> = saved_extra_tracks
+            .iter()
+            .map(|t| (t.name.clone(), PathBuf::from(&t.video_path)))
+            .collect();
         let mut monitor_tracks = Vec::new();
         if !saved_extra_tracks.is_empty() {
             if let Some(ref pname) = rec.primary_monitor_name {
@@ -2134,6 +2186,18 @@ impl RecorderController {
             })
             .collect();
         monitor_switches.sort_by_key(|sw| sw.t_ms);
+
+        let zooms = if rec.auto_zoom {
+            generate_auto_zooms_with_telemetry(
+                &samples,
+                &keystrokes,
+                duration_ms,
+                1.65,
+                &monitor_switches,
+            )
+        } else {
+            Vec::new()
+        };
 
         let proj = VideoProject {
             id: rec.project_id.clone(),
@@ -2203,10 +2267,11 @@ impl RecorderController {
             let _ = write_file_durable(&recording_saved_marker_path(), saved_line.as_bytes());
         }
 
-        // Kick off non-blocking background proxy + peaks + poster generation
+        // Kick off non-blocking background proxy + peaks + poster generation (including extra monitors)
         spawn_post_capture_jobs(
             rec.project_id.clone(),
             rec.video_path.clone(),
+            extra_proxy_inputs,
             self.catalog_callback(),
         );
 
@@ -2590,9 +2655,95 @@ fn patch_project_derivatives(
     }
 }
 
+fn patch_monitor_track_proxies(
+    project_id: &str,
+    track_proxies: &[(String, PathBuf)],
+    on_change: &Option<CatalogCallback>,
+) {
+    if track_proxies.is_empty() {
+        return;
+    }
+    let pdir = projects_dir();
+    for _ in 0..4 {
+        let Ok(ReaperProject::Video(mut vp)) = crate::project::load_project(&pdir, project_id)
+        else {
+            return;
+        };
+        let expected = Some(vp.revision);
+        let mut changed = false;
+        for (mon_name, proxy_path) in track_proxies {
+            let ps = proxy_path.to_string_lossy().into_owned();
+            for tr in &mut vp.monitor_tracks {
+                if &tr.name == mon_name && tr.proxy_path.as_deref() != Some(ps.as_str()) {
+                    tr.proxy_path = Some(ps.clone());
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return;
+        }
+        match save_project_cas(&pdir, &ReaperProject::Video(vp), expected) {
+            Ok(_) => {
+                if let Some(cb) = on_change {
+                    cb();
+                }
+                return;
+            }
+            Err(crate::project::SaveError::Conflict { .. }) => {
+                thread::sleep(Duration::from_millis(80));
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+fn safe_monitor_slug(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+pub fn ensure_missing_monitor_proxies(
+    project_id: String,
+    missing: Vec<(String, PathBuf)>,
+    on_change: Option<CatalogCallback>,
+) {
+    if missing.is_empty() {
+        return;
+    }
+    thread::spawn(move || {
+        let mut ready = Vec::new();
+        for (mon_name, src_path) in missing {
+            if !src_path.is_file() {
+                continue;
+            }
+            let slug = safe_monitor_slug(&mon_name);
+            let proxy_dest = media_dir().join(format!("{project_id}.mon-{slug}.proxy.mp4"));
+            if proxy_dest.is_file()
+                && fs::metadata(&proxy_dest).map(|m| m.len()).unwrap_or(0) > 1024
+            {
+                ready.push((mon_name, proxy_dest));
+                continue;
+            }
+            if let Some(done) = generate_preview_proxy_to(&src_path, &proxy_dest) {
+                ready.push((mon_name, done));
+            }
+        }
+        patch_monitor_track_proxies(&project_id, &ready, &on_change);
+    });
+}
+
 fn spawn_post_capture_jobs(
     project_id: String,
     video_path: PathBuf,
+    extra_monitors: Vec<(String, PathBuf)>,
     on_change: Option<CatalogCallback>,
 ) {
     thread::spawn(move || {
@@ -2609,6 +2760,19 @@ fn spawn_post_capture_jobs(
             None,
             &on_change,
         );
+
+        let mut extra_proxies = Vec::new();
+        for (mon_name, extra_path) in extra_monitors {
+            if !extra_path.is_file() {
+                continue;
+            }
+            let slug = safe_monitor_slug(&mon_name);
+            let dest = media_dir().join(format!("{project_id}.mon-{slug}.proxy.mp4"));
+            if let Some(done) = generate_preview_proxy_to(&extra_path, &dest) {
+                extra_proxies.push((mon_name, done));
+            }
+        }
+        patch_monitor_track_proxies(&project_id, &extra_proxies, &on_change);
     });
 }
 
@@ -2735,6 +2899,10 @@ fn low_priority_ffmpeg() -> Command {
 
 fn generate_preview_proxy(video_path: &Path, project_id: &str) -> Option<PathBuf> {
     let proxy_path = media_dir().join(format!("{project_id}.proxy.mp4"));
+    generate_preview_proxy_to(video_path, &proxy_path)
+}
+
+fn generate_preview_proxy_to(video_path: &Path, proxy_path: &Path) -> Option<PathBuf> {
     let nvenc_ok = low_priority_ffmpeg()
         .args(["-y", "-loglevel", "error", "-i"])
         .arg(video_path)
@@ -2760,11 +2928,11 @@ fn generate_preview_proxy(video_path: &Path, project_id: &str) -> Option<PathBuf
             "-b:a",
             "128k",
         ])
-        .arg(&proxy_path)
+        .arg(proxy_path)
         .status()
         .is_ok_and(|s| s.success());
     if nvenc_ok && proxy_path.exists() {
-        return Some(proxy_path);
+        return Some(proxy_path.to_path_buf());
     }
     if let Some((dev, driver)) = find_vaapi_render_node() {
         let mut cmd = low_priority_ffmpeg();
@@ -2796,11 +2964,11 @@ fn generate_preview_proxy(video_path: &Path, project_id: &str) -> Option<PathBuf
                 "-b:a",
                 "128k",
             ])
-            .arg(&proxy_path)
+            .arg(proxy_path)
             .status()
             .is_ok_and(|s| s.success());
         if vaapi_ok && proxy_path.exists() {
-            return Some(proxy_path);
+            return Some(proxy_path.to_path_buf());
         }
     }
     let sw_ok = low_priority_ffmpeg()
@@ -2828,11 +2996,11 @@ fn generate_preview_proxy(video_path: &Path, project_id: &str) -> Option<PathBuf
             "-b:a",
             "128k",
         ])
-        .arg(&proxy_path)
+        .arg(proxy_path)
         .status()
         .is_ok_and(|s| s.success());
     if sw_ok && proxy_path.exists() {
-        Some(proxy_path)
+        Some(proxy_path.to_path_buf())
     } else {
         None
     }

@@ -487,24 +487,139 @@ pub fn voiced_spans_from_silences(silences: &[CutSuggestion], duration_ms: u64) 
     chunked
 }
 
-fn find_stt_engine() -> Option<(&'static str, std::path::PathBuf)> {
-    for name in ["voxtype", "whisper-cli", "whisper"] {
-        if let Ok(path_var) = std::env::var("PATH") {
-            for dir in std::env::split_paths(&path_var) {
-                let cand = dir.join(name);
-                if cand.is_file() {
-                    return Some((name, cand));
-                }
-            }
-        }
-        if let Some(home) = dirs::home_dir() {
-            let local = home.join(".local/bin").join(name);
-            if local.is_file() {
-                return Some((name, local));
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SttModelEntry {
+    pub id: String,
+    pub filename: String,
+    pub label: String,
+    pub description: String,
+    pub size_mb: u32,
+    pub installed: bool,
+    pub active: bool,
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SttCapabilities {
+    pub active_engine: Option<String>,
+    pub word_timestamps: bool,
+    pub whisper_cli_installed: bool,
+    pub models_dir: String,
+    pub models: Vec<SttModelEntry>,
+}
+
+struct ModelCatalogSpec {
+    id: &'static str,
+    filename: &'static str,
+    label: &'static str,
+    description: &'static str,
+    size_mb: u32,
+    url: &'static str,
+}
+
+const WHISPER_MODEL_CATALOG: &[ModelCatalogSpec] = &[
+    ModelCatalogSpec {
+        id: "tiny.en-q5_1",
+        filename: "ggml-tiny.en-q5_1.bin",
+        label: "Tiny English",
+        description: "Fastest · low RAM",
+        size_mb: 32,
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en-q5_1.bin",
+    },
+    ModelCatalogSpec {
+        id: "base.en-q5_1",
+        filename: "ggml-base.en-q5_1.bin",
+        label: "Base English",
+        description: "Recommended · fast & accurate",
+        size_mb: 60,
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en-q5_1.bin",
+    },
+    ModelCatalogSpec {
+        id: "small.en-q5_1",
+        filename: "ggml-small.en-q5_1.bin",
+        label: "Small English",
+        description: "High accuracy · technical terms",
+        size_mb: 190,
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en-q5_1.bin",
+    },
+    ModelCatalogSpec {
+        id: "large-v3-turbo-q5_0",
+        filename: "ggml-large-v3-turbo-q5_0.bin",
+        label: "Large v3 Turbo",
+        description: "Studio grade · multilingual",
+        size_mb: 574,
+        url:
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
+    },
+];
+
+pub fn models_dir() -> std::path::PathBuf {
+    crate::project::data_dir().join("models")
+}
+
+fn find_binary_in_path(name: &str) -> Option<std::path::PathBuf> {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
             }
         }
     }
+    if let Some(home) = dirs::home_dir() {
+        let local = home.join(".local/bin").join(name);
+        if local.is_file() {
+            return Some(local);
+        }
+    }
     None
+}
+
+fn find_stt_engine() -> Option<(&'static str, std::path::PathBuf)> {
+    let whisper_cli = find_binary_in_path("whisper-cli");
+    if let Some(bin) = whisper_cli.as_ref() {
+        if find_whisper_model().is_some() {
+            return Some(("whisper-cli", bin.clone()));
+        }
+    }
+    for name in ["faster-whisper", "whisper", "voxtype"] {
+        if let Some(bin) = find_binary_in_path(name) {
+            return Some((name, bin));
+        }
+    }
+    whisper_cli.map(|bin| ("whisper-cli", bin))
+}
+
+fn whisper_model_rank(name: &str) -> u8 {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("large-v3-turbo") {
+        60
+    } else if lower.contains("large") {
+        50
+    } else if lower.contains("medium") {
+        40
+    } else if lower.contains("small") {
+        30
+    } else if lower.contains("base") {
+        20
+    } else if lower.contains("tiny") {
+        10
+    } else {
+        15
+    }
+}
+
+fn whisper_search_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs_to_check = vec![models_dir()];
+    if let Some(home) = dirs::home_dir() {
+        dirs_to_check.push(home.join(".local/share/whisper.cpp"));
+        dirs_to_check.push(home.join(".local/share/whisper"));
+        dirs_to_check.push(home.join(".cache/whisper.cpp"));
+        dirs_to_check.push(home.join(".cache/whisper"));
+    }
+    dirs_to_check.push(std::path::PathBuf::from("/usr/share/whisper.cpp"));
+    dirs_to_check.push(std::path::PathBuf::from("/usr/share/whisper.cpp/models"));
+    dirs_to_check
 }
 
 fn find_whisper_model() -> Option<std::path::PathBuf> {
@@ -516,37 +631,167 @@ fn find_whisper_model() -> Option<std::path::PathBuf> {
             }
         }
     }
-    let mut dirs_to_check = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        dirs_to_check.push(home.join(".local/share/reaper/models"));
-        dirs_to_check.push(home.join(".local/share/whisper.cpp"));
-        dirs_to_check.push(home.join(".local/share/whisper"));
-        dirs_to_check.push(home.join(".cache/whisper.cpp"));
-        dirs_to_check.push(home.join(".cache/whisper"));
-    }
-    dirs_to_check.push(std::path::PathBuf::from("/usr/share/whisper.cpp"));
-    dirs_to_check.push(std::path::PathBuf::from("/usr/share/whisper.cpp/models"));
-    for dir in dirs_to_check {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    for dir in whisper_search_dirs() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
-        let mut candidates: Vec<std::path::PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_file()
-                    && p.extension().and_then(|e| e.to_str()) == Some("bin")
-                    && p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with("ggml-"))
-            })
-            .collect();
-        candidates.sort();
-        if let Some(best) = candidates.into_iter().next() {
-            return Some(best);
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.extension().and_then(|e| e.to_str()) == Some("bin")
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("ggml-"))
+            {
+                candidates.push(p);
+            }
         }
     }
-    None
+    candidates.sort_by(|a, b| {
+        let ra = a
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map_or(0, whisper_model_rank);
+        let rb = b
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map_or(0, whisper_model_rank);
+        rb.cmp(&ra).then_with(|| a.cmp(b))
+    });
+    candidates.into_iter().next()
+}
+
+pub fn list_stt_capabilities() -> SttCapabilities {
+    let active_model = find_whisper_model();
+    let engine = find_stt_engine();
+    let active_engine = engine.as_ref().map(|(name, _)| (*name).to_string());
+    let word_timestamps = matches!(
+        active_engine.as_deref(),
+        Some("whisper-cli") | Some("faster-whisper") | Some("whisper")
+    ) && (active_engine.as_deref() != Some("whisper-cli")
+        || active_model.is_some());
+    let search_dirs = whisper_search_dirs();
+    let models = WHISPER_MODEL_CATALOG
+        .iter()
+        .map(|spec| {
+            let found = search_dirs
+                .iter()
+                .map(|d| d.join(spec.filename))
+                .find(|p| p.is_file());
+            let active = found.is_some() && found == active_model;
+            SttModelEntry {
+                id: spec.id.to_string(),
+                filename: spec.filename.to_string(),
+                label: spec.label.to_string(),
+                description: spec.description.to_string(),
+                size_mb: spec.size_mb,
+                installed: found.is_some(),
+                active,
+                path: found.map(|p| p.to_string_lossy().into_owned()),
+            }
+        })
+        .collect();
+    SttCapabilities {
+        active_engine,
+        word_timestamps,
+        whisper_cli_installed: find_binary_in_path("whisper-cli").is_some(),
+        models_dir: models_dir().to_string_lossy().into_owned(),
+        models,
+    }
+}
+
+pub fn download_whisper_model(model_id: &str) -> Result<SttModelEntry, String> {
+    let spec = WHISPER_MODEL_CATALOG
+        .iter()
+        .find(|m| m.id == model_id)
+        .ok_or_else(|| format!("unknown speech model id: {model_id}"))?;
+    let dir = models_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("failed creating models directory: {e}"))?;
+    let dest = dir.join(spec.filename);
+    if !dest.is_file() {
+        let part = dir.join(format!("{}.part", spec.filename));
+        let status = crate::capture::pdeathsig_command("curl")
+            .args(["-fsSL", "--retry", "2", "--max-time", "600", "-o"])
+            .arg(&part)
+            .arg(spec.url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .status()
+            .map_err(|e| format!("failed launching curl for model download: {e}"))?;
+        if !status.success() {
+            let _ = std::fs::remove_file(&part);
+            return Err(format!("download failed for {} ({status})", spec.label));
+        }
+        let len = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        if len < 1024 * 1024 {
+            let _ = std::fs::remove_file(&part);
+            return Err("downloaded model file was unexpectedly small".into());
+        }
+        std::fs::rename(&part, &dest)
+            .map_err(|e| format!("failed saving downloaded model: {e}"))?;
+    }
+    Ok(SttModelEntry {
+        id: spec.id.to_string(),
+        filename: spec.filename.to_string(),
+        label: spec.label.to_string(),
+        description: spec.description.to_string(),
+        size_mb: spec.size_mb,
+        installed: true,
+        active: find_whisper_model().as_ref() == Some(&dest),
+        path: Some(dest.to_string_lossy().into_owned()),
+    })
+}
+
+pub fn parse_faster_whisper_json_words(
+    raw_json: &str,
+    base_ms: u64,
+    end_ms: u64,
+) -> Vec<CaptionWord> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return Vec::new();
+    };
+    let Some(segments) = val.get("segments").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for seg in segments {
+        if let Some(words) = seg.get("words").and_then(|v| v.as_array()) {
+            for w in words {
+                let text = w
+                    .get("word")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if text.is_empty() {
+                    continue;
+                }
+                let start_s = w
+                    .get("start")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0)
+                    .max(0.0);
+                let end_s = w
+                    .get("end")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(start_s + 0.08)
+                    .max(start_s);
+                let ws = base_ms
+                    .saturating_add((start_s * 1000.0).round() as u64)
+                    .min(end_ms);
+                let we = base_ms
+                    .saturating_add((end_s * 1000.0).round() as u64)
+                    .max(ws + 40)
+                    .min(end_ms);
+                out.push(CaptionWord {
+                    word: text.to_string(),
+                    start_ms: ws,
+                    end_ms: we,
+                });
+            }
+        }
+    }
+    out
 }
 
 pub fn parse_whisper_json_words(raw_json: &str, base_ms: u64, end_ms: u64) -> Vec<CaptionWord> {
@@ -715,7 +960,8 @@ fn transcribe_wav_slice(
                 .arg(&json_prefix);
         }
         _ => {
-            cmd.arg(wav_path).args(["--output_format", "txt"]);
+            cmd.arg(wav_path)
+                .args(["--output_format", "json", "--word_timestamps", "True"]);
             if let Some(dir) = wav_path.parent() {
                 cmd.arg("--output_dir").arg(dir).current_dir(dir);
             }
@@ -732,6 +978,19 @@ fn transcribe_wav_slice(
     if engine == "whisper-cli" {
         if let Ok(raw_json) = std::fs::read_to_string(&json_path) {
             let words = parse_whisper_json_words(&raw_json, start_ms, end_ms);
+            if !words.is_empty() {
+                let text = words
+                    .iter()
+                    .map(|w| w.word.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                return Ok((text, words));
+            }
+        }
+    } else if engine == "faster-whisper" || engine == "whisper" {
+        let fw_json = wav_path.with_extension("json");
+        if let Ok(raw_json) = std::fs::read_to_string(&fw_json) {
+            let words = parse_faster_whisper_json_words(&raw_json, start_ms, end_ms);
             if !words.is_empty() {
                 let text = words
                     .iter()

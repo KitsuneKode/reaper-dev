@@ -21,6 +21,10 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 const NATIVE_CAPTURE_BUDGET: Duration = Duration::from_millis(1500);
+/// Budget when Hyprland's `ecosystem:enforce_permissions` is active: fast captures still
+/// finish in ~20 ms, while a first-time permission dialog gets enough time for the user
+/// to click "Allow and remember" without `grim` racing over the dialog.
+const PERMISSION_CAPTURE_BUDGET: Duration = Duration::from_secs(20);
 /// How long `grim` may take once the native path gave up. A stalled compositor blocks it
 /// too, and the capture worker is joined, so this is what keeps a freeze-shot bounded.
 const GRIM_BUDGET: Duration = Duration::from_secs(4);
@@ -333,16 +337,35 @@ fn status_within(command: &mut Command, budget: Duration) -> Result<ExitStatus> 
     }
 }
 
+fn hypr_enforce_permissions() -> bool {
+    crate::hypr::option_json("ecosystem:enforce_permissions")
+        .and_then(|v| {
+            v.get("int")
+                .and_then(|n| n.as_i64())
+                .map(|n| n != 0)
+                .or_else(|| v.get("bool").and_then(|b| b.as_bool()))
+        })
+        .unwrap_or(false)
+}
+
 /// One output's pixels: straight from the compositor over `ext_image_copy_capture_v1`
 /// into shared memory, or through `grim` when the compositor doesn't offer it.
 fn capture_output(name: &str) -> Result<Pixels> {
-    match reaper_capture::shm_capture::capture_output_rgba_within(
-        name,
-        false,
-        NATIVE_CAPTURE_BUDGET,
-    ) {
+    let enforce_permissions = hypr_enforce_permissions();
+    let budget = if enforce_permissions {
+        PERMISSION_CAPTURE_BUDGET
+    } else {
+        NATIVE_CAPTURE_BUDGET
+    };
+    match reaper_capture::shm_capture::capture_output_rgba_within(name, false, budget) {
         Ok(frame) => Pixels::from_rgba(frame.width, frame.height, frame.pixels),
         Err(native) => {
+            if !reaper_capture::shm_capture::is_protocol_unsupported(&native) && enforce_permissions
+            {
+                bail!(
+                    "Screen capture permission wasn't granted — click 'Allow and remember' when Hyprland asks ({native:#})"
+                );
+            }
             eprintln!("reaper-overlay: native capture unavailable ({native:#}); using grim");
             let temp = TempCapture::new()?;
             let path = temp.0.join("frame.png");

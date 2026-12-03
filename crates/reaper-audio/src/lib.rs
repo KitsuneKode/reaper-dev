@@ -30,6 +30,8 @@ pub struct AudioMixConfig {
     pub music_gain: f32,
     #[serde(default = "default_true")]
     pub auto_duck_music: bool,
+    #[serde(default = "default_true")]
+    pub auto_duck_system: bool,
 }
 
 fn default_true() -> bool {
@@ -57,6 +59,7 @@ impl Default for AudioMixConfig {
             music_path: None,
             music_gain: 0.25,
             auto_duck_music: true,
+            auto_duck_system: true,
         }
     }
 }
@@ -170,6 +173,44 @@ pub fn assemble_edl_audio(source_interleaved: &[f32], edl: &EditDecisionList) ->
         }
     }
     out
+}
+
+/// Smooth VAD ducking on `target` whenever `voice_detector` RMS exceeds -32 dBFS.
+pub fn apply_vad_ducking(target: &mut [f32], voice_detector: &[f32], duck_db: f32) {
+    if target.is_empty() || voice_detector.is_empty() {
+        return;
+    }
+    const BLOCK_FRAMES: usize = 960; // 20 ms at 48 kHz
+    let total_frames = target.len() / CHANNELS;
+    let voice_frames = voice_detector.len() / CHANNELS;
+    let duck_gain = 10.0f32.powf(duck_db / 20.0);
+    let thresh = 10.0f32.powf(-32.0 / 20.0);
+    let mut env = 1.0f32;
+    let mut f = 0usize;
+    while f < total_frames {
+        let block_end = (f + BLOCK_FRAMES).min(total_frames);
+        let mut sum_sq = 0.0f32;
+        let mut cnt = 0usize;
+        for i in f..block_end.min(voice_frames) {
+            let l = voice_detector[i * CHANNELS];
+            let r = voice_detector[i * CHANNELS + 1];
+            sum_sq += 0.5 * (l * l + r * r);
+            cnt += 1;
+        }
+        let rms = if cnt > 0 {
+            (sum_sq / cnt as f32).sqrt()
+        } else {
+            0.0
+        };
+        let target_gain = if rms > thresh { duck_gain } else { 1.0 };
+        let alpha = if target_gain < env { 0.45 } else { 0.14 };
+        for i in f..block_end {
+            env += (target_gain - env) * alpha;
+            target[i * CHANNELS] *= env;
+            target[i * CHANNELS + 1] *= env;
+        }
+        f = block_end;
+    }
 }
 
 /// Deterministic VAD background music ducking (-12 dB when voice RMS > -32 dBFS).
@@ -620,6 +661,9 @@ pub fn render_studio_mix_with_tracks(
         0
     };
     mixed.resize(mixed.len().max(edited_mic.len()).max(min_samples), 0.0);
+    if cfg.auto_duck_system && mic_gain > 0.0 && !edited_mic.is_empty() && cfg.system_gain > 0.0 {
+        apply_vad_ducking(&mut mixed, &edited_mic, -10.0);
+    }
     for (index, sample) in mixed.iter_mut().enumerate() {
         let mic = edited_mic.get(index).copied().unwrap_or(0.0) * mic_gain;
         *sample = *sample * cfg.system_gain + mic;

@@ -259,31 +259,76 @@ export function AnnotationShape(props: ShapeProps) {
   return <Shape {...props} />;
 }
 
+export type ResizeHandle = "nw" | "ne" | "sw" | "se" | "start" | "end";
+
+const BOX_RESIZABLE = new Set<AnnotationItem["kind"]>([
+  "rect",
+  "ellipse",
+  "highlight",
+  "blur",
+  "spotlight",
+]);
+
 export function SelectionOutline({
   a,
   W,
   H,
   u,
+  onHandleDown,
 }: {
   a: AnnotationItem;
   W: number;
   H: number;
   u: number;
+  onHandleDown?: (handle: ResizeHandle) => (e: PointerEvent<SVGElement>) => void;
 }) {
   const r = selectionRect(a, W, H, u);
   const pad = 6 * u;
+  const hr = Math.max(5.5 * u, 4);
+  const handles: { id: ResizeHandle; x: number; y: number; cursor: string }[] = [];
+  if (onHandleDown) {
+    if (a.kind === "arrow") {
+      handles.push(
+        { id: "start", x: a.x1 * W, y: a.y1 * H, cursor: "grab" },
+        { id: "end", x: a.x2 * W, y: a.y2 * H, cursor: "grab" },
+      );
+    } else if (BOX_RESIZABLE.has(a.kind)) {
+      const box = rectOf(a, W, H);
+      handles.push(
+        { id: "nw", x: box.x, y: box.y, cursor: "nwse-resize" },
+        { id: "ne", x: box.x + box.w, y: box.y, cursor: "nesw-resize" },
+        { id: "sw", x: box.x, y: box.y + box.h, cursor: "nesw-resize" },
+        { id: "se", x: box.x + box.w, y: box.y + box.h, cursor: "nwse-resize" },
+      );
+    }
+  }
   return (
-    <rect
-      x={r.x - pad}
-      y={r.y - pad}
-      width={r.w + pad * 2}
-      height={r.h + pad * 2}
-      rx={6 * u}
-      fill="none"
-      stroke="var(--annot-halo)"
-      strokeWidth={1.5 * u}
-      strokeDasharray={`${5 * u} ${4 * u}`}
-      style={{ mixBlendMode: "difference", pointerEvents: "none" }}
-    />
+    <g>
+      <rect
+        x={r.x - pad}
+        y={r.y - pad}
+        width={r.w + pad * 2}
+        height={r.h + pad * 2}
+        rx={6 * u}
+        fill="none"
+        stroke="var(--annot-halo)"
+        strokeWidth={1.5 * u}
+        strokeDasharray={`${5 * u} ${4 * u}`}
+        style={{ mixBlendMode: "difference", pointerEvents: "none" }}
+      />
+      {handles.map((h) => (
+        <circle
+          key={h.id}
+          cx={h.x}
+          cy={h.y}
+          r={hr}
+          fill="var(--annot-halo)"
+          stroke="var(--accent)"
+          strokeWidth={2 * u}
+          style={{ cursor: h.cursor }}
+          onPointerDown={onHandleDown?.(h.id)}
+        />
+      ))}
+    </g>
   );
 }

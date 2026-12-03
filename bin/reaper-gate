@@ -19,12 +19,13 @@ cargo test --workspace
 
 step "TypeScript typecheck"
 bunx tsc --noEmit
+bunx tsc -p tsconfig.electron.json --noEmit
 
 step "Oxc format check (oxfmt)"
-bunx oxfmt --check src tests
+bunx oxfmt --check src tests electron/src
 
 step "Oxc lint (oxlint)"
-bunx oxlint --deny-warnings src tests
+bunx oxlint --deny-warnings src tests electron/src
 
 if [ -f "$ROOT/scripts/token-ratchet.ts" ]; then
   step "Design token & CSS literal ratchet"

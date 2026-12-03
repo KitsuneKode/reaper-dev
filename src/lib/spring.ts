@@ -47,16 +47,71 @@ export const ZOOM_MAX_SCALE = 4;
 const ZOOM_RAMP_MAX_MS = 520;
 const ZOOM_RAMP_FRACTION = 0.32;
 const ZOOM_MIN_DURATION_MS = 200;
+const ZOOM_PAN_GAP_MS = 600;
 
 const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
 
+function zoomRampMs(z: ZoomKeyframe): number {
+  const dur = Math.max(ZOOM_MIN_DURATION_MS, z.end_ms - z.start_ms);
+  return Math.min(ZOOM_RAMP_MAX_MS, dur * ZOOM_RAMP_FRACTION);
+}
+
 export function zoomWeightAt(tMs: number, z: ZoomKeyframe): number {
   if (tMs < z.start_ms || tMs > z.end_ms) return 0;
-  const dur = Math.max(ZOOM_MIN_DURATION_MS, z.end_ms - z.start_ms);
-  const ramp = Math.min(ZOOM_RAMP_MAX_MS, dur * ZOOM_RAMP_FRACTION);
+  const ramp = zoomRampMs(z);
   if (tMs < z.start_ms + ramp) return springProgress((tMs - z.start_ms) / ramp, z.easing);
   if (tMs > z.end_ms - ramp) return springProgress((z.end_ms - tMs) / ramp, z.easing);
   return 1;
+}
+
+export function evaluateSmoothZoomAt(
+  tMs: number,
+  zooms: ZoomKeyframe[],
+): { scale: number; cx: number; cy: number; followCursor: boolean } {
+  const sorted = zooms.length > 1 ? zooms.toSorted((a, b) => a.start_ms - b.start_ms) : zooms;
+  for (let i = 0; i + 1 < sorted.length; i++) {
+    const a = sorted[i];
+    const b = sorted[i + 1];
+    if (!a || !b || b.start_ms < a.end_ms) continue;
+    if (b.start_ms - a.end_ms <= ZOOM_PAN_GAP_MS) {
+      const bridgeStart = Math.max(a.start_ms, a.end_ms - zoomRampMs(a));
+      const bridgeEnd = Math.min(b.end_ms, b.start_ms + zoomRampMs(b));
+      if (bridgeEnd > bridgeStart && tMs >= bridgeStart && tMs <= bridgeEnd) {
+        const u = clamp01((tMs - bridgeStart) / (bridgeEnd - bridgeStart));
+        const p = springProgress(u, b.easing);
+        const sa = Math.min(ZOOM_MAX_SCALE, Math.max(ZOOM_MIN_SCALE, a.scale));
+        const sb = Math.min(ZOOM_MAX_SCALE, Math.max(ZOOM_MIN_SCALE, b.scale));
+        const ax = clamp01(a.target_x);
+        const ay = clamp01(a.target_y);
+        return {
+          scale: logLerp(sa, sb, p),
+          cx: ax + (clamp01(b.target_x) - ax) * p,
+          cy: ay + (clamp01(b.target_y) - ay) * p,
+          followCursor: p < 0.5 ? a.follow_cursor !== false : b.follow_cursor !== false,
+        };
+      }
+    }
+  }
+  let best: ZoomKeyframe | null = null;
+  let bestWeight = 0;
+  let bestScale = 1;
+  for (const z of sorted) {
+    const w = zoomWeightAt(tMs, z);
+    if (w <= 0) continue;
+    const s = logLerp(1, Math.min(ZOOM_MAX_SCALE, Math.max(ZOOM_MIN_SCALE, z.scale)), w);
+    if (s > bestScale) {
+      bestScale = s;
+      bestWeight = w;
+      best = z;
+    }
+  }
+  if (!best) return { scale: 1, cx: 0.5, cy: 0.5, followCursor: false };
+  return {
+    scale: bestScale,
+    cx: 0.5 + (clamp01(best.target_x) - 0.5) * bestWeight,
+    cy: 0.5 + (clamp01(best.target_y) - 0.5) * bestWeight,
+    followCursor: best.follow_cursor !== false,
+  };
 }
 
 export function evaluateZoomAt(
@@ -227,7 +282,7 @@ export function anchoredBubbleRect(
   shrink: number,
   margin = 8,
 ): BubbleRect {
-  const full = Math.round(outH * Math.max(0.1, Math.min(0.36, wc.size)));
+  const full = Math.round(outH * Math.max(0.1, Math.min(0.6, wc.size)));
   const fx = Math.max(margin, Math.min(outW - full - margin, wc.x * outW - full / 2));
   const fy = Math.max(margin, Math.min(outH - full - margin, wc.y * outH - full / 2));
   const size = full * Math.max(0.2, Math.min(1, shrink));
@@ -391,6 +446,10 @@ function hermite(
   );
 }
 
+function sameCursorMonitor(a: CursorSample, b: CursorSample): boolean {
+  return !a.monitor || !b.monitor || a.monitor === b.monitor;
+}
+
 export function sampleCursorAt(
   tMs: number,
   samples: CursorSample[],
@@ -412,11 +471,13 @@ export function sampleCursorAt(
   if (!cur || !next) return { x: 0.5, y: 0.5, ripple: null };
   let x = cur.x;
   let y = cur.y;
-  if (next.t_ms > cur.t_ms && tMs > cur.t_ms) {
+  if (next.t_ms > cur.t_ms && tMs > cur.t_ms && sameCursorMonitor(cur, next)) {
     const f = Math.max(0, Math.min(1, (tMs - cur.t_ms) / (next.t_ms - cur.t_ms)));
     if (smooth) {
-      const prev = samples[Math.max(0, idx - 1)] ?? cur;
-      const after = samples[Math.min(n - 1, idx + 2)] ?? next;
+      const prevCand = samples[Math.max(0, idx - 1)] ?? cur;
+      const prev = sameCursorMonitor(prevCand, cur) ? prevCand : cur;
+      const afterCand = samples[Math.min(n - 1, idx + 2)] ?? next;
+      const after = sameCursorMonitor(afterCand, next) ? afterCand : next;
       x = hermite(prev.x, cur.x, next.x, after.x, prev.t_ms, cur.t_ms, next.t_ms, after.t_ms, f);
       y = hermite(prev.y, cur.y, next.y, after.y, prev.t_ms, cur.t_ms, next.t_ms, after.t_ms, f);
       x = Math.max(0, Math.min(1, x));
@@ -469,6 +530,26 @@ export function keystrokeAt(
   return ks && tMs - ks.t_ms <= KEYSTROKE_HOLD_MS ? ks : null;
 }
 
+export function followZoomCenter(
+  cx: number,
+  cy: number,
+  scale: number,
+  cursorX: number,
+  cursorY: number,
+  hasSamples: boolean,
+): { cx: number; cy: number } {
+  if (!hasSamples || scale <= 1.05) return { cx, cy };
+  const blend = Math.min(1, (scale - 1.05) / 0.25);
+  const deadzone = (0.5 / scale) * 0.6;
+  const pull = (center: number, cur: number) => {
+    const delta = cur - center;
+    if (Math.abs(delta) <= deadzone) return center;
+    const excess = delta - Math.sign(delta) * deadzone;
+    return Math.max(0, Math.min(1, center + excess * 0.65 * blend));
+  };
+  return { cx: pull(cx, cursorX), cy: pull(cy, cursorY) };
+}
+
 export function evaluateCamera(
   tMs: number,
   zooms: ZoomKeyframe[],
@@ -476,8 +557,11 @@ export function evaluateCamera(
   keystrokes: KeystrokeEvent[],
   smoothCursor: boolean,
 ): CameraState {
-  const z = evaluateZoomAt(tMs, zooms);
+  const z = evaluateSmoothZoomAt(tMs, zooms);
   const c = sampleCursorAt(tMs, samples, smoothCursor);
+  const followed = z.followCursor
+    ? followZoomCenter(z.cx, z.cy, z.scale, c.x, c.y, samples.length > 0)
+    : { cx: z.cx, cy: z.cy };
   let activeKeystroke: string | null = null;
   let keystrokeAlpha = 0;
   const ks = keystrokeAt(tMs, keystrokes);
@@ -495,8 +579,8 @@ export function evaluateCamera(
 
   return {
     scale: z.scale,
-    centerX: z.cx,
-    centerY: z.cy,
+    centerX: followed.cx,
+    centerY: followed.cy,
     cursorX: c.x,
     cursorY: c.y,
     cursorClickScale,

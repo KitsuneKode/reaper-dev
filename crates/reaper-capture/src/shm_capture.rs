@@ -645,6 +645,18 @@ pub fn capture_output_rgba_within(
     })
 }
 
+/// Returns `true` when an error from [`capture_output_rgba_within`] means the compositor
+/// does not advertise `ext_image_copy_capture_v1` (or lacks a usable SHM pixel format), so
+/// falling back to `grim` makes sense. Timeouts and compositor-stopped sessions (such as
+/// a pending or denied Hyprland permission prompt) return `false` so callers do not race
+/// `grim` over an active permission dialog.
+pub fn is_protocol_unsupported(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}");
+    msg.contains("compositor has no ext_image_copy_capture_manager_v1")
+        || msg.contains("compositor has no ext_output_image_capture_source_manager_v1")
+        || msg.contains("no supported SHM pixel format")
+}
+
 /// [`capture_output_rgba_within`] with a 2 s budget.
 pub fn capture_output_rgba(output_name: &str, include_cursor: bool) -> Result<CapturedRgba> {
     capture_output_rgba_within(output_name, include_cursor, Duration::from_secs(2))

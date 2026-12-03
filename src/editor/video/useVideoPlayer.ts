@@ -536,11 +536,12 @@ export function useVideoPlayer({
   const syncWebcam = useCallback(() => {
     applyMediaRate();
     const ms = playheadRef.current;
+    const camMs = webcamTrackMs(projectRef.current, ms);
     if (playingRef.current) {
-      followWebcam(webcamVideoRef.current, ms);
+      followWebcam(webcamVideoRef.current, camMs);
       return;
     }
-    alignWebcam(webcamVideoRef.current, ms, 0.001);
+    alignWebcam(webcamVideoRef.current, camMs, 0.001);
     renderAt(ms);
   }, [applyMediaRate, renderAt]);
 
@@ -596,7 +597,10 @@ export function useVideoPlayer({
       playheadRef.current = next;
       syncMixAudio(next);
       eachMonitor(monitorVideosRef.current, (mv, name) => {
-        if (mv.readyState >= 1) alignMedia(mv, monitorTrackMs(p, name, next), 150);
+        if (mv.readyState >= 1) {
+          alignMedia(mv, monitorTrackMs(p, name, next), 150);
+          if (mv.paused && mv.readyState >= 2) playQuietly(mv);
+        }
       });
       followWebcam(webcamVideoRef.current, webcamTrackMs(p, next));
       renderAt(next);

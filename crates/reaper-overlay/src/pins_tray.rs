@@ -43,6 +43,8 @@ pub struct Prefs {
     pub pill_display: Option<String>,
     /// Hide the pill while recording instead of parking it on another monitor.
     pub hide_during_recording: bool,
+    /// Follow focus and cursor across displays during screen recordings.
+    pub follow_monitor: bool,
 }
 
 impl Default for Prefs {
@@ -55,7 +57,8 @@ impl Default for Prefs {
             compact: false,
             sfx_enabled: true,
             pill_display: None,
-            hide_during_recording: false,
+            hide_during_recording: true,
+            follow_monitor: true,
         }
     }
 }
@@ -1394,7 +1397,8 @@ mod tests {
             compact: true,
             sfx_enabled: false,
             pill_display: Some("DP-2".into()),
-            hide_during_recording: true,
+            hide_during_recording: false,
+            follow_monitor: false,
         };
         prefs.unpin(&[PathBuf::from("/a.png"), PathBuf::from("/a.png")]);
         prefs.save_to(&path)?;

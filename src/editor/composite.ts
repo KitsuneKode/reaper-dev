@@ -6,6 +6,7 @@ import {
   type BubbleRect,
   cursorStyleAt,
   evaluateCamera,
+  evaluateSmoothZoomAt,
   evaluateTransitionAt,
   gradientVector,
   webcamLayoutAt,
@@ -18,6 +19,7 @@ import {
   type FrameAspect,
   type VideoProject,
 } from "../lib/types";
+import { blitVideoWebGL2, type WebGLBlitLayer } from "./webglBlitter";
 
 export interface CanvasSize {
   width: number;
@@ -642,7 +644,7 @@ export function drawVideoComposite(
   tMs: number,
   media: CompositeMedia = {},
 ) {
-  const ctx = canvas.getContext("2d");
+  const ctx = canvas.getContext("2d", { alpha: false });
   if (!ctx) return;
   const geo = outputGeometry(project);
   const { outW, outH, frameX: fx, frameY: fy, frameW: W, frameH: H, barH } = geo;
@@ -713,19 +715,67 @@ export function drawVideoComposite(
   ctx.translate(-focusX, -focusY);
 
   const vid = media.video;
-  const drewMonitors =
-    !project.demo_mode && media.monitors
-      ? drawMonitorLayers(ctx, project, tMs, media.monitors, contentW, contentH)
-      : false;
-  if (drewMonitors) {
-    ctx.globalAlpha = alpha;
-  } else if (isReady(vid) && !project.demo_mode) {
-    ctx.drawImage(vid, 0, 0, contentW, contentH);
-  } else if (project.demo_mode) {
-    drawDemoStudioFrame(ctx, contentW, contentH, tMs);
-  } else {
-    ctx.fillStyle = "#0B0B0D";
-    ctx.fillRect(0, 0, contentW, contentH);
+  const webglLayers: WebGLBlitLayer[] = [];
+  if (!project.demo_mode && media.monitors) {
+    const mFrame = monitorTransitionAt(project, tMs);
+    if (mFrame) {
+      for (const layer of mFrame.layers) {
+        const mv = media.monitors[layer.monitor];
+        if (isReady(mv) && layer.alpha > 0.001) {
+          webglLayers.push({ video: mv, dx: layer.dx, dy: layer.dy, alpha: layer.alpha });
+        }
+      }
+    }
+  }
+  if (webglLayers.length === 0 && !project.demo_mode && isReady(vid)) {
+    webglLayers.push({ video: vid, dx: 0, dy: 0, alpha: 1 });
+  }
+
+  let glBlitted = false;
+  if (webglLayers.length > 0) {
+    const zPrev = evaluateSmoothZoomAt(tMs - 8, project.zooms);
+    const zNext = evaluateSmoothZoomAt(tMs + 8, project.zooms);
+    const glSurface = blitVideoWebGL2({
+      destW: Math.max(2, Math.round(W * k)),
+      destH: Math.max(2, Math.round(H * k)),
+      contentW,
+      contentH,
+      frameW: W,
+      frameH: H,
+      focusX,
+      focusY,
+      scale: s,
+      velX: zNext.cx - zPrev.cx,
+      velY: zNext.cy - zPrev.cy,
+      velScale: zNext.scale - zPrev.scale,
+      layers: webglLayers,
+    });
+    if (glSurface) {
+      ctx.save();
+      ctx.translate(focusX, focusY);
+      ctx.scale(1 / s, 1 / s);
+      ctx.translate(-(fx + W / 2), -(fy + H / 2));
+      ctx.drawImage(glSurface, fx, fy, W, H);
+      ctx.restore();
+      glBlitted = true;
+    }
+  }
+
+  if (!glBlitted) {
+    const drewMonitors =
+      !project.demo_mode && media.monitors
+        ? drawMonitorLayers(ctx, project, tMs, media.monitors, contentW, contentH)
+        : false;
+    if (drewMonitors) {
+      ctx.globalAlpha = alpha;
+    } else if (isReady(vid) && !project.demo_mode) {
+      ctx.drawImage(vid, 0, 0, contentW, contentH);
+    } else if (project.demo_mode) {
+      drawDemoStudioFrame(ctx, contentW, contentH, tMs);
+    } else {
+      ctx.fillStyle = "#0B0B0D";
+      ctx.fillRect(0, 0, contentW, contentH);
+    }
   }
 
   if (samples.length > 0) {

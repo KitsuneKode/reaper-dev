@@ -228,6 +228,7 @@ export interface ZoomKeyframe {
   scale: number;
   easing: EasingStyle;
   auto?: boolean;
+  follow_cursor?: boolean;
 }
 
 export interface TelemetrySidecar {
@@ -276,6 +277,7 @@ export interface AudioMixConfig {
   music_path?: string | null;
   music_gain: number;
   auto_duck_music: boolean;
+  auto_duck_system?: boolean;
 }
 
 export const DEFAULT_AUDIO_MIX: AudioMixConfig = {
@@ -288,6 +290,7 @@ export const DEFAULT_AUDIO_MIX: AudioMixConfig = {
   music_path: null,
   music_gain: 0.25,
   auto_duck_music: true,
+  auto_duck_system: true,
 };
 
 export interface VideoProject {

@@ -79,8 +79,7 @@ let reauthInFlight: Promise<boolean> | null = null;
 
 async function tryDesktopReauth(): Promise<boolean> {
   if (typeof window === "undefined") return false;
-  const shell = (window as unknown as { reaperShell?: { reauth?: () => Promise<boolean> } })
-    .reaperShell;
+  const shell = window.reaperShell;
   if (typeof shell?.reauth !== "function") return false;
   if (!reauthInFlight) {
     reauthInFlight = Promise.resolve(shell.reauth())
@@ -438,6 +437,35 @@ export async function copyExportedFile(path: string): Promise<void> {
   });
 }
 
+export interface ExportedFileEntry {
+  name: string;
+  path: string;
+  size_bytes: number;
+  modified_ms: number;
+  ext: string;
+}
+
+export interface ExportsListResponse {
+  dir: string;
+  files: ExportedFileEntry[];
+}
+
+export function exportFileUrl(name: string): string {
+  const tok = getBridgeToken();
+  const q = tok ? `?token=${encodeURIComponent(tok)}` : "";
+  return `${bridgeBase()}/api/exports/file/${encodeURIComponent(name)}${q}`;
+}
+
+export async function listExports(): Promise<ExportsListResponse> {
+  return httpJson<ExportsListResponse>("/api/exports");
+}
+
+export async function deleteExportFile(name: string): Promise<void> {
+  await httpJson<{ deleted: boolean }>(`/api/exports/${encodeURIComponent(name)}`, {
+    method: "DELETE",
+  });
+}
+
 export async function fetchCurrentWallpaper(): Promise<{ path: string; source?: string }> {
   return httpJson("/api/wallpaper");
 }
@@ -452,6 +480,38 @@ export async function pickImageFile(): Promise<PickedFile> {
     path: typeof res.path === "string" && res.path ? res.path : null,
     ...(typeof res.error === "string" && res.error ? { error: res.error } : {}),
   };
+}
+
+export interface SttModelEntry {
+  id: string;
+  filename: string;
+  label: string;
+  description: string;
+  size_mb: number;
+  installed: boolean;
+  active: boolean;
+  path: string | null;
+}
+
+export interface SttCapabilities {
+  active_engine: string | null;
+  word_timestamps: boolean;
+  whisper_cli_installed: boolean;
+  models_dir: string;
+  models: SttModelEntry[];
+}
+
+export async function getSttModels(): Promise<SttCapabilities> {
+  return httpJson<SttCapabilities>("/api/stt/models");
+}
+
+export async function downloadSttModel(
+  modelId: string,
+): Promise<{ model: SttModelEntry; capabilities: SttCapabilities }> {
+  return httpJson("/api/stt/models/download", {
+    method: "POST",
+    body: JSON.stringify({ model_id: modelId }),
+  });
 }
 
 export async function transcribeVideoRemote(

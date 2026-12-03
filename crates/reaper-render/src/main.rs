@@ -568,6 +568,7 @@ fn render_video_gpu(
             target_y: z.target_y,
             scale: z.scale,
             easing: format!("{:?}", z.easing).to_lowercase(),
+            follow_cursor: z.follow_cursor,
         })
         .collect();
     let camera_path = CameraPath::new(&zooms);
@@ -591,6 +592,7 @@ fn render_video_gpu(
                     y: s.y,
                     clicked: s.clicked && s.button.as_deref() != Some("dwell"),
                     shape: s.shape.clone(),
+                    monitor: s.monitor.clone(),
                 })
                 .collect()
         })

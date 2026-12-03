@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
 
+fn default_follow_cursor() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SceneZoom {
     pub id: String,
@@ -10,6 +14,8 @@ pub struct SceneZoom {
     pub scale: f64,
     #[serde(default = "default_easing")]
     pub easing: String,
+    #[serde(default = "default_follow_cursor")]
+    pub follow_cursor: bool,
 }
 
 fn default_easing() -> String {
@@ -33,6 +39,8 @@ pub struct SceneCursorSample {
     pub clicked: bool,
     #[serde(default)]
     pub shape: Option<String>,
+    #[serde(default)]
+    pub monitor: Option<String>,
 }
 
 /// Maps a cursor shape name to its shader SDF ID (0=arrow, 1=pointer, 2=ibeam, 3=dot).
@@ -672,11 +680,30 @@ pub fn sample_cursor(
     let next = &samples[(idx + 1).min(n - 1)];
     let mut x = cur.x;
     let mut y = cur.y;
-    if next.t_ms > cur.t_ms && t_ms > cur.t_ms as f64 {
+    let same_monitor = |a: &SceneCursorSample, b: &SceneCursorSample| match (&a.monitor, &b.monitor)
+    {
+        (Some(ma), Some(mb)) => ma == mb,
+        _ => true,
+    };
+    if next.t_ms > cur.t_ms && t_ms > cur.t_ms as f64 && same_monitor(cur, next) {
         let f = ((t_ms - cur.t_ms as f64) / (next.t_ms - cur.t_ms) as f64).clamp(0.0, 1.0);
         if smooth {
-            let prev = &samples[idx.saturating_sub(1)];
-            let after = &samples[(idx + 2).min(n - 1)];
+            let prev = {
+                let candidate = &samples[idx.saturating_sub(1)];
+                if same_monitor(candidate, cur) {
+                    candidate
+                } else {
+                    cur
+                }
+            };
+            let after = {
+                let candidate = &samples[(idx + 2).min(n - 1)];
+                if same_monitor(candidate, next) {
+                    candidate
+                } else {
+                    next
+                }
+            };
             let ts = [
                 prev.t_ms as f64,
                 cur.t_ms as f64,
@@ -705,6 +732,71 @@ pub fn sample_cursor(
     (x, y, ripple)
 }
 
+const ZOOM_PAN_GAP_MS: f64 = 600.0;
+
+fn zoom_ramp_ms(z: &SceneZoom) -> f64 {
+    let dur = (z.end_ms.saturating_sub(z.start_ms) as f64).max(ZOOM_MIN_DURATION_MS);
+    ZOOM_RAMP_MAX_MS.min(dur * ZOOM_RAMP_FRACTION)
+}
+
+/// Evaluates camera scale, center, and whether the active zoom permits cursor-follow.
+/// When two back-to-back zooms sit within 600 ms of each other, glides directly from
+/// target A to target B without pumping back out to 1.0x.
+pub fn evaluate_smooth_zoom_target(t_ms: f64, zooms: &[SceneZoom]) -> (f64, f64, f64, bool) {
+    for pair in zooms.windows(2) {
+        let a = &pair[0];
+        let b = &pair[1];
+        if b.start_ms >= a.end_ms {
+            let gap = (b.start_ms - a.end_ms) as f64;
+            if gap <= ZOOM_PAN_GAP_MS {
+                let ramp_a = zoom_ramp_ms(a);
+                let ramp_b = zoom_ramp_ms(b);
+                let bridge_start = (a.end_ms as f64 - ramp_a).max(a.start_ms as f64);
+                let bridge_end = (b.start_ms as f64 + ramp_b).min(b.end_ms as f64);
+                if bridge_end > bridge_start && t_ms >= bridge_start && t_ms <= bridge_end {
+                    let u = ((t_ms - bridge_start) / (bridge_end - bridge_start)).clamp(0.0, 1.0);
+                    let p = critically_damped_progress(u, easing_omega(&b.easing));
+                    let sa = a.scale.clamp(ZOOM_MIN_SCALE, ZOOM_MAX_SCALE);
+                    let sb = b.scale.clamp(ZOOM_MIN_SCALE, ZOOM_MAX_SCALE);
+                    let scale = log_lerp(sa, sb, p);
+                    let cx = a.target_x.clamp(0.0, 1.0)
+                        + (b.target_x.clamp(0.0, 1.0) - a.target_x.clamp(0.0, 1.0)) * p;
+                    let cy = a.target_y.clamp(0.0, 1.0)
+                        + (b.target_y.clamp(0.0, 1.0) - a.target_y.clamp(0.0, 1.0)) * p;
+                    let follow = if p < 0.5 {
+                        a.follow_cursor
+                    } else {
+                        b.follow_cursor
+                    };
+                    return (scale, cx, cy, follow);
+                }
+            }
+        }
+    }
+    let mut best: Option<(&SceneZoom, f64)> = None;
+    let mut best_scale = 1.0f64;
+    for z in zooms {
+        let w = zoom_weight_at(t_ms, z);
+        if w <= 0.0 {
+            continue;
+        }
+        let s = log_lerp(1.0, z.scale.clamp(ZOOM_MIN_SCALE, ZOOM_MAX_SCALE), w);
+        if s > best_scale {
+            best_scale = s;
+            best = Some((z, w));
+        }
+    }
+    match best {
+        None => (1.0, 0.5, 0.5, false),
+        Some((z, w)) => (
+            best_scale,
+            0.5 + (z.target_x.clamp(0.0, 1.0) - 0.5) * w,
+            0.5 + (z.target_y.clamp(0.0, 1.0) - 0.5) * w,
+            z.follow_cursor,
+        ),
+    }
+}
+
 /// Camera path evaluated exactly at any source time (no baked table, so export
 /// and preview agree to the last digit), with a 240 Hz central-difference velocity
 /// for shutter-angle directional motion blur. Velocities are per source second.
@@ -717,17 +809,17 @@ const VELOCITY_STEP_MS: f64 = 1000.0 / 240.0;
 
 impl CameraPath {
     pub fn new(zooms: &[SceneZoom]) -> Self {
-        Self {
-            zooms: zooms.to_vec(),
-        }
+        let mut sorted = zooms.to_vec();
+        sorted.sort_by_key(|z| z.start_ms);
+        Self { zooms: sorted }
     }
 
     /// `(scale, center_x, center_y, vel_x, vel_y, vel_scale)` at source time `t_ms`.
     pub fn eval_at(&self, t_ms: f64) -> (f64, f64, f64, f64, f64, f64) {
-        let (s, cx, cy) = evaluate_zoom_target(t_ms, &self.zooms);
+        let (s, cx, cy, _) = evaluate_smooth_zoom_target(t_ms, &self.zooms);
         let half = VELOCITY_STEP_MS * 0.5;
-        let (s0, x0, y0) = evaluate_zoom_target(t_ms - half, &self.zooms);
-        let (s1, x1, y1) = evaluate_zoom_target(t_ms + half, &self.zooms);
+        let (s0, x0, y0, _) = evaluate_smooth_zoom_target(t_ms - half, &self.zooms);
+        let (s1, x1, y1, _) = evaluate_smooth_zoom_target(t_ms + half, &self.zooms);
         let per_s = 1000.0 / VELOCITY_STEP_MS;
         (
             s,
@@ -738,6 +830,37 @@ impl CameraPath {
             (s1 - s0) * per_s,
         )
     }
+
+    pub fn follows_cursor_at(&self, t_ms: f64) -> bool {
+        evaluate_smooth_zoom_target(t_ms, &self.zooms).3
+    }
+}
+
+/// Gently pulls a zoomed camera center toward the cursor only when the cursor leaves
+/// the inner 60% deadzone of the zoomed viewport. Shared verbatim with `followZoomCenter`
+/// in `src/lib/spring.ts`.
+pub fn follow_zoom_center(
+    cx: f64,
+    cy: f64,
+    scale: f64,
+    cursor_x: f64,
+    cursor_y: f64,
+    has_samples: bool,
+) -> (f64, f64) {
+    if !has_samples || scale <= 1.05 {
+        return (cx, cy);
+    }
+    let blend = ((scale - 1.05) / 0.25).clamp(0.0, 1.0);
+    let deadzone = (0.5 / scale) * 0.6;
+    let pull = |center: f64, cur: f64| {
+        let delta = cur - center;
+        if delta.abs() <= deadzone {
+            return center;
+        }
+        let excess = delta - delta.signum() * deadzone;
+        (center + excess * 0.65 * blend).clamp(0.0, 1.0)
+    };
+    (pull(cx, cursor_x), pull(cy, cursor_y))
 }
 
 pub fn evaluate_frame(
@@ -748,9 +871,21 @@ pub fn evaluate_frame(
     output_t_ms: f64,
 ) -> EvaluatedFrame {
     let source_t_ms = edl.output_to_source_ms(output_t_ms).unwrap_or(0.0);
-    let (scale, center_x, center_y, vel_x, vel_y, vel_scale) = camera.eval_at(source_t_ms);
+    let (scale, raw_center_x, raw_center_y, vel_x, vel_y, vel_scale) = camera.eval_at(source_t_ms);
     let samples = cursor.samples();
     let (cursor_x, cursor_y, ripple_progress) = sample_cursor(source_t_ms, samples, smooth_cursor);
+    let (center_x, center_y) = if camera.follows_cursor_at(source_t_ms) {
+        follow_zoom_center(
+            raw_center_x,
+            raw_center_y,
+            scale,
+            cursor_x,
+            cursor_y,
+            !samples.is_empty(),
+        )
+    } else {
+        (raw_center_x, raw_center_y)
+    };
     let half = VELOCITY_STEP_MS * 0.5;
     let (cx0, cy0, _) = sample_cursor(source_t_ms - half, samples, smooth_cursor);
     let (cx1, cy1, _) = sample_cursor(source_t_ms + half, samples, smooth_cursor);

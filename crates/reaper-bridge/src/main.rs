@@ -1,12 +1,12 @@
 use base64::Engine;
 use reaper_core::ai_cut::{
-    analyze_video_project, apply_agent_patch, transcribe_video_project, AgentVideoPatch,
-    AnalyzeOptions,
+    analyze_video_project, apply_agent_patch, download_whisper_model, list_stt_capabilities,
+    transcribe_video_project, AgentVideoPatch, AnalyzeOptions,
 };
 use reaper_core::cameras::list_cameras;
 use reaper_core::capture::{
-    copy_png_bytes_to_clipboard, RecordStartOptions, RecorderController, RecordingStatus,
-    ReplayOptions, ScreenshotOptions,
+    copy_png_bytes_to_clipboard, ensure_missing_monitor_proxies, RecordStartOptions,
+    RecorderController, RecordingStatus, ReplayOptions, ScreenshotOptions,
 };
 use reaper_core::export::{
     export_video_with_progress, ExportOptions, ExportPreset, ExportProgress, EXPORT_CANCELLED,
@@ -24,7 +24,7 @@ use reaper_core::telemetry::{
 };
 use rustix::{fs as unix_fs, net};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -972,13 +972,18 @@ fn request_lane(method: &Method, url: &str) -> RequestLane {
     let path = url.split('?').next().unwrap_or(url);
     match method {
         Method::Get if path == "/api/events" => RequestLane::Events,
-        Method::Get if path.starts_with("/api/media/") => RequestLane::Media,
+        Method::Get
+            if path.starts_with("/api/media/") || path.starts_with("/api/exports/file/") =>
+        {
+            RequestLane::Media
+        }
         Method::Post if path == "/api/export/cancel" || path == "/api/export/video/start" => {
             RequestLane::Control
         }
         Method::Post
             if path.starts_with("/api/export/")
                 || path == "/api/audio/mix"
+                || path == "/api/stt/models/download"
                 || path == "/api/dialog/pick-audio"
                 || path == "/api/dialog/pick-image"
                 || path == "/api/screenshot/scroll-stitch"
@@ -1118,6 +1123,85 @@ struct BridgeState {
     status_events: Mutex<StatusEvents>,
     export_tracker: Mutex<ExportTracker>,
     mic_meter: MicMeter,
+    proxy_backfill_started: Mutex<HashSet<String>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ExportedFileEntry {
+    name: String,
+    path: String,
+    size_bytes: u64,
+    modified_ms: u64,
+    ext: String,
+}
+
+fn list_exported_files() -> (String, Vec<ExportedFileEntry>) {
+    let dir = exports_dir();
+    let dir_str = dir.to_string_lossy().into_owned();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return (dir_str, Vec::new());
+    };
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if !matches!(
+            ext.as_str(),
+            "mp4" | "mov" | "webm" | "gif" | "mkv" | "png" | "jpg" | "jpeg" | "srt" | "vtt"
+        ) {
+            continue;
+        }
+        let modified_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis() as u64);
+        files.push(ExportedFileEntry {
+            name: name.to_string(),
+            path: path.to_string_lossy().into_owned(),
+            size_bytes: meta.len(),
+            modified_ms,
+            ext,
+        });
+    }
+    files.sort_by(|a, b| {
+        b.modified_ms
+            .cmp(&a.modified_ms)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    (dir_str, files)
+}
+
+fn delete_exported_file(raw_name: &str) -> Result<(), (u16, String)> {
+    let clean = sanitize_filename(raw_name).map_err(|e| (400, e))?;
+    let dir = exports_dir();
+    let Ok(canon_dir) = dir.canonicalize() else {
+        return Err((404, "exports directory not found".into()));
+    };
+    let candidate = dir.join(&clean);
+    let Ok(canon) = candidate.canonicalize() else {
+        return Err((404, "export file not found".into()));
+    };
+    if !canon.starts_with(&canon_dir) || !canon.is_file() {
+        return Err((403, "path outside exports directory".into()));
+    }
+    fs::remove_file(&canon).map_err(|e| (500, format!("failed to delete export: {e}")))
 }
 
 impl BridgeState {
@@ -1623,6 +1707,10 @@ fn parse_if_match(req: &Request) -> Option<u64> {
 }
 
 fn serve_media(req: Request, raw_name: &str, origin: Option<&str>) {
+    serve_file_from_dir(req, raw_name, &media_dir(), origin);
+}
+
+fn serve_file_from_dir(req: Request, raw_name: &str, base_dir: &Path, origin: Option<&str>) {
     let clean = match sanitize_filename(raw_name) {
         Ok(n) => n,
         Err(e) => {
@@ -1634,7 +1722,7 @@ fn serve_media(req: Request, raw_name: &str, origin: Option<&str>) {
             return;
         }
     };
-    let path = media_dir().join(&clean);
+    let path = base_dir.join(&clean);
     let Ok(mut file) = File::open(&path) else {
         let _ = req.respond(json_response(
             404,
@@ -2148,8 +2236,13 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
     }
 
     let is_media_get = method == Method::Get && path_str.starts_with("/api/media/");
+    let is_export_file_get = method == Method::Get && path_str.starts_with("/api/exports/file/");
     let is_events_get = method == Method::Get && path_str == "/api/events";
-    if !is_authorized(&req, &state, is_media_get || is_events_get) {
+    if !is_authorized(
+        &req,
+        &state,
+        is_media_get || is_export_file_get || is_events_get,
+    ) {
         let _ = req.respond(json_response(
             401,
             serde_json::json!({"error": "missing or invalid authentication"}).to_string(),
@@ -2166,6 +2259,12 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
     if is_media_get {
         let name = path_str.trim_start_matches("/api/media/");
         serve_media(req, name, origin_ref);
+        return;
+    }
+
+    if is_export_file_get {
+        let name = path_str.trim_start_matches("/api/exports/file/");
+        serve_file_from_dir(req, name, &exports_dir(), origin_ref);
         return;
     }
 
@@ -2426,7 +2525,77 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
             json_ok(&serde_json::json!({"cancelled": job.is_some(), "job": job}), origin_ref)
         }
         (Method::Get, "/api/status") => json_ok(&state.ctrl.status(), origin_ref),
-        (Method::Get, "/api/projects") => json_ok(&list_projects_full(&projects_dir()), origin_ref),
+        (Method::Get, "/api/stt/models") => json_ok(&list_stt_capabilities(), origin_ref),
+        (Method::Post, "/api/stt/models/download") => {
+            #[derive(Deserialize)]
+            struct DownloadModelPayload {
+                model_id: String,
+            }
+            match serde_json::from_str::<DownloadModelPayload>(&body) {
+                Ok(p) => match download_whisper_model(&p.model_id) {
+                    Ok(model) => json_ok(
+                        &serde_json::json!({
+                            "model": model,
+                            "capabilities": list_stt_capabilities(),
+                        }),
+                        origin_ref,
+                    ),
+                    Err(e) => json_response(400, serde_json::json!({"error": e}).to_string(), origin_ref),
+                },
+                Err(e) => json_response(400, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),
+            }
+        }
+        (Method::Get, "/api/exports") => {
+            let (dir, files) = list_exported_files();
+            json_ok(&serde_json::json!({ "dir": dir, "files": files }), origin_ref)
+        }
+        (Method::Delete, p) if p.starts_with("/api/exports/") => {
+            let name = p.trim_start_matches("/api/exports/");
+            match delete_exported_file(name) {
+                Ok(()) => {
+                    state.bump_catalog();
+                    json_ok(&serde_json::json!({ "deleted": true }), origin_ref)
+                }
+                Err((code, msg)) => {
+                    json_response(code, serde_json::json!({ "error": msg }).to_string(), origin_ref)
+                }
+            }
+        }
+        (Method::Get, "/api/projects") => {
+            let projects = list_projects_full(&projects_dir());
+            for proj in &projects {
+                if let ReaperProject::Video(vp) = proj {
+                    if vp.monitor_tracks.len() > 1 {
+                        let missing: Vec<(String, PathBuf)> = vp
+                            .monitor_tracks
+                            .iter()
+                            .filter(|tr| {
+                                tr.proxy_path.is_none()
+                                    && tr.video_path != vp.video_path
+                                    && Path::new(&tr.video_path).is_file()
+                            })
+                            .map(|tr| (tr.name.clone(), PathBuf::from(&tr.video_path)))
+                            .collect();
+                        if !missing.is_empty() {
+                            let should_start = state
+                                .proxy_backfill_started
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .insert(vp.id.clone());
+                            if should_start {
+                                let st_cb = Arc::clone(&state);
+                                ensure_missing_monitor_proxies(
+                                    vp.id.clone(),
+                                    missing,
+                                    Some(Arc::new(move || st_cb.bump_catalog())),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            json_ok(&projects, origin_ref)
+        }
         (Method::Get, p)
             if p.starts_with("/api/projects/")
                 && (p.ends_with("/captions.srt") || p.ends_with("/captions.vtt")) =>
@@ -3364,6 +3533,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         status_events: Mutex::new(StatusEvents::default()),
         export_tracker: Mutex::new(ExportTracker::default()),
         mic_meter: MicMeter::new(),
+        proxy_backfill_started: Mutex::new(HashSet::new()),
     });
 
     {
@@ -3530,6 +3700,7 @@ mod tests {
             status_events: Mutex::new(StatusEvents::default()),
             export_tracker: Mutex::new(ExportTracker::default()),
             mic_meter: MicMeter::new(),
+            proxy_backfill_started: Mutex::new(HashSet::new()),
         }
     }
 
@@ -3780,6 +3951,7 @@ mod tests {
             mic_meter: MicMeter::new(),
             overlay: Arc::new(OverlayCapture::default()),
             recording_overlay: Mutex::new(None),
+            proxy_backfill_started: Mutex::new(HashSet::new()),
         };
         let code = state.mint_one_time_code().unwrap();
         assert!(state.consume_one_time_code(&code));

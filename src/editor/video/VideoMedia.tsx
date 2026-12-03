@@ -28,8 +28,15 @@ function MonitorVideo({ track, player }: { track: MonitorTrack; player: VideoPla
       playsInline
       preload="auto"
       onLoadedData={(e) => {
-        e.currentTarget.currentTime = playheadRef.current / 1000;
-        repaintIfPaused();
+        const offset =
+          player.projectRef.current.monitor_tracks?.find((t) => t.name === track.name)
+            ?.first_frame_offset_ms ?? 0;
+        e.currentTarget.currentTime = Math.max(0, playheadRef.current - offset) / 1000;
+        if (playingRef.current) {
+          void e.currentTarget.play().catch(() => undefined);
+        } else {
+          repaintIfPaused();
+        }
       }}
       onSeeked={repaintIfPaused}
     />

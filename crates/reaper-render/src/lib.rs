@@ -184,7 +184,7 @@ pub fn webcam_layout_at(
     height: f32,
     zoom: f32,
 ) -> WebcamLayout {
-    let full = (height * config.size.clamp(0.1, 0.36) as f32).round();
+    let full = (height * config.size.clamp(0.1, 0.6) as f32).round();
     let size = if config.auto_shrink_on_zoom && zoom > 1.02 {
         full * (1.0 - 0.32 * ((zoom - 1.0) / 0.85).min(1.0))
     } else {

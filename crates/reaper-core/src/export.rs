@@ -521,7 +521,7 @@ pub fn prepare_export_assets(
     )?;
 
     let webcam_size =
-        (((out_h as f64 * project.webcam.size.clamp(0.10, 0.36)).round() as u32) / 2) * 2;
+        (((out_h as f64 * project.webcam.size.clamp(0.10, 0.60)).round() as u32) / 2) * 2;
     let webcam_mask_pgm = if project.webcam.enabled
         && project
             .webcam_path
@@ -1392,6 +1392,7 @@ mod tests {
                 scale: 1.8,
                 easing: EasingStyle::Smooth,
                 auto: false,
+                follow_cursor: true,
             }],
             chapters: vec![],
             transition: "fade".into(),
@@ -1620,6 +1621,7 @@ mod tests {
                 scale: 1.6,
                 easing: EasingStyle::Smooth,
                 auto: false,
+                follow_cursor: true,
             }],
             chapters: vec![],
             transition: "fade".into(),
@@ -1754,6 +1756,7 @@ mod tests {
             scale: 1.5,
             easing: EasingStyle::Smooth,
             auto: false,
+            follow_cursor: true,
         }];
         let opts = ExportOptions {
             preset: ExportPreset::Share,

@@ -120,6 +120,12 @@ function SelectedZoomGroup({ edits, selection }: InspectorContext) {
           options={EASINGS}
         />
       </div>
+      <SwitchRow
+        label="Follow cursor"
+        hint="Glide gently to keep pointer in frame"
+        checked={zoom.follow_cursor !== false}
+        onChange={(v) => edits.updateSelectedZoom({ follow_cursor: v })}
+      />
       <div className="flex gap-1.5">
         <Button
           variant="secondary"

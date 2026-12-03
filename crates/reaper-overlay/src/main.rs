@@ -159,7 +159,7 @@ impl Default for PillState {
             webcam_enabled: false,
             selected_camera: None,
             auto_zoom: true,
-            follow_monitor: false,
+            follow_monitor: true,
             recording: false,
             stop: StopState::Ready,
             status_misses: 0,
@@ -590,7 +590,7 @@ fn plan_parking(
         return park::Park::Hide;
     };
     let Some(mon) = pill_monitor(win).map(|m| m.geometry()) else {
-        return park::Park::Stay;
+        return park::Park::Hide;
     };
     let (w, h) = (win.width(), win.height());
     if w <= 0 || h <= 0 {
@@ -1567,8 +1567,12 @@ fn rebuild_source_popover(
             box_w.append(&make_pop_heading("Record Display"));
             let focused = make_pop_item(
                 Some(Icon::SourceMonitor),
-                "Focused display",
-                Some("Follows your cursor"),
+                "Active display",
+                Some(if monitors.len() > 1 && st.follow_monitor {
+                    "Follows cursor & focus across displays"
+                } else {
+                    "Starts on whichever display is active"
+                }),
                 st.source == PillSource::Screen && st.selected_display.is_none(),
             );
             let s = Rc::clone(state);
@@ -1587,6 +1591,7 @@ fn rebuild_source_popover(
                     let mut s = s.borrow_mut();
                     s.source = PillSource::Screen;
                     s.selected_display = Some(mon.clone());
+                    s.follow_monitor = false;
                 });
             }
             if monitors.len() > 1 {
@@ -1602,6 +1607,12 @@ fn rebuild_source_popover(
                         s.follow_monitor = on;
                         if on {
                             s.source = PillSource::Screen;
+                            s.selected_display = None;
+                        }
+                        if let Some(u) = ui() {
+                            let mut p = u.prefs.borrow_mut();
+                            p.follow_monitor = on;
+                            p.save();
                         }
                     },
                 );
@@ -2321,6 +2332,7 @@ fn build_ui(
     if let Some(source) = prefs.borrow().source.as_deref().and_then(PillSource::parse) {
         state.borrow_mut().source = source;
     }
+    state.borrow_mut().follow_monitor = prefs.borrow().follow_monitor;
     let client = Rc::new(RefCell::new(BridgeClient::from_env()));
     let shot_pending = Rc::new(Cell::new(false));
 
@@ -3360,12 +3372,10 @@ fn build_ui(
                     PillSource::Screen => s.selected_window = None,
                     PillSource::Window => {
                         s.selected_display = None;
-                        s.follow_monitor = false;
                     }
                     PillSource::Region => {
                         s.selected_window = None;
                         s.selected_display = None;
-                        s.follow_monitor = false;
                     }
                 }
             }

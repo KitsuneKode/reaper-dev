@@ -1,3 +1,10 @@
 /// <reference types="vite/client" />
 
-declare const __APP_VERSION__: string;
+import type { ReaperShellApi } from "../electron/src/types";
+
+declare global {
+  const __APP_VERSION__: string;
+  interface Window {
+    readonly reaperShell?: ReaperShellApi;
+  }
+}
