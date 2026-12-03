@@ -311,7 +311,15 @@ pub fn copy_image_file(path: &Path) -> io::Result<()> {
     wl_copy("image/png", Stdio::from(File::open(path)?))
 }
 
+pub fn copy_image(png: &[u8]) -> io::Result<()> {
+    copy_bytes("image/png", png)
+}
+
 pub fn copy_text(mime: &str, text: String) -> io::Result<()> {
+    copy_bytes(mime, text.as_bytes())
+}
+
+fn copy_bytes(mime: &str, bytes: &[u8]) -> io::Result<()> {
     let mut child = Command::new("wl-copy")
         .args(["--type", mime])
         .stdin(Stdio::piped())
@@ -322,7 +330,7 @@ pub fn copy_text(mime: &str, text: String) -> io::Result<()> {
         .stdin
         .take()
         .ok_or_else(|| io::Error::other("wl-copy has no input"))
-        .and_then(|mut stdin| stdin.write_all(text.as_bytes()));
+        .and_then(|mut stdin| stdin.write_all(bytes));
     let status = child.wait()?;
     written?;
     if status.success() {

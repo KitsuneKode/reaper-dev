@@ -631,15 +631,33 @@ install_cmd() {
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database "$appdir" >/dev/null 2>&1 || true
     fi
-    if [ -S "$RT_DIR/overlay.sock" ] && [ ! -r "$RT_DIR/recording.active" ] && command -v python3 >/dev/null 2>&1; then
-        python3 - "$RT_DIR/overlay.sock" <<'PY' >/dev/null 2>&1 || true
-import socket, sys
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.settimeout(0.3)
-s.connect(sys.argv[1])
-s.sendall(b"quit\n")
-s.close()
-PY
+    if [ -S "$RT_DIR/overlay.sock" ] && command -v python3 >/dev/null 2>&1; then
+        python3 - "$RT_DIR/overlay.sock" <<'PY_UPDATE' >/dev/null 2>&1 || true
+import socket
+import sys
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+    connection.settimeout(1)
+    connection.connect(sys.argv[1])
+    connection.sendall(b"update-executable\n")
+    connection.recv(64)
+PY_UPDATE
+    fi
+    if bridge_healthy && command -v jq >/dev/null 2>&1; then
+        local bridge_version bridge_pid bridge_executable recording_state export_state
+        bridge_version=$(curl -fsS --max-time 1 "http://127.0.0.1:${PORT}/api/version" 2>/dev/null || true)
+        bridge_pid=$(jq -er '.pid | select(type == "number" and . > 0)' <<< "$bridge_version" 2>/dev/null || true)
+        if [[ "$bridge_pid" =~ ^[0-9]+$ ]]; then
+            bridge_executable=$(readlink "/proc/$bridge_pid/exe" 2>/dev/null || true)
+            if [ "$bridge_executable" = "$bindir/reaper-bridge (deleted)" ]; then
+                recording_state=$(api_call GET "/api/status" 2>/dev/null || true)
+                export_state=$(api_call GET "/api/export/status" 2>/dev/null || true)
+                if jq -e '.phase == "idle" and .replay_active == false' <<< "$recording_state" >/dev/null 2>&1 &&
+                    jq -e '.active == false' <<< "$export_state" >/dev/null 2>&1 &&
+                    [ ! -e "$RT_DIR/recording.active" ]; then
+                    systemctl --user try-restart reaper-bridge.service >/dev/null 2>&1 || true
+                fi
+            fi
+        fi
     fi
     echo "Installed Reaper into ${bindir} (CLI: ${bindir}/reaper-studio)"
     if [ -L "$bindir/reaper" ] && [ "$(readlink "$bindir/reaper")" = "reaper-studio" ]; then

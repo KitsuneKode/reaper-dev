@@ -92,7 +92,6 @@ struct Workspace {
 struct Monitor {
     id: i64,
     name: String,
-    focused: bool,
     x: i32,
     y: i32,
     active_workspace: Workspace,
@@ -419,6 +418,7 @@ struct Pick {
 struct Selection {
     point: Option<Point>,
     drag: Option<Drag>,
+    keyboard: Option<Rect>,
 }
 
 struct Drag {
@@ -436,7 +436,36 @@ impl Selection {
         }
     }
 
+    fn keyboard_move(&mut self, frame: &FrozenFrame, dx: f64, dy: f64, resize: bool) {
+        let bounds = frame.bounds;
+        let crop = self.preview(frame).map(|(rect, _)| rect).unwrap_or(Rect {
+            left: bounds.left + bounds.width() / 3.0,
+            top: bounds.top + bounds.height() / 3.0,
+            right: bounds.right - bounds.width() / 3.0,
+            bottom: bounds.bottom - bounds.height() / 3.0,
+        });
+        self.keyboard = Some(if resize {
+            Rect {
+                right: (crop.right + dx).clamp(crop.left + 1.0, bounds.right),
+                bottom: (crop.bottom + dy).clamp(crop.top + 1.0, bounds.bottom),
+                ..crop
+            }
+        } else {
+            let x = (crop.left + dx).clamp(bounds.left, bounds.right - crop.width());
+            let y = (crop.top + dy).clamp(bounds.top, bounds.bottom - crop.height());
+            Rect {
+                left: x,
+                top: y,
+                right: x + crop.width(),
+                bottom: y + crop.height(),
+            }
+        });
+    }
+
     fn preview<'a>(&self, frame: &'a FrozenFrame) -> Option<(Rect, Option<&'a SnapWindow>)> {
+        if let Some(rect) = self.keyboard {
+            return Some((rect, None));
+        }
         let mut point = self.point?;
         if let Some(drag) = &self.drag {
             if drag.crossed_threshold {
@@ -632,6 +661,15 @@ fn show_selector(
     badges.put(&badge, 0.0, 0.0);
     layers.add_overlay(&badges);
     layers.set_clip_overlay(&badges, true);
+    let hint = Label::new(Some(
+        "Arrows move · Shift+arrows resize · Enter captures · Esc cancels",
+    ));
+    hint.add_css_class("shot-selection-badge");
+    hint.set_halign(Align::Center);
+    hint.set_valign(Align::End);
+    hint.set_margin_bottom(24);
+    hint.set_can_target(false);
+    layers.add_overlay(&hint);
     win.set_child(Some(&layers));
 
     let frame = Rc::new(frame);
@@ -724,6 +762,7 @@ fn show_selector(
             let start = to_logical(x, y);
             let mut selection = state.borrow_mut();
             selection.point = Some(start);
+            selection.keyboard = None;
             selection.drag = Some(Drag {
                 start,
                 crossed_threshold: false,
@@ -776,18 +815,42 @@ fn show_selector(
             }
         });
     }
-    drag.connect_cancel(move |_, _| {
-        selection.borrow_mut().drag = None;
-        update();
-    });
+    {
+        let selection = Rc::clone(&selection);
+        let update = Rc::clone(&update);
+        drag.connect_cancel(move |_, _| {
+            selection.borrow_mut().drag = None;
+            update();
+        });
+    }
     area.add_controller(drag);
 
     let keys = EventControllerKey::new();
     keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
     {
         let win = win.downgrade();
-        keys.connect_key_pressed(move |_, key, _, _| {
+        keys.connect_key_pressed(move |_, key, _, modifiers| {
+            let step = 12.0;
+            let offset = match key {
+                gdk::Key::Left => Some((-step, 0.0)),
+                gdk::Key::Right => Some((step, 0.0)),
+                gdk::Key::Up => Some((0.0, -step)),
+                gdk::Key::Down => Some((0.0, step)),
+                _ => None,
+            };
+            if let Some((dx, dy)) = offset {
+                let resize = modifiers.contains(gdk::ModifierType::SHIFT_MASK);
+                selection.borrow_mut().keyboard_move(&frame, dx, dy, resize);
+                update();
+                return glib::Propagation::Stop;
+            }
             match key {
+                gdk::Key::Return | gdk::Key::KP_Enter => {
+                    result.set(selection.borrow().pick(&frame));
+                    if result.get().is_none() {
+                        return glib::Propagation::Stop;
+                    }
+                }
                 gdk::Key::space => result.set(frame.crop(frame.bounds).map(|crop| Pick {
                     crop,
                     corners: [false; 4],
@@ -802,7 +865,9 @@ fn show_selector(
         });
     }
     win.add_controller(keys);
-    RootExt::set_focus(&win, Some(&area));
+    win.connect_map(move |_| {
+        area.grab_focus();
+    });
     win.present();
     Ok(())
 }
@@ -1418,21 +1483,20 @@ fn open_scroll_hud(
     });
 }
 
-async fn capture_focused_output() -> Result<(gdk::Monitor, FrozenFrame)> {
+async fn capture_pointer_output() -> Result<(gdk::Monitor, FrozenFrame)> {
     let monitor: Monitor = gio::spawn_blocking(|| {
+        let layout = crate::hypr::monitors();
+        let target =
+            crate::pointer_hypr_monitor(&layout).context("Hyprland has no capture monitor")?;
         hypr_json::<Vec<Monitor>>("monitors")?
             .into_iter()
-            .find(|monitor| monitor.focused)
-            .context("Hyprland has no focused monitor")
+            .find(|monitor| monitor.name == target.name)
+            .context("The capture monitor was disconnected")
     })
     .await
     .map_err(|_| anyhow!("monitor query worker stopped"))??;
-    let display = gdk::Display::default().context("no display")?;
-    let monitors = display.monitors();
-    let output = (0..monitors.n_items())
-        .filter_map(|index| monitors.item(index)?.downcast::<gdk::Monitor>().ok())
-        .find(|output| output.connector().as_deref() == Some(&monitor.name))
-        .with_context(|| format!("focused output {} isn't available in GTK", monitor.name))?;
+    let output = crate::monitor_named(&monitor.name)
+        .with_context(|| format!("capture output {} isn't available in GTK", monitor.name))?;
     let geometry = output.geometry();
     if geometry.width() <= 0 || geometry.height() <= 0 {
         bail!("focused output has no logical size");
@@ -1462,7 +1526,7 @@ pub fn open(
             if !gtk4_layer_shell::is_supported() {
                 bail!("layer shell isn't available");
             }
-            let (output, frame) = capture_focused_output().await?;
+            let (output, frame) = capture_pointer_output().await?;
             let pixels = frame.pixels.clone();
             let window_rounding = frame.rounding;
             let origin = frame.monitor_origin;

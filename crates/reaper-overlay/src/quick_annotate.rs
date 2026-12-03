@@ -175,14 +175,14 @@ impl Tool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Redact {
-    #[default]
     Pixelate,
     Blur,
+    #[default]
     Solid,
 }
 
 impl Redact {
-    pub const ALL: [Redact; 3] = [Redact::Pixelate, Redact::Blur, Redact::Solid];
+    pub const ALL: [Redact; 3] = [Redact::Solid, Redact::Pixelate, Redact::Blur];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -1626,29 +1626,18 @@ pub fn canvas_size(image: (i32, i32), monitor: (i32, i32)) -> (i32, i32) {
     (w as i32, h as i32)
 }
 
-/// Replaces `path` atomically with `bytes`, owner-only.
 fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = path.parent().ok_or_else(|| io::Error::other("no folder"))?;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| io::Error::other("bad name"))?;
-    let tmp = dir.join(format!(".{name}.annotate-{}.tmp", std::process::id()));
-    let written = (|| {
-        let mut file = File::options()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
+    let tmp = write_new(
+        dir,
+        |n| format!(".annotate-{}-{n}.tmp", std::process::id()),
+        bytes,
+    )?;
+    if let Err(error) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(tmp);
+        return Err(error);
     }
-    written
+    File::open(dir)?.sync_all()
 }
 
 fn write_new(dir: &Path, name: impl Fn(usize) -> String, bytes: &[u8]) -> io::Result<PathBuf> {
@@ -1661,7 +1650,7 @@ fn write_new(dir: &Path, name: impl Fn(usize) -> String, bytes: &[u8]) -> io::Re
             .open(&path)
         {
             Ok(mut file) => {
-                if let Err(error) = file.write_all(bytes) {
+                if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
                     let _ = fs::remove_file(&path);
                     return Err(error);
                 }
@@ -1700,11 +1689,110 @@ pub struct Stored {
     pub fresh: bool,
 }
 
-/// Commits `png` for `source`. A draft becomes a brand-new capture (media, picture, link).
-/// An existing capture is overwritten exactly where its provenance says its copies live —
-/// so no unannotated or unredacted twin lingers — and any copy it never had is written
-/// fresh. A file outside Reaper's folders is never touched. When a step fails, every file
-/// this call created is removed again, so a retry never leaves a stray copy in the tray.
+const JOURNAL: &str = ".annotate-pending.json";
+const STAGED_PNG: &str = ".annotate-pending.png";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SaveJournal {
+    media: String,
+    picture: String,
+    project_id: String,
+    fresh: bool,
+}
+
+fn image_name(path: &Path, parent: &Path) -> Result<String> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| name.ends_with(".png"))
+        .context("invalid capture name")?;
+    if path.parent() != Some(parent) {
+        bail!("capture is outside its folder");
+    }
+    Ok(name.to_owned())
+}
+
+fn available_png(dir: &Path, stem: &str) -> Result<PathBuf> {
+    for n in 1..1000 {
+        let path = dir.join(if n == 1 {
+            format!("{stem}.png")
+        } else {
+            format!("{stem}-{n}.png")
+        });
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(path),
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+    }
+    bail!("no free capture name")
+}
+
+fn save_lock(folders: &Folders) -> Result<File> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&folders.media)?;
+    let lock = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(folders.media.join(".annotate.lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn finish_journal(folders: &Folders, journal: SaveJournal) -> Result<Stored> {
+    let media = folders.media.join(&journal.media);
+    let picture = folders.pictures.join(&journal.picture);
+    image_name(&media, &folders.media)?;
+    image_name(&picture, &folders.pictures)?;
+    let staged = folders.media.join(STAGED_PNG);
+    let png = fs::read(&staged)?;
+    // Replace the public copy first. Recovery always rolls forward with these same flattened pixels.
+    replace_file(&picture, &png).context("save annotated picture")?;
+    replace_file(&media, &png).context("save annotated media")?;
+    let links = provenance::Links {
+        picture: Some(picture.clone()),
+        project_id: Some(journal.project_id.clone()),
+    };
+    replace_file(
+        &provenance::links_path(&media),
+        &serde_json::to_vec(&links)?,
+    )
+    .context("link the annotated capture")?;
+    fs::remove_file(folders.media.join(JOURNAL))?;
+    File::open(&folders.media)?.sync_all()?;
+    fs::remove_file(staged)?;
+    Ok(Stored {
+        media,
+        picture,
+        project_id: journal.project_id,
+        fresh: journal.fresh,
+    })
+}
+
+fn recover_locked(folders: &Folders) -> Result<()> {
+    match fs::read(folders.media.join(JOURNAL)) {
+        Ok(bytes) => {
+            finish_journal(folders, serde_json::from_slice(&bytes)?)?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+pub fn recover_pending_save() -> Result<()> {
+    let folders = Folders::current();
+    if !folders.media.join(JOURNAL).exists() {
+        return Ok(());
+    }
+    let _lock = save_lock(&folders)?;
+    recover_locked(&folders)
+}
+
 pub fn commit_store(
     png: &[u8],
     source: &Source,
@@ -1712,75 +1800,17 @@ pub fn commit_store(
     stamp: &str,
     id: &str,
 ) -> Result<Stored> {
-    let mut created = Vec::new();
-    let stored = store_into(png, source, folders, stamp, id, &mut created);
-    if stored.is_err() {
-        for path in &created {
-            let _ = fs::remove_file(path);
-        }
-    }
-    stored
-}
-
-fn store_into(
-    png: &[u8],
-    source: &Source,
-    folders: &Folders,
-    stamp: &str,
-    id: &str,
-    created: &mut Vec<PathBuf>,
-) -> Result<Stored> {
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&folders.media)?;
+    let _lock = save_lock(folders)?;
     fs::create_dir_all(&folders.pictures)?;
-    let known = |p: &Option<PathBuf>| p.clone().filter(|_| !source.draft);
-    let fresh_media = || {
-        write_new(
-            &folders.media,
-            |n| {
-                if n == 1 {
-                    format!("{id}.png")
-                } else {
-                    format!("{id}-{n}.png")
-                }
-            },
-            png,
-        )
-    };
+    recover_locked(folders)?;
+    let known = |path: &Option<PathBuf>| path.clone().filter(|_| !source.draft);
     let (media, fresh) = match known(&source.media) {
-        Some(path) => {
-            replace_file(&path, png).context("save annotated media")?;
-            (path, false)
-        }
-        None => {
-            let path = fresh_media().context("save annotated media")?;
-            created.push(path.clone());
-            (path, true)
-        }
+        Some(path) => (path, false),
+        None => (available_png(&folders.media, id)?, true),
     };
     let picture = match known(&source.picture) {
-        Some(path) => {
-            replace_file(&path, png).context("save annotated picture")?;
-            path
-        }
-        None => {
-            let path = write_new(
-                &folders.pictures,
-                |n| {
-                    if n == 1 {
-                        format!("Reaper_{stamp}.png")
-                    } else {
-                        format!("Reaper_{stamp}-{n}.png")
-                    }
-                },
-                png,
-            )
-            .context("save annotated picture")?;
-            created.push(path.clone());
-            path
-        }
+        Some(path) => path,
+        None => available_png(&folders.pictures, &format!("Reaper_{stamp}"))?,
     };
     let project_id = source
         .project_id
@@ -1789,24 +1819,23 @@ fn store_into(
         .or_else(|| {
             media
                 .file_stem()
-                .and_then(|s| s.to_str())
+                .and_then(|stem| stem.to_str())
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| id.to_owned());
-    provenance::write_links(
-        &media,
-        &provenance::Links {
-            picture: Some(picture.clone()),
-            project_id: Some(project_id.clone()),
-        },
-    )
-    .context("link the annotated capture")?;
-    Ok(Stored {
-        media,
-        picture,
+    let link = provenance::links_path(&media);
+    if fs::symlink_metadata(&link).is_ok_and(|entry| !entry.is_file()) {
+        bail!("capture link is not a regular file");
+    }
+    let journal = SaveJournal {
+        media: image_name(&media, &folders.media)?,
+        picture: image_name(&picture, &folders.pictures)?,
         project_id,
         fresh,
-    })
+    };
+    replace_file(&folders.media.join(STAGED_PNG), png)?;
+    replace_file(&folders.media.join(JOURNAL), &serde_json::to_vec(&journal)?)?;
+    finish_journal(folders, journal)
 }
 
 /// Deletes `source`'s pixels if they are an uncommitted private draft in `drafts`.
@@ -1836,9 +1865,9 @@ enum Commit {
     Studio,
 }
 
-struct Exported {
-    stored: Stored,
-    copied: bool,
+enum Exported {
+    Clipboard,
+    Saved(Stored),
 }
 
 /// What a commit pressed now does.
@@ -1901,6 +1930,10 @@ fn export(
     let size = (flat.width(), flat.height());
     let png = encode_png(&flat)?;
     drop(flat);
+    if kind == Commit::Copy {
+        pins_tray::copy_image(&png)?;
+        return Ok(Exported::Clipboard);
+    }
     let now = glib::DateTime::now_local()?;
     let stamp = now.format("%Y%m%d_%H%M%S")?;
     let id = format!("shot-{}{:06}", now.to_unix(), now.microsecond());
@@ -1919,11 +1952,7 @@ fn export(
             eprintln!("reaper-overlay: project registration failed: {error}");
         }
     }
-    let copied = kind == Commit::Copy
-        && pins_tray::copy_image_file(&stored.media)
-            .inspect_err(|e| eprintln!("reaper-overlay: clipboard error: {e}"))
-            .is_ok();
-    Ok(Exported { stored, copied })
+    Ok(Exported::Saved(stored))
 }
 
 enum OcrOutcome {
@@ -2146,6 +2175,8 @@ struct Editor {
     nudge_gen: Cell<u64>,
     editing: Cell<Option<usize>>,
     discard_text: Cell<bool>,
+    discard_prompt: Cell<Option<Instant>>,
+    close_after_action: Cell<bool>,
     cursor: Cell<&'static str>,
     drag_from: Cell<Option<(f64, f64)>>,
     pending_crop: Cell<Option<Area>>,
@@ -2351,8 +2382,8 @@ impl Editor {
 
     fn say_hint(&self) {
         let hint = match self.selected_shape(|s| matches!(s, Shape::Text { .. })) {
-            Some(true) => "Drag to move · Double-click to edit · Del to remove",
-            Some(false) => "Drag to move · Arrows nudge · Del to remove",
+            Some(true) => "F2 edits text · Tab cycles marks · Del removes",
+            Some(false) => "Arrows move · Alt+arrows resize · Tab cycles marks",
             None => self.tool.get().hint(),
         };
         self.status.set_text(hint);
@@ -2483,7 +2514,7 @@ impl Editor {
         }
         let i = self.selected.get()?;
         let mark = self.history.borrow().current().marks.get(i).cloned()?;
-        let reach = 8.0 / self.fit().scale;
+        let reach = 14.0 / self.fit().scale;
         let (handle, _) = mark
             .handles()
             .into_iter()
@@ -2630,6 +2661,7 @@ impl Editor {
     }
 
     fn edit(&self, f: impl FnOnce(&mut History) -> bool) {
+        self.discard_prompt.set(None);
         self.nudging.set(None);
         let view = self.view();
         let changed = f(&mut self.history.borrow_mut());
@@ -2688,6 +2720,7 @@ impl Editor {
     }
 
     fn close(&self) {
+        self.close_after_action.set(true);
         self.discard_text.set(true);
         self.text_pop.popdown();
         self.win.close();
@@ -2777,7 +2810,12 @@ impl Editor {
             match after_export(done.is_some(), ed.alive(token)) {
                 AfterExport::Reopen => {
                     ed.win.present();
-                    ed.say("Couldn't save. Your edits are still here", Some(4000));
+                    let message = if kind == Commit::Copy {
+                        "Couldn't copy. Your edits are still here"
+                    } else {
+                        "Couldn't save. Your edits are still here"
+                    };
+                    ed.say(message, Some(4000));
                     return;
                 }
                 AfterExport::Report => {
@@ -2786,22 +2824,22 @@ impl Editor {
                 }
                 AfterExport::Close => ed.close(),
             }
-            let Some(done) = done else {
-                return;
-            };
-            match kind {
-                Commit::Pin => {
+            match (kind, done) {
+                (Commit::Pin, Some(Exported::Saved(stored))) => {
                     sfx::play(Sound::Pin);
-                    crate::open_floating_pin(&app, &done.stored.media, false);
+                    crate::open_floating_pin(&app, &stored.media, false);
                 }
-                Commit::Studio => crate::open_studio_project(Some(&done.stored.project_id)),
-                Commit::Copy if done.copied => {
+                (Commit::Studio, Some(Exported::Saved(stored))) => {
+                    crate::open_studio_project(Some(&stored.project_id));
+                }
+                (_, Some(Exported::Clipboard)) => {
                     sfx::play(Sound::Copy);
                     crate::show_shot_status(&app, "Annotated shot copied");
                 }
-                Commit::Copy | Commit::Save => {
+                (_, Some(Exported::Saved(_))) => {
                     crate::show_shot_status(&app, "Annotated shot saved");
                 }
+                (_, None) => {}
             }
         });
     }
@@ -3105,7 +3143,7 @@ impl Editor {
             for (_, p) in mark.handles() {
                 let (x, y) = self.to_screen(f, p);
                 cr.new_sub_path();
-                cr.arc(x, y, 4.5, 0.0, TAU);
+                cr.arc(x, y, 6.0, 0.0, TAU);
                 cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
                 cr.fill_preserve()?;
                 cr.set_source_rgba(c.r, c.g, c.b, 1.0);
@@ -3357,7 +3395,7 @@ fn add_resize_handles(win: &ApplicationWindow, frame: &Overlay) {
         grip.set_halign(halign);
         grip.set_valign(valign);
         let corner = halign != Align::Fill && valign != Align::Fill;
-        let thick = if corner { 14 } else { 6 };
+        let thick = if corner { 24 } else { 10 };
         grip.set_size_request(
             if halign == Align::Fill { -1 } else { thick },
             if valign == Align::Fill { -1 } else { thick },
@@ -3681,6 +3719,8 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, source: Sourc
         preview: RefCell::new(None),
         editing: Cell::new(None),
         discard_text: Cell::new(false),
+        discard_prompt: Cell::new(None),
+        close_after_action: Cell::new(false),
         cursor: Cell::new(""),
         drag_from: Cell::new(None),
         pending_crop: Cell::new(None),
@@ -3729,7 +3769,7 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, source: Sourc
             }
         }
     };
-    cancel_btn.connect_clicked(with(|ed| ed.close()));
+    cancel_btn.connect_clicked(with(|ed| ed.win.close()));
     copy_btn.connect_clicked(with(|ed| ed.finish(Commit::Copy)));
     save_btn.connect_clicked(with(|ed| ed.finish(Commit::Save)));
     pin_btn.connect_clicked(with(|ed| ed.finish(Commit::Pin)));
@@ -3981,6 +4021,9 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, source: Sourc
                 let moved = ed.preview.borrow_mut().take();
                 match moved.filter(|(_, m)| *m != grab.original) {
                     Some((i, mark)) => ed.edit(|h| h.replace(i, mark)),
+                    None if ed.tool.get() == Tool::Text && dx.hypot(dy) < 4.0 => {
+                        ed.edit_text(grab.index);
+                    }
                     None => ed.sync(),
                 }
                 return;
@@ -4118,7 +4161,7 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, source: Sourc
     }
     {
         let weak = Rc::downgrade(&ed);
-        keys.connect_key_pressed(move |_, key, _, mods| {
+        keys.connect_key_pressed(move |_, key, keycode, mods| {
             let Some(ed) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
             };
@@ -4135,7 +4178,7 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, source: Sourc
                     } else if ed.selected.get().is_some() {
                         ed.select(None);
                     } else {
-                        ed.close();
+                        ed.win.close();
                     }
                     return glib::Propagation::Stop;
                 }
@@ -4162,8 +4205,69 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, source: Sourc
                         gdk::Key::Up | gdk::Key::KP_Up => (0.0, -d),
                         _ => (0.0, d),
                     };
-                    ed.nudge(dx, dy);
+                    if alt {
+                        let Some(index) = ed.selected.get() else {
+                            return glib::Propagation::Proceed;
+                        };
+                        if let Some(mut mark) = ed.shown(index) {
+                            if let Some((handle, at)) = mark.handles().last().copied() {
+                                let scale = ed.fit().scale;
+                                mark.shape = mark.shape.reshaped(
+                                    handle,
+                                    (at.0 + dx / scale, at.1 + dy / scale),
+                                    false,
+                                );
+                                ed.edit(|history| history.replace(index, mark));
+                            }
+                        }
+                    } else {
+                        ed.nudge(dx, dy);
+                    }
                     return glib::Propagation::Stop;
+                }
+                gdk::Key::F2 => {
+                    if let Some(index) = ed.selected.get() {
+                        ed.edit_text(index);
+                    }
+                    return glib::Propagation::Stop;
+                }
+                gdk::Key::Tab | gdk::Key::ISO_Left_Tab if ed.canvas.has_focus() => {
+                    let pointer = ed.pointer.get();
+                    let point = ed.to_image(pointer.0, pointer.1);
+                    let hits: Vec<usize> = {
+                        let history = ed.history.borrow();
+                        history
+                            .current()
+                            .marks
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .filter_map(|(index, mark)| {
+                                hit_test_by(
+                                    std::slice::from_ref(mark),
+                                    point,
+                                    ed.unit(),
+                                    ed.tolerance(),
+                                    |_| true,
+                                )
+                                .map(|_| index)
+                            })
+                            .collect()
+                    };
+                    if hits.len() > 1 {
+                        let previous = hits
+                            .iter()
+                            .position(|index| Some(*index) == ed.selected.get());
+                        let next = previous.map_or(0, |index| {
+                            if shift {
+                                (index + hits.len() - 1) % hits.len()
+                            } else {
+                                (index + 1) % hits.len()
+                            }
+                        });
+                        ed.select(Some(hits[next]));
+                        return glib::Propagation::Stop;
+                    }
                 }
                 gdk::Key::Return | gdk::Key::KP_Enter => {
                     if ed.pending_crop.get().is_some() {
@@ -4189,7 +4293,16 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, source: Sourc
                 }
                 _ => {}
             }
-            let Some(ch) = key.to_lower().to_unicode() else {
+            let ch = key
+                .to_lower()
+                .to_unicode()
+                .filter(char::is_ascii)
+                .or_else(|| {
+                    WidgetExt::display(&ed.win)
+                        .translate_key(keycode, gdk::ModifierType::empty(), 0)
+                        .and_then(|(key, _, _, _)| key.to_lower().to_unicode())
+                });
+            let Some(ch) = ch else {
                 return glib::Propagation::Proceed;
             };
             match (ctrl, ch) {
@@ -4224,9 +4337,25 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, source: Sourc
     {
         let keep = RefCell::new(Some(Rc::clone(&ed)));
         win.connect_close_request(move |_| {
-            if let Some(ed) = keep.borrow_mut().take() {
-                ed.shutdown();
+            let Some(ed) = keep.borrow().as_ref().cloned() else {
+                return glib::Propagation::Proceed;
+            };
+            let dirty = *ed.history.borrow().current() != Snapshot::default()
+                || ed.pending_crop.get().is_some()
+                || ed.typing.get()
+                || ed.framed.get();
+            if dirty
+                && !ed.close_after_action.get()
+                && !ed
+                    .discard_prompt
+                    .replace(Some(Instant::now()))
+                    .is_some_and(|previous| previous.elapsed() < Duration::from_secs(4))
+            {
+                ed.say("Unsaved edits. Close again to discard.", Some(4000));
+                return glib::Propagation::Stop;
             }
+            keep.take();
+            ed.shutdown();
             glib::Propagation::Proceed
         });
     }
@@ -4815,6 +4944,29 @@ mod tests {
         );
         assert!(discard_draft(&source, &drafts));
         assert_eq!(fs::read_dir(&drafts)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_redaction_rolls_forward_with_public_copy_already_redacted() -> Res {
+        let root = TempDir::new("redaction-recovery")?;
+        let folders = folders(&root.0)?;
+        let picture = folders.pictures.join("Reaper_existing.png");
+        let media = folders.media.join("shot-existing.png");
+        fs::write(&picture, b"unredacted")?;
+        fs::create_dir(&media)?;
+        let source = Source {
+            media: Some(media.clone()),
+            picture: Some(picture.clone()),
+            ..Source::default()
+        };
+        assert!(commit_store(b"redacted", &source, &folders, "unused", "shot-unused").is_err());
+        assert_eq!(fs::read(&picture)?, b"redacted");
+        assert!(folders.media.join(JOURNAL).exists());
+        fs::remove_dir(&media)?;
+        recover_locked(&folders)?;
+        assert_eq!(fs::read(media)?, b"redacted");
+        assert!(!folders.media.join(JOURNAL).exists());
         Ok(())
     }
 

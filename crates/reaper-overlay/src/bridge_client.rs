@@ -22,6 +22,8 @@ pub struct BridgeStatus {
     #[serde(default)]
     pub paused: bool,
     #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
     pub elapsed_ms: u64,
     #[serde(default)]
     pub active_project_id: Option<String>,
@@ -166,6 +168,7 @@ impl BridgeClient {
             .post(&url)
             .config()
             .timeout_global(Some(timeout))
+            .http_status_as_error(false)
             .build()
             .header("Content-Type", "application/json");
         if !self.token.is_empty() {
@@ -174,9 +177,15 @@ impl BridgeClient {
         let mut resp = req
             .send_json(body)
             .map_err(|e| format!("bridge request failed: {e}"))?;
-        resp.body_mut()
-            .read_json::<serde_json::Value>()
-            .map_err(|e| format!("invalid bridge response: {e}"))
+        let status = resp.status();
+        let body = resp.body_mut().read_json::<serde_json::Value>();
+        if !status.is_success() {
+            return Err(body
+                .ok()
+                .and_then(|body| body.get("error")?.as_str().map(str::to_owned))
+                .unwrap_or_else(|| format!("Bridge returned {status}")));
+        }
+        body.map_err(|e| format!("invalid bridge response: {e}"))
     }
 
     pub fn capabilities(&self) -> BridgeCapabilities {
@@ -187,6 +196,11 @@ impl BridgeClient {
     /// same as `recording: false`.
     pub fn status(&self) -> Result<BridgeStatus, String> {
         self.try_get_json("/api/status")
+    }
+
+    pub fn export_active(&self) -> Result<bool, String> {
+        let status = self.try_get_json::<serde_json::Value>("/api/export/status")?;
+        Ok(status["active"].as_bool().unwrap_or_default())
     }
 
     pub fn windows(&self) -> Vec<HyprWindowItem> {

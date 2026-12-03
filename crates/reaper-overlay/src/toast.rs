@@ -10,6 +10,7 @@ use crate::sfx::{self, Sound};
 use gtk4::accessible::Property as A11y;
 use gtk4::gdk_pixbuf::Pixbuf;
 use gtk4::prelude::*;
+use gtk4::ApplicationWindow;
 use gtk4::{
     cairo, gdk, gio, glib, Align, Application, Box as GtkBox, Button, DragSource, DrawingArea,
     EventControllerMotion, Label, Orientation, Overlay,
@@ -161,7 +162,9 @@ pub fn show_thumbnail(
     status: &str,
 ) {
     let path = thumbnail_path(&source);
-    let win = crate::corner_window(app);
+    let Some(win) = crate::corner_window(app) else {
+        return;
+    };
     let dims = Pixbuf::file_info(&path).map_or((16, 10), |(_, w, h)| (w, h));
     let (tw, th) = thumb_size(dims.0, dims.1);
 
@@ -484,15 +487,24 @@ pub fn show_thumbnail(
     });
 }
 
-/// A centred glass `3 · 2 · 1` that pointer events pass straight through; `then` runs once
-/// it has left the screen, so it is never in the shot.
-pub fn countdown(app: &Application, secs: u32, then: impl FnOnce() + 'static) {
+/// Ends through one callback on completion or Escape.
+pub fn countdown(
+    app: &Application,
+    secs: u32,
+    complete: impl FnOnce(bool) + 'static,
+) -> Option<glib::WeakRef<ApplicationWindow>> {
     let secs = secs.clamp(1, 10);
     if gdk::Display::default().is_none() || !gtk4_layer_shell::is_supported() {
-        glib::timeout_add_local_once(Duration::from_secs(u64::from(secs)), then);
-        return;
+        glib::timeout_add_local_once(Duration::from_secs(u64::from(secs)), move || complete(true));
+        return None;
     }
+    let Some(monitor) = crate::recording_overlay_monitor() else {
+        complete(false);
+        return None;
+    };
     let win = crate::surface_window(app, "reaper-count-window", "reaper-toast", Layer::Overlay);
+    win.set_monitor(Some(&monitor));
+    win.set_keyboard_mode(gtk4_layer_shell::KeyboardMode::Exclusive);
     for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
         win.set_anchor(edge, false);
     }
@@ -506,6 +518,7 @@ pub fn countdown(app: &Application, secs: u32, then: impl FnOnce() + 'static) {
     trail.set_markup(&trail_markup(secs, secs));
     body.append(&number);
     body.append(&trail);
+    body.append(&Label::new(Some("Esc cancels")));
     win.set_child(Some(&glass::glass_surface(
         &body,
         28.0,
@@ -516,19 +529,41 @@ pub fn countdown(app: &Application, secs: u32, then: impl FnOnce() + 'static) {
             surface.set_input_region(Some(&cairo::Region::create()));
         }
     });
-    win.present();
-    let left = Rc::new(Cell::new(secs));
-    let then = RefCell::new(Some(then));
+    let keys = gtk4::EventControllerKey::new();
     let weak = win.downgrade();
+    keys.connect_key_pressed(move |_, key, _, _| {
+        if key == gdk::Key::Escape {
+            if let Some(win) = weak.upgrade() {
+                win.close();
+            }
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    win.add_controller(keys);
+    let done = Rc::new(RefCell::new(Some(complete)));
+    let cancelled = Rc::clone(&done);
+    win.connect_close_request(move |_| {
+        if let Some(callback) = cancelled.take() {
+            callback(false);
+        }
+        glib::Propagation::Proceed
+    });
+    win.present();
+    let left = Cell::new(secs);
+    let weak = win.downgrade();
+    let clock_window = weak.clone();
     glib::timeout_add_local(Duration::from_secs(1), move || {
-        let remaining = left.get().saturating_sub(1);
+        let Some(win) = clock_window.upgrade().filter(|win| win.is_visible()) else {
+            return glib::ControlFlow::Break;
+        };
+        let remaining = left.get() - 1;
         left.set(remaining);
         if remaining == 0 {
-            if let Some(w) = weak.upgrade() {
-                w.close();
-            }
-            if let Some(then) = then.borrow_mut().take() {
-                glib::timeout_add_local_once(Duration::from_millis(180), then);
+            let callback = done.take();
+            win.close();
+            if let Some(callback) = callback {
+                glib::timeout_add_local_once(Duration::from_millis(180), move || callback(true));
             }
             return glib::ControlFlow::Break;
         }
@@ -536,6 +571,7 @@ pub fn countdown(app: &Application, secs: u32, then: impl FnOnce() + 'static) {
         trail.set_markup(&trail_markup(secs, remaining));
         glib::ControlFlow::Continue
     });
+    Some(weak)
 }
 
 /// `3 · 2 · 1` with the current number bright and the rest quiet. Digits only, so the

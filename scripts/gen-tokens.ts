@@ -120,12 +120,7 @@ export function renderCss(t: DesignTokens): string {
     '@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));\n',
     block("@theme static", staticTheme),
     block("@theme inline", inlineTheme),
-    block(":root", [
-      "color-scheme: dark;",
-      ...layout,
-      ...paletteLines(t.color.dark),
-      ...semantic,
-    ]),
+    block(":root", ["color-scheme: dark;", ...layout, ...paletteLines(t.color.dark), ...semantic]),
     block(':root[data-theme="light"]', ["color-scheme: light;", ...paletteLines(t.color.light)]),
   ].join("\n");
 }
@@ -171,17 +166,51 @@ export function oklchToRgba(value: string): Rgba {
   return [r, g, bl, alpha];
 }
 
+function gtkColor(value: string): string {
+  const [r, g, b, alpha] = oklchToRgba(value);
+  return alpha === 1 ? `rgb(${r}, ${g}, ${b})` : `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
 export function renderOverlay(t: DesignTokens): string {
   const lines = (["dark", "light"] as const).flatMap((theme) =>
     t.overlay.map((role) => {
       const value = t.color[theme][role];
       if (!value) throw new Error(`overlay role ${role} missing in ${theme}`);
-      const [r, g, b, a] = oklchToRgba(value);
-      const rgba = a === 1 ? `rgb(${r}, ${g}, ${b})` : `rgba(${r}, ${g}, ${b}, ${a})`;
-      return `@define-color reaper_${theme}_${role.replaceAll("-", "_")} ${rgba};`;
+      return `@define-color reaper_${theme}_${role.replaceAll("-", "_")} ${gtkColor(value)};`;
     }),
   );
-  return `${lines.join("\n")}\n`;
+  const keys = (["dark", "light"] as const).flatMap((theme) => {
+    const palette = t.color[theme];
+    const scope = theme === "dark" ? ".reaper-window" : ".reaper-window.theme-light";
+    const styles = [
+      { selector: ".qa-copy", fill: "ink-1", ink: "canvas", shadow: "elev-key" },
+      {
+        selector: ".qa-save",
+        fill: theme === "dark" ? "well" : "card",
+        ink: "ink-1",
+        shadow: "elev-key-soft",
+      },
+      { selector: ".tray-chip.qa-chip", fill: "canvas", ink: "ink-1", shadow: "elev-key-line" },
+    ];
+    return styles.flatMap(({ selector, fill, ink, shadow }) => {
+      const native = `${scope} button${selector}`;
+      const shadows = palette[shadow]!.replace(/oklch\([^)]*\)/g, gtkColor);
+      return [
+        block(native, [
+          `min-height: ${t.control["h-ctrl"]}px;`,
+          `border-radius: ${t.radius.md?.px}px;`,
+          `background-color: ${gtkColor(palette[fill]!)};`,
+          `color: ${gtkColor(palette[ink]!)};`,
+          `box-shadow: ${shadows};`,
+        ]),
+        block(`${native}:hover`, [
+          `background-color: shade(${gtkColor(palette[fill]!)}, ${theme === "dark" ? 1.15 : 0.97});`,
+        ]),
+        block(`${native}:focus-visible`, [`outline: 2px solid ${gtkColor(palette.primary!)};`]),
+      ];
+    });
+  });
+  return `${[...lines, ...keys].join("\n").trimEnd()}\n`;
 }
 
 function formatted(path: string, source: string): string {
