@@ -93,3 +93,29 @@ export function monitorTransitionAt(
   }
   return { active, progress: null, layers: [{ monitor: active, dx: 0, dy: 0, alpha: 1 }] };
 }
+
+/** How long before a switch the incoming monitor starts decoding, so its first frame is ready. */
+export const MONITOR_PRESTART_MS = 400;
+
+/**
+ * The monitor videos the preview needs at `tMs`: the ones drawn now, and both sides of any
+ * switch in the next `leadMs`. Every other monitor video can stay paused. Empty when the
+ * preview draws the main video instead.
+ */
+export function monitorsInUse(
+  p: MonitorProject,
+  tMs: number,
+  leadMs = MONITOR_PRESTART_MS,
+): Set<string> {
+  const frame = monitorTransitionAt(p, tMs);
+  const out = new Set<string>();
+  if (!frame) return out;
+  for (const layer of frame.layers) out.add(layer.monitor);
+  for (const sw of p.monitor_switches ?? []) {
+    if (sw.t_ms > tMs && sw.t_ms <= tMs + leadMs) {
+      out.add(sw.from_monitor);
+      out.add(sw.to_monitor);
+    }
+  }
+  return out;
+}

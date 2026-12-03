@@ -5,7 +5,9 @@ import {
   hasMonitorTransitions,
   MONITOR_SLIDE,
   type MonitorProject,
+  MONITOR_PRESTART_MS,
   monitorDirection,
+  monitorsInUse,
   monitorTransitionAt,
 } from "../src/lib/monitorTransition";
 import type { MonitorTrack } from "../src/lib/types";
@@ -119,5 +121,28 @@ describe("monitor transition math", () => {
     const f = monitorTransitionAt(tight, 1050)!;
     expect(f.progress).toBeCloseTo(0.5, 6);
     expect(monitorTransitionAt(tight, 1100)!.layers[0]!.monitor).toBe("HDMI-A-1");
+  });
+});
+
+const inUseAt = (t: number) => [...monitorsInUse(project, t)].toSorted();
+
+describe("which monitor videos keep decoding", () => {
+  test("between switches only the monitor on screen plays", () => {
+    expect(inUseAt(3000)).toEqual(["HDMI-A-1"]);
+    expect(inUseAt(500)).toEqual(["DP-1"]);
+  });
+
+  test("the incoming monitor starts shortly before its switch", () => {
+    expect(inUseAt(5000 - MONITOR_PRESTART_MS - 1)).toEqual(["HDMI-A-1"]);
+    expect(inUseAt(5000 - MONITOR_PRESTART_MS + 1)).toEqual(["HDMI-A-1", "eDP-1"]);
+  });
+
+  test("both monitors play while the slide between them runs, then only the new one", () => {
+    expect(inUseAt(5000 + DEFAULT_MONITOR_TRANSITION_MS / 2)).toEqual(["HDMI-A-1", "eDP-1"]);
+    expect(inUseAt(5000 + DEFAULT_MONITOR_TRANSITION_MS + 1)).toEqual(["eDP-1"]);
+  });
+
+  test("a take without switches decodes no monitor videos", () => {
+    expect(monitorsInUse({ monitor_tracks: [left, right] }, 1000).size).toBe(0);
   });
 });

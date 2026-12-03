@@ -8,6 +8,7 @@ import {
   speedAtSourceMs,
 } from "../../lib/spring";
 import { cameraTimeMs } from "../../lib/cameraSync";
+import { monitorsInUse } from "../../lib/monitorTransition";
 import type { CameraSync, VideoProject } from "../../lib/types";
 import { effectiveWatermark } from "../../lib/watermark";
 import { drawVideoComposite, onBackdropImageReady } from "../composite";
@@ -54,12 +55,39 @@ function eachMonitor(
   videos: MonitorVideos,
   project: Pick<VideoProject, "monitor_tracks">,
   sourceMs: number,
-  fn: (v: HTMLVideoElement, trackMs: number) => void,
+  fn: (v: HTMLVideoElement, trackMs: number, name: string) => void,
 ) {
   const tracks = new Map(project.monitor_tracks?.map((t) => [t.name, t]));
   for (const [name, v] of Object.entries(videos)) {
-    if (v) fn(v, monitorTrackMs(sourceMs, tracks.get(name)));
+    if (v) fn(v, monitorTrackMs(sourceMs, tracks.get(name)), name);
   }
+}
+
+/** Plays and aligns the monitor videos the preview draws now or within MONITOR_PRESTART_MS. */
+function playMonitorsInUse(
+  videos: MonitorVideos,
+  project: VideoProject,
+  sourceMs: number,
+  slopMs: number,
+) {
+  const inUse = monitorsInUse(project, sourceMs);
+  eachMonitor(videos, project, sourceMs, (mv, trackMs, name) => {
+    if (!inUse.has(name)) {
+      if (!mv.paused) mv.pause();
+      return;
+    }
+    if (mv.readyState < 1) return;
+    alignMedia(mv, trackMs, slopMs);
+    if (mv.paused) playQuietly(mv);
+  });
+}
+
+/** Seeks only the monitor videos the preview draws at (or just after) `sourceMs`. */
+function seekMonitorsInUse(videos: MonitorVideos, project: VideoProject, sourceMs: number) {
+  const inUse = monitorsInUse(project, sourceMs);
+  eachMonitor(videos, project, sourceMs, (mv, trackMs, name) => {
+    if (inUse.has(name) && mv.readyState >= 1) mv.currentTime = trackMs / 1000;
+  });
 }
 
 function playQuietly(el: HTMLMediaElement) {
@@ -315,9 +343,7 @@ export function useVideoPlayer({
       playheadRef.current = clamped;
       const vid = videoRef.current;
       if (vid && vid.readyState >= 1) vid.currentTime = clamped / 1000;
-      eachMonitor(monitorVideosRef.current, projectRef.current, clamped, (mv, trackMs) => {
-        if (mv.readyState >= 1) mv.currentTime = trackMs / 1000;
-      });
+      seekMonitorsInUse(monitorVideosRef.current, projectRef.current, clamped);
       alignWebcam(webcamVideoRef.current, projectRef.current.camera_sync, clamped, 0.001);
       syncMixAudio(clamped, true);
       renderAt(clamped);
@@ -649,10 +675,7 @@ export function useVideoPlayer({
       syncMixAudio(at);
       playQuietly(mix);
     }
-    eachMonitor(monitors, projectRef.current, at, (mv, trackMs) => {
-      alignMedia(mv, trackMs, 120);
-      playQuietly(mv);
-    });
+    playMonitorsInUse(monitors, projectRef.current, at, 120);
   }, [playing, mixAudioSrc, applyMediaRate, syncMixAudio, playbackRate]);
 
   useEffect(() => {
@@ -688,9 +711,7 @@ export function useVideoPlayer({
       }
       playheadRef.current = next;
       syncMixAudio(next);
-      eachMonitor(monitorVideosRef.current, p, next, (mv, trackMs) => {
-        if (mv.readyState >= 1) alignMedia(mv, trackMs, 150);
-      });
+      playMonitorsInUse(monitorVideosRef.current, p, next, 150);
       followWebcam(
         webcamVideoRef.current,
         p.camera_sync,
