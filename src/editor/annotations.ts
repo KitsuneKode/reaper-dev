@@ -163,7 +163,6 @@ export interface DerivedLayers {
 
 const derivedCache = new WeakMap<object, DerivedLayers>();
 const artCache = new Map<string, HTMLCanvasElement>();
-let croppedCache: { key: string; src: object; canvas: HTMLCanvasElement } | null = null;
 
 export function croppedTransform(W: number, H: number, zoom: number, x: number, y: number) {
   const z = Math.max(1, Math.min(2.5, zoom || 1));
@@ -174,35 +173,6 @@ export function croppedTransform(W: number, H: number, zoom: number, x: number, 
     tx: W / 2 + cx * W * (z - 1),
     ty: H / 2 + cy * H * (z - 1),
   };
-}
-
-function croppedSourceCanvas(
-  src: CanvasImageSource & object,
-  W: number,
-  H: number,
-  zoom: number,
-  x: number,
-  y: number,
-): HTMLCanvasElement {
-  const key = `${W}x${H}:${zoom.toFixed(3)}:${x.toFixed(3)}:${y.toFixed(3)}`;
-  if (croppedCache && croppedCache.src === src && croppedCache.key === key) {
-    return croppedCache.canvas;
-  }
-  const c = document.createElement("canvas");
-  c.width = W;
-  c.height = H;
-  const cctx = c.getContext("2d");
-  if (cctx) {
-    cctx.imageSmoothingEnabled = true;
-    cctx.imageSmoothingQuality = "high";
-    const t = croppedTransform(W, H, zoom, x, y);
-    cctx.translate(t.tx, t.ty);
-    cctx.scale(t.zoom, t.zoom);
-    cctx.translate(-W / 2, -H / 2);
-    cctx.drawImage(src, 0, 0, W, H);
-  }
-  croppedCache = { key, src, canvas: c };
-  return c;
 }
 
 export function demoArtwork(W: number, H: number): HTMLCanvasElement {
@@ -421,24 +391,43 @@ export function renderShotComposite(
   const cropZoom = Math.max(1, Math.min(2.5, project.crop?.zoom ?? 1));
   const cropX = Math.max(-0.5, Math.min(0.5, project.crop?.x ?? 0));
   const cropY = Math.max(-0.5, Math.min(0.5, project.crop?.y ?? 0));
-  const effectiveSrc =
-    src && cropZoom > 1.001 ? croppedSourceCanvas(src, W, H, cropZoom, cropX, cropY) : src;
-  if (effectiveSrc) {
-    ctx.drawImage(effectiveSrc, 0, 0, W, H);
-  }
   const mode = opts.annotations ?? "all";
-  if (mode !== "none") {
-    let derived: DerivedLayers | null = null;
-    if (effectiveSrc && needsDerivedLayers(project.annotations)) {
-      try {
-        derived = derivedLayers(effectiveSrc, W, H);
-      } catch {
-        derived = null;
+
+  // Draw redactions in source-image space BEFORE crop so cropping/zooming never uncovers redacted pixels.
+  let sourceDerived: DerivedLayers | null = null;
+  if (mode !== "none" && src && needsDerivedLayers(project.annotations)) {
+    try {
+      sourceDerived = derivedLayers(src, W, H);
+    } catch {
+      sourceDerived = null;
+    }
+  }
+  if (cropZoom > 1.001) {
+    ctx.save();
+    const t = croppedTransform(W, H, cropZoom, cropX, cropY);
+    ctx.translate(t.tx, t.ty);
+    ctx.scale(t.zoom, t.zoom);
+    ctx.translate(-W / 2, -H / 2);
+    if (src) ctx.drawImage(src, 0, 0, W, H);
+    if (mode !== "none") {
+      for (const a of project.annotations) {
+        if (a.kind === "blur") drawAnnotation(ctx, a, W, H, sourceDerived);
       }
     }
-    for (const a of project.annotations) {
-      if (mode === "redactions" && a.kind !== "blur") continue;
-      drawAnnotation(ctx, a, W, H, derived);
+    ctx.restore();
+    if (mode === "all") {
+      for (const a of project.annotations) {
+        if (a.kind === "blur") continue;
+        drawAnnotation(ctx, a, W, H, null);
+      }
+    }
+  } else {
+    if (src) ctx.drawImage(src, 0, 0, W, H);
+    if (mode !== "none") {
+      for (const a of project.annotations) {
+        if (mode === "redactions" && a.kind !== "blur") continue;
+        drawAnnotation(ctx, a, W, H, sourceDerived);
+      }
     }
   }
   ctx.restore();

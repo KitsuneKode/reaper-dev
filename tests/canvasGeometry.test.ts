@@ -22,11 +22,15 @@ const frame = (over: Partial<FrameStyle> = {}): FrameStyle => ({
 });
 
 describe("resolveCanvasSize", () => {
-  test("standard aspects map to share-ready canvases", () => {
-    expect(resolveCanvasSize("16:9", 2560, 1600)).toEqual({ width: 1920, height: 1080 });
-    expect(resolveCanvasSize("1:1", 2560, 1600)).toEqual({ width: 1080, height: 1080 });
-    expect(resolveCanvasSize("4:5", 2560, 1600)).toEqual({ width: 1080, height: 1350 });
-    expect(resolveCanvasSize("9:16", 2560, 1600)).toEqual({ width: 1080, height: 1920 });
+  test("standard aspects preserve source resolution from 1080p to 4K", () => {
+    expect(resolveCanvasSize("16:9", 1920, 1080)).toEqual({ width: 1920, height: 1080 });
+    expect(resolveCanvasSize("1:1", 1920, 1080)).toEqual({ width: 1080, height: 1080 });
+    expect(resolveCanvasSize("4:5", 1920, 1080)).toEqual({ width: 1080, height: 1350 });
+    expect(resolveCanvasSize("9:16", 1920, 1080)).toEqual({ width: 1080, height: 1920 });
+    expect(resolveCanvasSize("21:9", 1920, 1080)).toEqual({ width: 2560, height: 1080 });
+    expect(resolveCanvasSize("4:3", 1920, 1080)).toEqual({ width: 1440, height: 1080 });
+    expect(resolveCanvasSize("16:9", 2560, 1440)).toEqual({ width: 2560, height: 1440 });
+    expect(resolveCanvasSize("9:16", 2560, 1440)).toEqual({ width: 1440, height: 2560 });
   });
 
   test("auto follows the source with even sides", () => {
@@ -35,7 +39,7 @@ describe("resolveCanvasSize", () => {
   });
 
   test("unknown or missing aspects fall back to auto", () => {
-    expect(resolveCanvasSize("4:3", 1440, 900)).toEqual({ width: 1440, height: 900 });
+    expect(resolveCanvasSize("3:2", 1440, 900)).toEqual({ width: 1440, height: 900 });
     expect(resolveCanvasSize(undefined, 1440, 900)).toEqual({ width: 1440, height: 900 });
     expect(resolveCanvasSize("constructor", 1440, 900)).toEqual({ width: 1440, height: 900 });
   });

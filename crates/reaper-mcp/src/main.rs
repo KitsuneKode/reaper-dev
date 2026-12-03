@@ -1,18 +1,22 @@
 use reaper_core::ai_cut::{
-    analyze_video_project, apply_agent_patch, AgentVideoPatch, AnalyzeOptions,
+    analyze_video_project, apply_agent_patch, transcribe_video_project, AgentVideoPatch,
+    AnalyzeOptions,
 };
 use reaper_core::export::{export_video, ExportOptions, ExportPreset};
 use reaper_core::project::{
-    list_projects_full, load_project, media_dir, new_id, projects_dir, save_project_cas,
-    write_file_durable, ReaperProject, VideoProject,
+    list_projects_full, load_project, load_project_telemetry, media_dir, new_id, projects_dir,
+    save_project_cas, validate_project_id, write_file_durable, ReaperProject, VideoProject,
 };
 use reaper_core::telemetry::{generate_auto_zooms, CursorSample, KeystrokeEvent, TelemetrySidecar};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RpcRequest {
@@ -72,10 +76,9 @@ pub fn scan_text_for_secrets(text: &str) -> Vec<SecretFinding> {
             }
             for &(pfx, kind) in prefixes {
                 if clean.starts_with(pfx) {
-                    let head: String = clean.chars().take(8).collect();
                     findings.push(SecretFinding {
                         kind: kind.into(),
-                        preview: format!("{head}…({} chars)", clean.len()),
+                        preview: format!("{pfx}***({} chars)", clean.len()),
                     });
                     break;
                 }
@@ -143,6 +146,7 @@ struct ContactSheetResult {
     findings: Vec<SecretFinding>,
     scan_error: Option<String>,
     safe_for_cloud_vision: bool,
+    sampled_frames: usize,
 }
 
 fn render_contact_sheet_and_scan(
@@ -153,13 +157,23 @@ fn render_contact_sheet_and_scan(
     let cols = cols.clamp(1, 6);
     let rows = rows.clamp(1, 4);
     let total = (cols * rows).max(1);
+    let safe_id = validate_project_id(&vp.id)?;
     let video_path = Path::new(&vp.video_path);
-    let out_path = media_dir().join(format!("{}.contact-sheet.png", vp.id));
+    let out_path = media_dir().join(format!("{safe_id}.contact-sheet.png"));
 
-    let tmp_dir =
-        std::env::temp_dir().join(format!("reaper-mcp-sheet-{}-{}", vp.id, std::process::id()));
-    let _ = fs::remove_dir_all(&tmp_dir);
-    fs::create_dir_all(&tmp_dir).map_err(|e| format!("failed to create temp dir: {e}"))?;
+    let tmp_dir = std::env::temp_dir().join(format!("reaper-mcp-sheet-{}", new_id("tmp")));
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&tmp_dir)
+        .map_err(|e| format!("failed to create temp dir: {e}"))?;
+    struct CleanupDir(PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = CleanupDir(tmp_dir.clone());
 
     let start_ms = vp.trim.start_ms.min(vp.duration_ms);
     let end_ms = vp
@@ -206,12 +220,12 @@ fn render_contact_sheet_and_scan(
     }
 
     if extracted.is_empty() {
-        let _ = fs::remove_dir_all(&tmp_dir);
         return Err(format!(
             "could not extract frames for {total}-frame contact sheet"
         ));
     }
 
+    let sampled_frames = extracted.len();
     let tile_filter = format!("scale=480:-2,tile={cols}x{rows}");
     let pattern = tmp_dir.join("frame_%02d.png");
     let st = Command::new("ffmpeg")
@@ -220,11 +234,7 @@ fn render_contact_sheet_and_scan(
         .args(["-frames:v", "1", "-vf", &tile_filter])
         .arg(&out_path)
         .status()
-        .map_err(|e| {
-            let _ = fs::remove_dir_all(&tmp_dir);
-            format!("ffmpeg contact sheet tile failed: {e}")
-        })?;
-    let _ = fs::remove_dir_all(&tmp_dir);
+        .map_err(|e| format!("ffmpeg contact sheet tile failed: {e}"))?;
 
     if !st.success() || !out_path.exists() {
         return Err(format!("could not render {total}-frame contact sheet"));
@@ -235,7 +245,323 @@ fn render_contact_sheet_and_scan(
         findings,
         scan_error,
         safe_for_cloud_vision: safe,
+        sampled_frames,
     })
+}
+
+fn bridge_port() -> u16 {
+    std::env::var("REAPER_BRIDGE_PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1421)
+}
+
+fn bridge_token() -> Option<String> {
+    if let Ok(tok) = std::env::var("REAPER_BRIDGE_TOKEN") {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let runtime = std::env::var("XDG_RUNTIME_DIR").ok()?;
+    let path = PathBuf::from(runtime).join("reaper/bridge.token");
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+enum BridgeCall {
+    Unavailable,
+    Ok(Value),
+    Err(String),
+}
+
+fn bridge_request(
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    if_match: Option<u64>,
+    timeout: Duration,
+) -> BridgeCall {
+    let Some(token) = bridge_token() else {
+        return BridgeCall::Unavailable;
+    };
+    let port = bridge_port();
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(350)) else {
+        return BridgeCall::Unavailable;
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let payload = body.map(|v| serde_json::to_string(v).unwrap_or_default());
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Reaper-Token: {token}\r\nConnection: close\r\n"
+    );
+    if let Some(rev) = if_match {
+        req.push_str(&format!("If-Match: \"{rev}\"\r\n"));
+    }
+    if let Some(ref b) = payload {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n\r\n{b}", b.len()));
+    } else {
+        req.push_str("\r\n");
+    }
+    if stream.write_all(req.as_bytes()).is_err() {
+        return BridgeCall::Unavailable;
+    }
+    let mut raw = String::new();
+    if stream.read_to_string(&mut raw).is_err() {
+        return BridgeCall::Err("bridge response timed out or failed".into());
+    }
+    let Some((head, resp_body)) = raw.split_once("\r\n\r\n") else {
+        return BridgeCall::Err("malformed bridge HTTP response".into());
+    };
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(500);
+    let is_chunked = head.lines().any(|l| {
+        l.to_ascii_lowercase().starts_with("transfer-encoding:")
+            && l.to_ascii_lowercase().contains("chunked")
+    });
+    let decoded_body = if is_chunked {
+        decode_chunked_body(resp_body)
+    } else {
+        resp_body.to_string()
+    };
+    let parsed: Value = serde_json::from_str(decoded_body.trim())
+        .unwrap_or_else(|_| json!({"raw": decoded_body.trim()}));
+    if (200..300).contains(&status) {
+        BridgeCall::Ok(parsed)
+    } else {
+        let msg = parsed["error"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("bridge returned HTTP {status}"));
+        BridgeCall::Err(msg)
+    }
+}
+
+fn decode_chunked_body(raw: &str) -> String {
+    let mut out = String::new();
+    let mut rest = raw;
+    while let Some((len_hex, after)) = rest.split_once("\r\n") {
+        let Ok(len) = usize::from_str_radix(len_hex.trim(), 16) else {
+            break;
+        };
+        if len == 0 || after.len() < len {
+            break;
+        }
+        out.push_str(&after[..len]);
+        rest = after[len..].strip_prefix("\r\n").unwrap_or(&after[len..]);
+    }
+    out
+}
+
+fn project_brief_json(vp: &VideoProject) -> Value {
+    let tel_samples = load_project_telemetry(&projects_dir(), &vp.id)
+        .ok()
+        .flatten()
+        .map(|t| {
+            (
+                t.samples.len(),
+                t.samples
+                    .iter()
+                    .filter(|s| s.clicked && s.button.as_deref() != Some("dwell"))
+                    .count(),
+                t.keystrokes.len(),
+            )
+        })
+        .unwrap_or((0, 0, 0));
+    json!({
+        "id": vp.id,
+        "revision": vp.revision,
+        "title": vp.title,
+        "created_at": vp.created_at,
+        "resolution": format!("{}x{}@{}fps", vp.width, vp.height, vp.fps),
+        "duration_ms": vp.duration_ms,
+        "trim": vp.trim,
+        "aspect": vp.frame.aspect,
+        "fit": vp.frame.fit,
+        "transition": vp.transition,
+        "zoom_count": vp.zooms.len(),
+        "chapter_count": vp.chapters.len(),
+        "caption_count": vp.captions.len(),
+        "show_captions": vp.show_captions,
+        "caption_preset": vp.caption_style.preset,
+        "audio_tracks": vp.audio_tracks,
+        "has_webcam": vp.webcam_path.is_some(),
+        "monitor_count": vp.monitor_tracks.len().max(1),
+        "telemetry": {
+            "samples": tel_samples.0,
+            "clicks": tel_samples.1,
+            "keystrokes": tel_samples.2,
+        }
+    })
+}
+
+fn resource_definitions() -> Value {
+    json!([
+        {
+            "uri": "reaper://projects",
+            "name": "Project Catalog",
+            "description": "Compact list of all Reaper video and screenshot projects.",
+            "mimeType": "application/json"
+        },
+        {
+            "uri": "reaper://capabilities",
+            "name": "Reaper Capabilities",
+            "description": "Bridge connectivity, export status, and recording status.",
+            "mimeType": "application/json"
+        }
+    ])
+}
+
+fn resource_template_definitions() -> Value {
+    json!([
+        {
+            "uriTemplate": "reaper://projects/{id}/brief",
+            "name": "Video Project Brief",
+            "description": "Compact token-efficient editorial brief for a Reaper video project.",
+            "mimeType": "application/json"
+        },
+        {
+            "uriTemplate": "reaper://projects/{id}/edl",
+            "name": "Video Project EDL",
+            "description": "Edit decision list (trim, cuts, speed ramps, zooms, chapters) for a project.",
+            "mimeType": "application/json"
+        }
+    ])
+}
+
+fn read_resource(uri: &str) -> Result<Value, String> {
+    let pdir = projects_dir();
+    if uri == "reaper://projects" {
+        let items: Vec<Value> = list_projects_full(&pdir)
+            .into_iter()
+            .map(|p| match p {
+                ReaperProject::Video(v) => project_brief_json(&v),
+                ReaperProject::Screenshot(s) => json!({
+                    "id": s.id,
+                    "kind": "screenshot",
+                    "revision": s.revision,
+                    "title": s.title,
+                    "resolution": format!("{}x{}", s.width, s.height),
+                }),
+            })
+            .collect();
+        return Ok(json!({
+            "contents": [{
+                "uri": uri,
+                "mimeType": "application/json",
+                "text": serde_json::to_string_pretty(&items).unwrap_or_default()
+            }]
+        }));
+    }
+    if uri == "reaper://capabilities" {
+        let status = match bridge_request("GET", "/api/status", None, None, Duration::from_secs(2))
+        {
+            BridgeCall::Ok(v) => json!({"bridge_connected": true, "recording_status": v}),
+            _ => json!({"bridge_connected": false}),
+        };
+        return Ok(json!({
+            "contents": [{
+                "uri": uri,
+                "mimeType": "application/json",
+                "text": serde_json::to_string_pretty(&status).unwrap_or_default()
+            }]
+        }));
+    }
+    if let Some(rest) = uri.strip_prefix("reaper://projects/") {
+        if let Some(id) = rest.strip_suffix("/brief") {
+            let ReaperProject::Video(vp) = load_project(&pdir, id).map_err(|e| e.to_string())?
+            else {
+                return Err("project is not a video project".into());
+            };
+            return Ok(json!({
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": serde_json::to_string_pretty(&project_brief_json(&vp)).unwrap_or_default()
+                }]
+            }));
+        }
+        if let Some(id) = rest.strip_suffix("/edl") {
+            let ReaperProject::Video(vp) = load_project(&pdir, id).map_err(|e| e.to_string())?
+            else {
+                return Err("project is not a video project".into());
+            };
+            let edl = json!({
+                "id": vp.id,
+                "revision": vp.revision,
+                "duration_ms": vp.duration_ms,
+                "trim": vp.trim,
+                "zooms": vp.zooms,
+                "chapters": vp.chapters,
+                "transition": vp.transition,
+            });
+            return Ok(json!({
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": serde_json::to_string_pretty(&edl).unwrap_or_default()
+                }]
+            }));
+        }
+    }
+    Err(format!("unknown resource URI: {uri}"))
+}
+
+fn prompt_definitions() -> Value {
+    json!([
+        {
+            "name": "polish-product-demo",
+            "description": "End-to-end launch-video polish: inspect brief, trim silences, generate click zooms, transcribe captions, check for secrets, and start export.",
+            "arguments": [
+                { "name": "project_id", "description": "Reaper video project ID", "required": true }
+            ]
+        },
+        {
+            "name": "cut-for-vertical-short",
+            "description": "Reframe a desktop demo into a 9:16 vertical short with smart cover-crop fill and bold kinetic captions.",
+            "arguments": [
+                { "name": "project_id", "description": "Reaper video project ID", "required": true }
+            ]
+        }
+    ])
+}
+
+fn get_prompt(name: &str, args: &Value) -> Result<Value, String> {
+    let pid = args["project_id"].as_str().unwrap_or("<project_id>");
+    match name {
+        "polish-product-demo" => Ok(json!({
+            "description": "Polish a product demo in Reaper",
+            "messages": [{
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": format!(
+                        "Polish Reaper project `{pid}`:\n1. Read resource `reaper://projects/{pid}/brief`.\n2. Run `reaper_analyze_silences` with `apply: true`.\n3. Run `reaper_auto_zoom` if click telemetry exists.\n4. Run `reaper_transcribe` to generate timed captions.\n5. Run `reaper_render_contact_sheet` to verify framing and check `safe_for_cloud_vision`.\n6. Start export via `reaper_export_video` (`preset: \"sharp\"`, `async: true`) and poll `reaper_export_status`."
+                    )
+                }
+            }]
+        })),
+        "cut-for-vertical-short" => Ok(json!({
+            "description": "Reframe a Reaper recording into a 9:16 vertical short",
+            "messages": [{
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": format!(
+                        "Convert Reaper project `{pid}` into a punchy 9:16 vertical short:\n1. Read `reaper://projects/{pid}/brief`.\n2. Patch `frame` with `aspect: \"9:16\"`, `fit: \"fill\"`, `padding: 0`, and `caption_style` with `preset: \"bold\"`, `position: \"center\"`.\n3. Run `reaper_analyze_silences` (`apply: true`) and `reaper_transcribe`.\n4. Inspect a midpoint frame via `reaper_render_frame`.\n5. Start export via `reaper_export_video` (`preset: \"share\"`, `async: true`)."
+                    )
+                }
+            }]
+        })),
+        _ => Err(format!("unknown prompt: {name}")),
+    }
 }
 
 fn tool_definitions() -> Value {
@@ -319,18 +645,70 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "reaper_export_video",
-            "description": "Export a Reaper video project with the compositor and Studio audio mix.",
+            "description": "Export a Reaper video project with the compositor and Studio audio mix. Set async:true to start in the background and poll via reaper_export_status.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "project_id": { "type": "string" },
                     "preset": { "type": "string", "enum": ["share", "sharp", "showcase", "gif"] },
                     "fps": { "type": "integer" },
+                    "max_height": { "type": "integer" },
                     "max_size_mb": { "type": "number", "exclusiveMinimum": 0 },
-                    "output_name": { "type": "string" }
+                    "output_name": { "type": "string" },
+                    "async": { "type": "boolean" },
+                    "expected_revision": { "type": "integer", "minimum": 0 }
                 },
                 "required": ["project_id"]
             }
+        },
+        {
+            "name": "reaper_transcribe",
+            "description": "Run local speech-to-text (voxtype / whisper-cli) on a video project and publish timed captions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "project_id": { "type": "string" } },
+                "required": ["project_id"]
+            }
+        },
+        {
+            "name": "reaper_auto_zoom",
+            "description": "Regenerate non-overlapping auto-zoom keyframes from recorded click telemetry.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string" },
+                    "scale": { "type": "number" },
+                    "expected_revision": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["project_id"]
+            }
+        },
+        {
+            "name": "reaper_render_frame",
+            "description": "Extract a single frame PNG at t_ms from a video project and run a local fail-closed OCR secret scan.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string" },
+                    "t_ms": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["project_id"]
+            }
+        },
+        {
+            "name": "reaper_export_status",
+            "description": "Read current background export progress, outcome, or output path from reaper-bridge.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "reaper_export_cancel",
+            "description": "Cancel an active export running on reaper-bridge.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "reaper_record_status",
+            "description": "Read live recording, pause, and replay buffer status from reaper-bridge.",
+            "inputSchema": { "type": "object", "properties": {} }
         }
     ])
 }
@@ -376,6 +754,19 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             let id = args["project_id"]
                 .as_str()
                 .ok_or_else(|| "project_id required".to_string())?;
+            let safe_id = validate_project_id(id)?;
+            let expected_rev = args.get("expected_revision").and_then(|v| v.as_u64());
+            match bridge_request(
+                "POST",
+                &format!("/api/projects/{safe_id}/patch"),
+                Some(&args["patch"]),
+                expected_rev,
+                Duration::from_secs(15),
+            ) {
+                BridgeCall::Ok(v) => return Ok(v),
+                BridgeCall::Err(e) => return Err(e),
+                BridgeCall::Unavailable => {}
+            }
             let patch: AgentVideoPatch =
                 serde_json::from_value(args["patch"].clone()).map_err(|e| e.to_string())?;
             let mut vp = load_video_for_edit(&pdir, id, args)?;
@@ -390,7 +781,20 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             let id = args["project_id"]
                 .as_str()
                 .ok_or_else(|| "project_id required".to_string())?;
+            let safe_id = validate_project_id(id)?;
             let apply = args["apply"].as_bool().unwrap_or(false);
+            let expected_rev = args.get("expected_revision").and_then(|v| v.as_u64());
+            match bridge_request(
+                "POST",
+                &format!("/api/projects/{safe_id}/analyze"),
+                Some(&json!({ "apply": apply })),
+                expected_rev,
+                Duration::from_secs(60),
+            ) {
+                BridgeCall::Ok(v) => return Ok(v),
+                BridgeCall::Err(e) => return Err(e),
+                BridgeCall::Unavailable => {}
+            }
             let mut vp = load_video_for_edit(&pdir, id, args)?;
             let rep = analyze_video_project(
                 &vp,
@@ -423,10 +827,119 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             let res = render_contact_sheet_and_scan(&vp, cols, rows)?;
             Ok(json!({
                 "contact_sheet_path": res.sheet_path.to_string_lossy(),
+                "sampled_frames": res.sampled_frames,
+                "scan_scope": "sampled_frames_only",
                 "secret_warnings": res.findings,
                 "scan_error": res.scan_error,
                 "safe_for_cloud_vision": res.safe_for_cloud_vision,
             }))
+        }
+        "reaper_render_frame" => {
+            let id = args["project_id"]
+                .as_str()
+                .ok_or_else(|| "project_id required".to_string())?;
+            let safe_id = validate_project_id(id)?;
+            let ReaperProject::Video(vp) = load_project(&pdir, id).map_err(|e| e.to_string())?
+            else {
+                return Err("project is not a video project".into());
+            };
+            let t_ms = args["t_ms"]
+                .as_u64()
+                .unwrap_or(vp.duration_ms / 2)
+                .min(vp.duration_ms);
+            let frame_path = match bridge_request(
+                "POST",
+                &format!("/api/projects/{safe_id}/render-frame"),
+                Some(&json!({ "t_ms": t_ms })),
+                None,
+                Duration::from_secs(20),
+            ) {
+                BridgeCall::Ok(v) => PathBuf::from(v["frame_path"].as_str().unwrap_or_default()),
+                BridgeCall::Err(e) => return Err(e),
+                BridgeCall::Unavailable => {
+                    let out = media_dir().join(format!("{safe_id}.frame-{t_ms}.png"));
+                    let ok = Command::new("ffmpeg")
+                        .args([
+                            "-y",
+                            "-loglevel",
+                            "error",
+                            "-ss",
+                            &format!("{:.3}", t_ms as f64 / 1000.0),
+                            "-i",
+                        ])
+                        .arg(&vp.video_path)
+                        .args(["-frames:v", "1"])
+                        .arg(&out)
+                        .status()
+                        .is_ok_and(|s| s.success());
+                    if !ok || !out.exists() {
+                        return Err("failed to extract frame".into());
+                    }
+                    out
+                }
+            };
+            let (findings, scan_error, safe) = scan_image_fail_closed("tesseract", &frame_path);
+            Ok(json!({
+                "frame_path": frame_path.to_string_lossy(),
+                "t_ms": t_ms,
+                "secret_warnings": findings,
+                "scan_error": scan_error,
+                "safe_for_cloud_vision": safe,
+            }))
+        }
+        "reaper_transcribe" => {
+            let id = args["project_id"]
+                .as_str()
+                .ok_or_else(|| "project_id required".to_string())?;
+            let safe_id = validate_project_id(id)?;
+            match bridge_request(
+                "POST",
+                &format!("/api/projects/{safe_id}/transcribe"),
+                Some(&json!({})),
+                None,
+                Duration::from_secs(180),
+            ) {
+                BridgeCall::Ok(v) => return Ok(v),
+                BridgeCall::Err(e) => return Err(e),
+                BridgeCall::Unavailable => {}
+            }
+            let mut vp = load_video_for_edit(&pdir, id, args)?;
+            let cues = transcribe_video_project(&vp)?;
+            if cues.is_empty() {
+                return Err("No speech was recognized".into());
+            }
+            vp.captions = cues.clone();
+            vp.show_captions = true;
+            let saved = save_video_edit(&pdir, vp)?;
+            Ok(json!({ "captions": cues, "revision": saved.revision() }))
+        }
+        "reaper_auto_zoom" => {
+            let id = args["project_id"]
+                .as_str()
+                .ok_or_else(|| "project_id required".to_string())?;
+            let safe_id = validate_project_id(id)?;
+            let scale = args["scale"].as_f64().unwrap_or(1.65).clamp(1.2, 4.0);
+            let expected_rev = args.get("expected_revision").and_then(|v| v.as_u64());
+            match bridge_request(
+                "POST",
+                &format!("/api/projects/{safe_id}/auto-zoom"),
+                Some(&json!({ "scale": scale })),
+                expected_rev,
+                Duration::from_secs(15),
+            ) {
+                BridgeCall::Ok(v) => return Ok(v),
+                BridgeCall::Err(e) => return Err(e),
+                BridgeCall::Unavailable => {}
+            }
+            let mut vp = load_video_for_edit(&pdir, id, args)?;
+            let samples = load_project_telemetry(&pdir, &vp.id)
+                .ok()
+                .flatten()
+                .map(|t| t.samples)
+                .unwrap_or_default();
+            vp.zooms = generate_auto_zooms(&samples, vp.duration_ms, scale);
+            let saved = save_video_edit(&pdir, vp)?;
+            serde_json::to_value(saved).map_err(|e| e.to_string())
         }
         "reaper_scan_secrets" => {
             let raw_path = args["image_path"]
@@ -450,6 +963,19 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             let id = args["project_id"]
                 .as_str()
                 .ok_or_else(|| "project_id required".to_string())?;
+            let safe_id = validate_project_id(id)?;
+            let expected_rev = args.get("expected_revision").and_then(|v| v.as_u64());
+            match bridge_request(
+                "POST",
+                &format!("/api/projects/{safe_id}/demo-script"),
+                Some(args),
+                expected_rev,
+                Duration::from_secs(15),
+            ) {
+                BridgeCall::Ok(v) => return Ok(v),
+                BridgeCall::Err(e) => return Err(e),
+                BridgeCall::Unavailable => {}
+            }
             let mut samples: Vec<CursorSample> =
                 serde_json::from_value(args["samples"].clone()).map_err(|e| e.to_string())?;
             let mut keystrokes: Vec<KeystrokeEvent> = if args["keystrokes"].is_array() {
@@ -502,7 +1028,8 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             let id = args["project_id"]
                 .as_str()
                 .ok_or_else(|| "project_id required".to_string())?;
-            let preset = match args["preset"].as_str().unwrap_or("share") {
+            let preset_str = args["preset"].as_str().unwrap_or("share");
+            let preset = match preset_str {
                 "share" => ExportPreset::Share,
                 "sharp" => ExportPreset::Sharp,
                 "showcase" => ExportPreset::Showcase,
@@ -514,6 +1041,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 return Err("project is not a video project".into());
             };
             let fps = args["fps"].as_u64().map(|v| v as u32).unwrap_or(vp.fps);
+            let max_height = args["max_height"].as_u64().map(|v| v as u32);
             let output_name = args["output_name"].as_str().map(str::to_string);
             let max_size_mb = args
                 .get("max_size_mb")
@@ -523,17 +1051,81 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                         .ok_or_else(|| "max_size_mb must be a number".to_string())
                 })
                 .transpose()?;
+            let expected_revision = args.get("expected_revision").and_then(|v| v.as_u64());
+            let async_mode = args["async"].as_bool().unwrap_or(false);
+            let payload = json!({
+                "project_id": vp.id,
+                "expected_revision": expected_revision,
+                "options": {
+                    "preset": preset_str,
+                    "fps": fps,
+                    "max_height": max_height,
+                    "max_size_mb": max_size_mb,
+                    "output_name": output_name,
+                }
+            });
+            let endpoint = if async_mode {
+                "/api/export/video/start"
+            } else {
+                "/api/export/video"
+            };
+            let timeout = if async_mode {
+                Duration::from_secs(10)
+            } else {
+                Duration::from_secs(600)
+            };
+            match bridge_request("POST", endpoint, Some(&payload), None, timeout) {
+                BridgeCall::Ok(v) => return Ok(v),
+                BridgeCall::Err(e) => return Err(e),
+                BridgeCall::Unavailable if async_mode => {
+                    return Err("reaper-bridge is not running (required for async export)".into());
+                }
+                BridgeCall::Unavailable => {}
+            }
             let res = export_video(
                 &vp,
                 &ExportOptions {
                     preset,
                     fps,
-                    max_height: None,
+                    max_height,
                     max_size_mb,
                     output_name,
                 },
             )?;
             serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+        "reaper_export_status" => {
+            match bridge_request(
+                "GET",
+                "/api/export/status",
+                None,
+                None,
+                Duration::from_secs(5),
+            ) {
+                BridgeCall::Ok(v) => Ok(v),
+                BridgeCall::Err(e) => Err(e),
+                BridgeCall::Unavailable => Err("reaper-bridge is not running".into()),
+            }
+        }
+        "reaper_export_cancel" => {
+            match bridge_request(
+                "POST",
+                "/api/export/cancel",
+                Some(&json!({})),
+                None,
+                Duration::from_secs(5),
+            ) {
+                BridgeCall::Ok(v) => Ok(v),
+                BridgeCall::Err(e) => Err(e),
+                BridgeCall::Unavailable => Err("reaper-bridge is not running".into()),
+            }
+        }
+        "reaper_record_status" => {
+            match bridge_request("GET", "/api/status", None, None, Duration::from_secs(5)) {
+                BridgeCall::Ok(v) => Ok(v),
+                BridgeCall::Err(e) => Err(e),
+                BridgeCall::Unavailable => Err("reaper-bridge is not running".into()),
+            }
         }
         _ => Err(format!("unknown tool: {name}")),
     }
@@ -544,7 +1136,11 @@ fn handle_rpc(req: &RpcRequest) -> Option<Value> {
     let result = match req.method.as_str() {
         "initialize" => Ok(json!({
             "protocolVersion": "2025-03-26",
-            "capabilities": { "tools": {} },
+            "capabilities": {
+                "tools": {},
+                "resources": {},
+                "prompts": {}
+            },
             "serverInfo": {
                 "name": "reaper-mcp",
                 "version": env!("CARGO_PKG_VERSION"),
@@ -552,6 +1148,20 @@ fn handle_rpc(req: &RpcRequest) -> Option<Value> {
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+        "resources/list" => Ok(json!({ "resources": resource_definitions() })),
+        "resources/templates/list" => {
+            Ok(json!({ "resourceTemplates": resource_template_definitions() }))
+        }
+        "resources/read" => {
+            let uri = req.params["uri"].as_str().unwrap_or("");
+            read_resource(uri).map_err(|msg| (-32602, msg))
+        }
+        "prompts/list" => Ok(json!({ "prompts": prompt_definitions() })),
+        "prompts/get" => {
+            let name = req.params["name"].as_str().unwrap_or("");
+            let args = &req.params["arguments"];
+            get_prompt(name, args).map_err(|msg| (-32602, msg))
+        }
         "tools/call" => {
             let name = req.params["name"].as_str().unwrap_or("");
             let args = &req.params["arguments"];
@@ -625,6 +1235,7 @@ mod tests {
         let findings = scan_text_for_secrets(sample);
         assert_eq!(findings.len(), 5);
         assert_eq!(findings[0].kind, "openai_or_stripe_key");
+        assert!(!findings[0].preview.contains("proj"));
         assert_eq!(findings[1].kind, "github_pat");
         assert_eq!(findings[2].kind, "gitlab_pat");
         assert_eq!(findings[3].kind, "huggingface_token");
@@ -672,7 +1283,7 @@ mod tests {
         })
         .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 14);
         let export = tools
             .iter()
             .find(|tool| tool["name"] == "reaper_export_video")
@@ -681,5 +1292,26 @@ mod tests {
             export["inputSchema"]["properties"]["max_size_mb"]["type"],
             "number"
         );
+
+        let resources = handle_rpc(&RpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(3)),
+            method: "resources/list".into(),
+            params: json!({}),
+        })
+        .unwrap();
+        assert!(!resources["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        let prompts = handle_rpc(&RpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(4)),
+            method: "prompts/list".into(),
+            params: json!({}),
+        })
+        .unwrap();
+        assert_eq!(prompts["result"]["prompts"].as_array().unwrap().len(), 2);
     }
 }

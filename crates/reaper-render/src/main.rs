@@ -8,8 +8,8 @@ use reaper_core::project::{
 };
 use reaper_render::{
     active_caption, active_keystroke, browser_bar_height, parse_hex_rgb, per_output_frame,
-    BackdropKind, FrameRenderParams, GpuCompositor, OutputBitDepth, RgbaFrame, WebcamFrame,
-    BROWSER_BAR_RATIO,
+    BackdropKind, FrameRenderParams, GpuCompositor, GpuMaskSpec, OutputBitDepth, RgbaFrame,
+    WebcamFrame, BROWSER_BAR_RATIO,
 };
 use reaper_scene::{
     cursor_shape_id, evaluate_frame, evaluate_transition, CameraPath, CursorTrack,
@@ -73,10 +73,14 @@ fn frame_size(width: u32, height: u32, max_height: Option<u32>) -> (u32, u32) {
 fn output_geometry(
     (source_w, source_h): (u32, u32),
     aspect: &str,
+    fit: &str,
     pad: u32,
     browser_bar: bool,
 ) -> ((u32, u32), [f32; 2]) {
-    if !matches!(aspect.trim(), "16:9" | "1:1" | "4:5" | "9:16") {
+    if !matches!(
+        aspect.trim(),
+        "16:9" | "21:9" | "4:3" | "1:1" | "4:5" | "9:16"
+    ) {
         let bar = if browser_bar {
             browser_bar_height(source_w as f32) as u32
         } else {
@@ -89,8 +93,20 @@ fn output_geometry(
         );
     }
     let (width, height) = resolve_canvas_dims(source_w, source_h, Some(aspect), pad);
-    let available_w = (width - pad * 2) as f32;
-    let available_h = (height - pad * 2) as f32;
+    let available_w = (width.saturating_sub(pad * 2)).max(2) as f32;
+    let available_h = (height.saturating_sub(pad * 2)).max(2) as f32;
+    let even_px = |n: f32| ((n / 2.0).floor() * 2.0).max(2.0);
+    if fit.eq_ignore_ascii_case("fill") {
+        let bar = if browser_bar {
+            browser_bar_height(available_w)
+        } else {
+            0.0
+        };
+        return (
+            (width, height),
+            [even_px(available_w), even_px((available_h - bar).max(2.0))],
+        );
+    }
     let bar = if browser_bar {
         source_w as f32 * BROWSER_BAR_RATIO
     } else {
@@ -146,6 +162,8 @@ impl DecoderTiming {
 struct SegmentDecoder {
     process: Child,
     output: BufReader<ChildStdout>,
+    ten_bit: bool,
+    scratch_16bit: Vec<u8>,
 }
 
 impl SegmentDecoder {
@@ -155,6 +173,7 @@ impl SegmentDecoder {
         source_fps: f64,
         frames: u64,
         size: Option<(u32, u32)>,
+        ten_bit: bool,
     ) -> Result<Self> {
         // Let the fps filter see the preceding keyframe so a low-rate webcam still
         // shows the frame held at the cut. Both streams sample the same source clock.
@@ -168,7 +187,9 @@ impl SegmentDecoder {
             "tpad=stop_mode=clone:stop=-1,fps={source_fps:.9}:start_time=0:round=up"
         ));
         if let Some((w, h)) = size {
-            filter.push_str(&format!(",scale={w}:{h}:flags=lanczos"));
+            filter.push_str(&format!(
+                ",scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black"
+            ));
         }
         let mut cmd = if Path::new("/usr/bin/setpriv").is_file() {
             let mut c = Command::new("/usr/bin/setpriv");
@@ -177,6 +198,7 @@ impl SegmentDecoder {
         } else {
             Command::new("ffmpeg")
         };
+        let pix_fmt = if ten_bit { "rgba64be" } else { "rgba" };
         let mut process = cmd
             .args([
                 "-loglevel",
@@ -201,7 +223,7 @@ impl SegmentDecoder {
                 "-threads:v",
                 "0",
                 "-pix_fmt",
-                "rgba",
+                pix_fmt,
                 "-f",
                 "image2pipe",
                 "pipe:1",
@@ -214,7 +236,12 @@ impl SegmentDecoder {
         let stdout = process.stdout.take().context("missing decoder output")?;
         let _ = rustix::pipe::fcntl_setpipe_size(&stdout, 1024 * 1024);
         let output = BufReader::with_capacity(4 * 1024 * 1024, stdout);
-        Ok(Self { process, output })
+        Ok(Self {
+            process,
+            output,
+            ten_bit,
+            scratch_16bit: Vec::new(),
+        })
     }
 
     fn read_frame(&mut self, frame: &mut DecodedFrame) -> Result<bool> {
@@ -228,7 +255,7 @@ impl SegmentDecoder {
             return Ok(false);
         }
         ensure!(line.trim_end() == "P7", "invalid decoder image header");
-        let (mut width, mut height, mut depth) = (0u32, 0u32, 0u32);
+        let (mut width, mut height, mut depth, mut maxval) = (0u32, 0u32, 0u32, 255u32);
         loop {
             line.clear();
             ensure!(
@@ -244,6 +271,7 @@ impl SegmentDecoder {
                     "WIDTH" => width = value.parse()?,
                     "HEIGHT" => height = value.parse()?,
                     "DEPTH" => depth = value.parse()?,
+                    "MAXVAL" => maxval = value.parse()?,
                     _ => (),
                 }
             }
@@ -252,13 +280,39 @@ impl SegmentDecoder {
             depth == 4 && width > 0 && height > 0,
             "invalid RGBA frame dimensions"
         );
-        let bytes = usize::try_from(u64::from(width) * u64::from(height))?
+        let pixel_count = usize::try_from(u64::from(width) * u64::from(height))?;
+        let bytes = pixel_count
             .checked_mul(4)
             .context("oversized decoder frame")?;
-        frame.pixels.resize(bytes, 0);
-        self.output
-            .read_exact(&mut frame.pixels)
-            .context("incomplete decoded RGBA frame")?;
+        if self.ten_bit && maxval > 255 {
+            let raw_bytes = pixel_count
+                .checked_mul(8)
+                .context("oversized 16-bit decoder frame")?;
+            self.scratch_16bit.resize(raw_bytes, 0);
+            self.output
+                .read_exact(&mut self.scratch_16bit)
+                .context("incomplete decoded RGBA64 frame")?;
+            frame.pixels.resize(bytes, 0);
+            for (src, dst) in self
+                .scratch_16bit
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(frame.pixels.as_chunks_mut::<4>().0.iter_mut())
+            {
+                let r10 = u32::from(u16::from_be_bytes([src[0], src[1]]) >> 6);
+                let g10 = u32::from(u16::from_be_bytes([src[2], src[3]]) >> 6);
+                let b10 = u32::from(u16::from_be_bytes([src[4], src[5]]) >> 6);
+                let a2 = u32::from(u16::from_be_bytes([src[6], src[7]]) >> 14);
+                let packed = r10 | (g10 << 10) | (b10 << 20) | (a2 << 30);
+                dst.copy_from_slice(&packed.to_le_bytes());
+            }
+        } else {
+            frame.pixels.resize(bytes, 0);
+            self.output
+                .read_exact(&mut frame.pixels)
+                .context("incomplete decoded RGBA frame")?;
+        }
         frame.width = width;
         frame.height = height;
         Ok(true)
@@ -311,10 +365,12 @@ fn evaluate_monitor_state(
             let eased = (1.0 - (1.0 - linear).powi(3)) as f32;
             let from_t = &tracks[from_idx];
             let to_t = &tracks[to_idx];
-            let vx = (to_t.x as f32 + to_t.width as f32 * 0.5)
-                - (from_t.x as f32 + from_t.width as f32 * 0.5);
-            let vy = (to_t.y as f32 + to_t.height as f32 * 0.5)
-                - (from_t.y as f32 + from_t.height as f32 * 0.5);
+            let from_w = from_t.logical_width.unwrap_or(from_t.width) as f32;
+            let from_h = from_t.logical_height.unwrap_or(from_t.height) as f32;
+            let to_w = to_t.logical_width.unwrap_or(to_t.width) as f32;
+            let to_h = to_t.logical_height.unwrap_or(to_t.height) as f32;
+            let vx = (to_t.x as f32 + to_w * 0.5) - (from_t.x as f32 + from_w * 0.5);
+            let vy = (to_t.y as f32 + to_h * 0.5) - (from_t.y as f32 + from_h * 0.5);
             let mag = (vx * vx + vy * vy).sqrt();
             let (dx, dy) = if mag > 1.0 {
                 (vx / mag, vy / mag)
@@ -413,13 +469,22 @@ fn emit_progress(frame: u64, total_frames: u64, started: Instant, stage: &str, o
     }
 }
 
-fn load_backdrop_rgba(path: &Path, out_w: u32, out_h: u32) -> Option<DecodedFrame> {
+fn load_backdrop_rgba(
+    path: &Path,
+    out_w: u32,
+    out_h: u32,
+    blur_strength: f32,
+) -> Option<DecodedFrame> {
     if !path.is_file() {
         return None;
     }
-    let scale_filter = format!(
+    let mut scale_filter = format!(
         "scale={out_w}:{out_h}:force_original_aspect_ratio=increase:flags=lanczos,crop={out_w}:{out_h}"
     );
+    if blur_strength > 0.01 {
+        let sigma = (blur_strength.clamp(0.0, 1.0) * 18.0).max(0.5);
+        scale_filter.push_str(&format!(",gblur=sigma={sigma:.2}"));
+    }
     let mut cmd = if Path::new("/usr/bin/setpriv").is_file() {
         let mut c = Command::new("/usr/bin/setpriv");
         c.args(["--pdeathsig=TERM", "--", "ffmpeg"]);
@@ -467,9 +532,15 @@ fn render_video_gpu(
     let fps = fps.clamp(24, 120);
     let pad = (proj.frame.padding.round().clamp(0.0, 180.0) as u32) & !1;
     let (src_w, src_h) = frame_size(proj.width, proj.height, max_height);
+    let cover_fill = proj.frame.fit.eq_ignore_ascii_case("fill")
+        && matches!(
+            proj.frame.aspect.trim(),
+            "16:9" | "21:9" | "4:3" | "1:1" | "4:5" | "9:16"
+        );
     let ((out_w, out_h), content_size) = output_geometry(
         (src_w, src_h),
         &proj.frame.aspect,
+        &proj.frame.fit,
         pad,
         proj.frame.browser_bar,
     );
@@ -497,6 +568,8 @@ fn render_video_gpu(
             target_y: z.target_y,
             scale: z.scale,
             easing: format!("{:?}", z.easing).to_lowercase(),
+            follow_cursor: z.follow_cursor,
+            instant: z.instant,
         })
         .collect();
     let camera_path = CameraPath::new(&zooms);
@@ -520,6 +593,7 @@ fn render_video_gpu(
                     y: s.y,
                     clicked: s.clicked && s.button.as_deref() != Some("dwell"),
                     shape: s.shape.clone(),
+                    monitor: s.monitor.clone(),
                 })
                 .collect()
         })
@@ -599,12 +673,19 @@ fn render_video_gpu(
     )?;
     let _ = encoder.is_high_bit_depth();
 
-    // Load custom image/wallpaper backdrop once onto the GPU if configured.
+    // Load custom image/wallpaper backdrop once onto the GPU (pre-blurred once if configured).
     let backdrop_kind = BackdropKind::parse(&proj.backdrop.kind);
+    let mut backdrop_preblurred = false;
     if backdrop_kind == BackdropKind::Image {
         if let Some(bg_path) = proj.backdrop.image_path.as_deref() {
-            if let Some(bg_frame) = load_backdrop_rgba(Path::new(bg_path), out_w, out_h) {
+            if let Some(bg_frame) = load_backdrop_rgba(
+                Path::new(bg_path),
+                out_w,
+                out_h,
+                proj.backdrop.image_blur as f32,
+            ) {
                 comp.set_backdrop_image(bg_frame.image())?;
+                backdrop_preblurred = true;
             }
         }
     }
@@ -665,6 +746,7 @@ fn render_video_gpu(
         let local_out_ms =
             |index: u64| (index as f64 * 1000.0 / f64::from(fps) - seg_out_start_ms).max(0.0);
         let first_ms = start as f64 + local_out_ms(out_frame_idx) * seg_speed;
+        let decode_10bit = use_10bit && !multi_monitor;
         let mut video = if multi_monitor {
             None
         } else {
@@ -674,6 +756,7 @@ fn render_video_gpu(
                 source_fps,
                 count,
                 Some((src_w, src_h)),
+                decode_10bit,
             )?)
         };
         let mut monitor_decoders: Vec<SegmentDecoder> = if multi_monitor {
@@ -685,6 +768,7 @@ fn render_video_gpu(
                     source_fps,
                     count,
                     Some((src_w, src_h)),
+                    false,
                 )?);
             }
             decs
@@ -695,10 +779,11 @@ fn render_video_gpu(
             .map(|path| {
                 SegmentDecoder::open(
                     path,
-                    DecoderTiming::new(first_ms, None),
+                    DecoderTiming::new(first_ms, proj.webcam_offset_ms),
                     source_fps,
                     count,
                     None,
+                    false,
                 )
             })
             .transpose()?;
@@ -736,26 +821,58 @@ fn render_video_gpu(
                 local_out_ms(out_frame_idx),
             );
             let tr_fx = evaluate_transition(&edl, ev.source_t_ms, &proj.transition);
+            let (focus_x, focus_y, focus_vx, focus_vy) =
+                if cover_fill && ev.scale <= 1.001 && !cursor.is_empty() {
+                    (ev.cursor_x, ev.cursor_y, ev.cursor_vel_x, ev.cursor_vel_y)
+                } else {
+                    (ev.center_x, ev.center_y, ev.vel_x, ev.vel_y)
+                };
+            let active_masks: Vec<GpuMaskSpec> = proj
+                .masks
+                .iter()
+                .filter(|m| {
+                    ev.source_t_ms >= m.start_ms as f64 && ev.source_t_ms <= m.end_ms as f64
+                })
+                .take(8)
+                .map(|m| GpuMaskSpec {
+                    x: m.x as f32,
+                    y: m.y as f32,
+                    w: m.w as f32,
+                    h: m.h as f32,
+                    kind: if m.kind == "highlight" { 1 } else { 0 },
+                    style: match m.style.as_str() {
+                        "pixelate" => 1,
+                        "solid" => 2,
+                        _ => 0,
+                    },
+                    opacity: m.opacity as f32,
+                })
+                .collect();
             let params = FrameRenderParams {
                 padding: pad as f32,
                 content_size: Some(content_size),
+                cover_fill,
                 browser_bar: proj.frame.browser_bar,
                 radius: proj.frame.radius as f32,
                 shadow: proj.frame.shadow as f32,
                 frame_tilt: proj.frame.tilt as f32,
                 backdrop_kind,
                 backdrop_image: None,
-                backdrop_blur: proj.backdrop.image_blur as f32,
+                backdrop_blur: if backdrop_preblurred {
+                    0.0
+                } else {
+                    proj.backdrop.image_blur as f32
+                },
                 halftone: proj.backdrop.halftone,
                 grad_angle_deg: proj.backdrop.angle as f32,
                 color_a,
                 color_b,
                 color_c,
                 scale: (ev.scale * tr_fx.zoom_boost) as f32,
-                center_x: ev.center_x as f32,
-                center_y: ev.center_y as f32,
-                vel_x_uv: per_output_frame(ev.vel_x, seg_speed, fps),
-                vel_y_uv: per_output_frame(ev.vel_y, seg_speed, fps),
+                center_x: focus_x as f32,
+                center_y: focus_y as f32,
+                vel_x_uv: per_output_frame(focus_vx, seg_speed, fps),
+                vel_y_uv: per_output_frame(focus_vy, seg_speed, fps),
                 vel_scale: per_output_frame(ev.vel_scale, seg_speed, fps),
                 cursor_x: ev.cursor_x as f32,
                 cursor_y: ev.cursor_y as f32,
@@ -781,6 +898,7 @@ fn render_video_gpu(
                 hud: active_keystroke(keys, ev.source_t_ms),
                 caption: active_caption(captions, ev.source_t_ms),
                 caption_style: Some(&proj.caption_style),
+                masks: &active_masks,
             };
             let (frame_pixels, frame_w, frame_h): (&[u8], u32, u32) = if multi_monitor {
                 match evaluate_monitor_state(
@@ -818,7 +936,11 @@ fn render_video_gpu(
             } else {
                 (&screen.pixels, screen.width, screen.height)
             };
-            comp.submit_frame_rgba(frame_pixels, frame_w, frame_h, &params)?;
+            if decode_10bit {
+                comp.submit_frame_rgb10a2(frame_pixels, frame_w, frame_h, &params)?;
+            } else {
+                comp.submit_frame_rgba(frame_pixels, frame_w, frame_h, &params)?;
+            }
             if out_frame_idx > 0 {
                 let index = out_frame_idx - 1;
                 let sent = comp.read_frame_rgba(encoder.input()?).with_context(|| {
@@ -912,19 +1034,23 @@ mod tests {
 
     #[test]
     fn fixed_canvas_sizes_fit_the_padded_video_and_chrome() {
-        for (aspect, size) in [
-            ("16:9", (1920, 1080)),
-            ("1:1", (1080, 1080)),
-            ("4:5", (1080, 1350)),
-            ("9:16", (1080, 1920)),
+        for (aspect, size_1080, size_1440) in [
+            ("16:9", (1920, 1080), (2560, 1440)),
+            ("1:1", (1080, 1080), (1440, 1440)),
+            ("4:5", (1080, 1350), (1440, 1800)),
+            ("9:16", (1080, 1920), (1440, 2560)),
         ] {
-            for source in [(2560, 1440), (1080, 1920)] {
-                let (canvas, [w, h]) = output_geometry(source, aspect, 48, true);
-                assert_eq!(canvas, size, "{aspect}");
+            for (source, expected) in [((1920, 1080), size_1080), ((2560, 1440), size_1440)] {
+                let (canvas, [w, h]) = output_geometry(source, aspect, "fit", 48, true);
+                assert_eq!(canvas, expected, "{aspect} {source:?}");
                 assert!(w <= canvas.0 as f32 - 96.0);
                 assert!(h + browser_bar_height(w) <= canvas.1 as f32 - 96.0);
                 assert!((w / h - source.0 as f32 / source.1 as f32).abs() < 0.01);
             }
+            let (canvas_fill, [fw, fh]) = output_geometry((2560, 1440), aspect, "fill", 48, false);
+            assert_eq!(canvas_fill, size_1440);
+            assert_eq!(fw, (size_1440.0 - 96) as f32);
+            assert_eq!(fh, (size_1440.1 - 96) as f32);
         }
     }
 
@@ -932,11 +1058,11 @@ mod tests {
     fn source_canvas_adds_padding_and_rounds_browser_chrome_to_even_output() {
         let source = frame_size(1919, 1081, None);
         assert_eq!(
-            output_geometry(source, "auto", 36, false),
+            output_geometry(source, "auto", "fit", 36, false),
             ((1990, 1152), [1918.0, 1080.0])
         );
         assert_eq!(
-            output_geometry((1280, 720), "source", 36, true),
+            output_geometry((1280, 720), "source", "fit", 36, true),
             ((1352, 826), [1280.0, 720.0])
         );
     }
@@ -1007,6 +1133,7 @@ mod tests {
                 10.0,
                 count,
                 None,
+                false,
             )?;
             let mut frame = DecodedFrame::default();
             (0..count)
@@ -1042,6 +1169,8 @@ mod tests {
                 y: 0,
                 width: 2560,
                 height: 1440,
+                logical_width: Some(2560),
+                logical_height: Some(1440),
                 video_path: "/tmp/a.mp4".into(),
                 proxy_path: None,
                 first_frame_offset_ms: None,
@@ -1052,6 +1181,8 @@ mod tests {
                 y: 0,
                 width: 2560,
                 height: 1440,
+                logical_width: Some(2560),
+                logical_height: Some(1440),
                 video_path: "/tmp/b.mp4".into(),
                 proxy_path: None,
                 first_frame_offset_ms: None,

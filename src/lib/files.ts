@@ -2,7 +2,7 @@ import type { RevealFolder } from "./bridge";
 import { isSampleProject } from "./presets";
 import type { ReaperProject } from "./types";
 
-export type LibrarySpace = "video" | "screenshot";
+export type LibrarySpace = "video" | "screenshot" | "exports";
 
 export const LIBRARY_FOLDERS: Record<
   LibrarySpace,
@@ -13,6 +13,11 @@ export const LIBRARY_FOLDERS: Record<
     path: "~/Pictures/Screenshots",
     title: "Screenshots save to ~/Pictures/Screenshots",
     folder: "screenshots",
+  },
+  exports: {
+    path: "~/Videos/Reaper",
+    title: "Exported videos and files in ~/Videos/Reaper",
+    folder: "exports",
   },
 };
 
@@ -50,7 +55,7 @@ export function folderRevealTarget(
   lastExportPath: string | null,
 ): FolderTarget {
   const { folder } = LIBRARY_FOLDERS[space];
-  if (space === "video")
+  if (space === "video" || space === "exports")
     return { folder, path: isAbsolutePath(lastExportPath) ? lastExportPath : null };
   return { folder, path: latestPicturePath(projects) };
 }

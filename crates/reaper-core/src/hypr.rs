@@ -45,6 +45,8 @@ pub struct HyprMonitor {
     #[serde(rename = "refreshRate")]
     pub refresh_rate: f64,
     pub focused: bool,
+    #[serde(default, rename = "hardwareCursorsInUse")]
+    pub hardware_cursors_in_use: Option<bool>,
 }
 
 impl HyprMonitor {
@@ -262,6 +264,7 @@ mod tests {
             transform: 0,
             refresh_rate: 165.0,
             focused: true,
+            hardware_cursors_in_use: None,
         };
         let r = edp.logical_rect();
         assert_eq!(
@@ -284,6 +287,7 @@ mod tests {
             transform: 1,
             refresh_rate: 60.0,
             focused: false,
+            hardware_cursors_in_use: None,
         };
         let pr = portrait.logical_rect();
         assert_eq!(

@@ -11,6 +11,7 @@ export interface SaveOptions {
 export interface SaveQueueDeps<P extends Revisioned> {
   save: (project: P, opts: SaveOptions) => Promise<{ revision?: number }>;
   onSaved?: (id: string, revision: number | undefined, project: P) => void;
+  onError?: (id: string, err: unknown) => void;
   debounceMs?: number;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
@@ -99,7 +100,7 @@ export function createSaveQueue<P extends Revisioned>(deps: SaveQueueDeps<P>): S
         project.id,
         setTimer(() => {
           timers.delete(project.id);
-          void flush(project.id).catch(() => undefined);
+          void flush(project.id).catch((err) => deps.onError?.(project.id, err));
         }, debounceMs),
       );
     },

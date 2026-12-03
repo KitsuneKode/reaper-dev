@@ -9,7 +9,7 @@ import {
 import { errorText } from "../../lib/dom";
 import { DEMO_SILENCES } from "../../lib/presets";
 import { buildSubtitles, type SubtitleFormat, subtitleEntries } from "../../lib/subtitles";
-import { DEFAULT_AUDIO_MIX, type VideoProject } from "../../lib/types";
+import { type AudioLoudnessMetrics, DEFAULT_AUDIO_MIX, type VideoProject } from "../../lib/types";
 import type { EditorNote } from "./ExportControls";
 import { uniqueCuts } from "./projectEdits";
 
@@ -47,6 +47,7 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
   const [mixing, setMixing] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [backdropBusy, setBackdropBusy] = useState<"wallpaper" | "image" | null>(null);
+  const [loudness, setLoudness] = useState<AudioLoudnessMetrics | null>(null);
 
   const applyWallpaper = useCallback(async () => {
     setBackdropBusy("wallpaper");
@@ -135,6 +136,11 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
     setMixing(true);
     try {
       const res = await renderAudioMixRemote(p.id, p.audio_mix ?? DEFAULT_AUDIO_MIX);
+      if (res.loudness) {
+        setLoudness(res.loudness);
+      } else if (typeof res.lufs === "number") {
+        setLoudness({ integrated_lufs: res.lufs, true_peak_dbtp: -1.0 });
+      }
       updateProject({
         preview_audio_path: res.preview_audio_path,
         ...(typeof res.revision === "number" ? { revision: res.revision } : {}),
@@ -240,6 +246,7 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
       mixing,
       transcribing,
       backdropBusy,
+      loudness,
       detectSilences,
       masterMix,
       generateCaptions,
@@ -252,6 +259,7 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
       mixing,
       transcribing,
       backdropBusy,
+      loudness,
       detectSilences,
       masterMix,
       generateCaptions,

@@ -1,5 +1,6 @@
 import type {
   AnalysisReport,
+  AudioLoudnessMetrics,
   CameraInventory,
   CaptionCue,
   CaptureCapabilities,
@@ -10,6 +11,7 @@ import type {
   ReaperProject,
   RecordingStatus,
   ScreenshotProject,
+  StudioPreset,
   TelemetrySidecar,
   VideoProject,
 } from "./types";
@@ -75,7 +77,23 @@ export class BridgeHttpError extends Error {
   }
 }
 
-async function httpJson<T>(path: string, init?: RequestInit): Promise<T> {
+let reauthInFlight: Promise<boolean> | null = null;
+
+async function tryDesktopReauth(): Promise<boolean> {
+  if (typeof window === "undefined") return false;
+  const shell = window.reaperShell;
+  if (typeof shell?.reauth !== "function") return false;
+  if (!reauthInFlight) {
+    reauthInFlight = Promise.resolve(shell.reauth())
+      .catch(() => false)
+      .finally(() => {
+        reauthInFlight = null;
+      });
+  }
+  return reauthInFlight;
+}
+
+async function httpJson<T>(path: string, init?: RequestInit, retried = false): Promise<T> {
   const tok = getBridgeToken();
   const extraHeaders = init?.headers as Record<string, string> | undefined;
   const headers: Record<string, string> = {
@@ -88,6 +106,9 @@ async function httpJson<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
     headers,
   });
+  if (res.status === 401 && !retried && (await tryDesktopReauth())) {
+    return httpJson<T>(path, init, true);
+  }
   if (!res.ok) {
     const err = (await res.json().catch(() => ({ error: res.statusText }))) as {
       error?: string;
@@ -166,10 +187,36 @@ export async function fetchProjectTelemetry(projectId: string): Promise<Telemetr
 export async function renderAudioMixRemote(
   projectId: string,
   config: import("./types").AudioMixConfig,
-): Promise<{ preview_audio_path: string | null; lufs: number | null; revision?: number }> {
+): Promise<{
+  preview_audio_path: string | null;
+  lufs: number | null;
+  loudness?: AudioLoudnessMetrics | null;
+  revision?: number;
+}> {
   return httpJson(`/api/projects/${encodeURIComponent(projectId)}/audio-mix`, {
     method: "POST",
     body: JSON.stringify(config),
+  });
+}
+
+export async function listStudioPresets(): Promise<StudioPreset[]> {
+  try {
+    return await httpJson<StudioPreset[]>("/api/presets");
+  } catch {
+    return [];
+  }
+}
+
+export async function saveStudioPreset(preset: StudioPreset): Promise<StudioPreset> {
+  return httpJson<StudioPreset>("/api/presets", {
+    method: "POST",
+    body: JSON.stringify(preset),
+  });
+}
+
+export async function deleteStudioPreset(id: string): Promise<{ deleted: boolean }> {
+  return httpJson<{ deleted: boolean }>(`/api/presets/${encodeURIComponent(id)}`, {
+    method: "DELETE",
   });
 }
 
@@ -322,10 +369,11 @@ export async function saveProjectRemote(
 export async function ocrImageRemote(
   imagePath: string,
   copy = true,
+  dataUrl?: string,
 ): Promise<{ text: string; copied: boolean }> {
   return httpJson("/api/ocr", {
     method: "POST",
-    body: JSON.stringify({ image_path: imagePath, copy }),
+    body: JSON.stringify(dataUrl ? { data_url: dataUrl, copy } : { image_path: imagePath, copy }),
   });
 }
 
@@ -417,6 +465,35 @@ export async function copyExportedFile(path: string): Promise<void> {
   });
 }
 
+export interface ExportedFileEntry {
+  name: string;
+  path: string;
+  size_bytes: number;
+  modified_ms: number;
+  ext: string;
+}
+
+export interface ExportsListResponse {
+  dir: string;
+  files: ExportedFileEntry[];
+}
+
+export function exportFileUrl(name: string): string {
+  const tok = getBridgeToken();
+  const q = tok ? `?token=${encodeURIComponent(tok)}` : "";
+  return `${bridgeBase()}/api/exports/file/${encodeURIComponent(name)}${q}`;
+}
+
+export async function listExports(): Promise<ExportsListResponse> {
+  return httpJson<ExportsListResponse>("/api/exports");
+}
+
+export async function deleteExportFile(name: string): Promise<void> {
+  await httpJson<{ deleted: boolean }>(`/api/exports/${encodeURIComponent(name)}`, {
+    method: "DELETE",
+  });
+}
+
 export async function fetchCurrentWallpaper(): Promise<{ path: string; source?: string }> {
   return httpJson("/api/wallpaper");
 }
@@ -433,6 +510,38 @@ export async function pickImageFile(): Promise<PickedFile> {
   };
 }
 
+export interface SttModelEntry {
+  id: string;
+  filename: string;
+  label: string;
+  description: string;
+  size_mb: number;
+  installed: boolean;
+  active: boolean;
+  path: string | null;
+}
+
+export interface SttCapabilities {
+  active_engine: string | null;
+  word_timestamps: boolean;
+  whisper_cli_installed: boolean;
+  models_dir: string;
+  models: SttModelEntry[];
+}
+
+export async function getSttModels(): Promise<SttCapabilities> {
+  return httpJson<SttCapabilities>("/api/stt/models");
+}
+
+export async function downloadSttModel(
+  modelId: string,
+): Promise<{ model: SttModelEntry; capabilities: SttCapabilities }> {
+  return httpJson("/api/stt/models/download", {
+    method: "POST",
+    body: JSON.stringify({ model_id: modelId }),
+  });
+}
+
 export async function transcribeVideoRemote(
   projectId: string,
 ): Promise<{ captions: CaptionCue[]; revision?: number }> {
@@ -447,6 +556,55 @@ export interface ExportEvent {
   active?: boolean;
   project_id?: string | null;
   progress?: ExportProgress | null;
+}
+
+export interface MediaPrepProgress {
+  project_id: string;
+  phase: "poster" | "peaks" | "proxy" | "tracks" | "ready" | "error" | string;
+  phase_pct: number;
+  overall_pct: number;
+  ready_poster: boolean;
+  ready_peaks: boolean;
+  ready_proxy: boolean;
+  done: boolean;
+  error?: string;
+}
+
+export interface MediaPrepSnapshot {
+  seq: number;
+  jobs: Record<string, MediaPrepProgress>;
+}
+
+export async function fetchMediaPrepSnapshot(): Promise<MediaPrepSnapshot> {
+  try {
+    return await httpJson<MediaPrepSnapshot>("/api/prep");
+  } catch {
+    return { seq: 0, jobs: {} };
+  }
+}
+
+export function subscribeMediaPrep(onSnapshot: (snapshot: MediaPrepSnapshot) => void): () => void {
+  if (typeof EventSource === "undefined") return () => {};
+  const tok = getBridgeToken();
+  const q = tok ? `?token=${encodeURIComponent(tok)}` : "";
+  const es = new EventSource(`${bridgeBase()}/api/events${q}`, { withCredentials: true });
+  const onPrep = (ev: Event) => {
+    const msg = ev as MessageEvent<string>;
+    let parsed: MediaPrepSnapshot;
+    try {
+      parsed = JSON.parse(msg.data) as MediaPrepSnapshot;
+    } catch {
+      return;
+    }
+    if (parsed && typeof parsed.jobs === "object" && parsed.jobs !== null) {
+      onSnapshot(parsed);
+    }
+  };
+  es.addEventListener("media_prep", onPrep);
+  return () => {
+    es.removeEventListener("media_prep", onPrep);
+    es.close();
+  };
 }
 
 export function subscribeExportProgress(

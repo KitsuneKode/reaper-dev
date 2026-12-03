@@ -7,11 +7,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
+use ts_rs::TS;
 use uuid::Uuid;
 
 pub const EXPORT_CANCELLED: &str = "Export cancelled";
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, TS)]
 #[serde(rename_all = "lowercase")]
 pub enum ExportPreset {
     Share,
@@ -20,7 +21,7 @@ pub enum ExportPreset {
     Gif,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct ExportOptions {
     pub preset: ExportPreset,
     #[serde(default = "default_fps")]
@@ -69,21 +70,27 @@ pub fn video_bitrate_args(bps: u32) -> [String; 6] {
     ]
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct ExportResult {
     pub output_path: String,
+    #[ts(type = "number")]
     pub size_bytes: u64,
     pub preset: ExportPreset,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
 pub struct ExportProgress {
+    #[ts(type = "number")]
     pub frame: u64,
+    #[ts(type = "number")]
     pub total_frames: u64,
     pub percent: f64,
+    #[ts(type = "number")]
     pub elapsed_ms: u64,
+    #[ts(type = "number | null")]
     pub eta_ms: Option<u64>,
     pub stage: String,
+    #[ts(type = "number")]
     pub bytes: u64,
 }
 
@@ -427,7 +434,14 @@ pub fn prepare_export_assets(
     opts: &ExportOptions,
 ) -> Result<ExportAssets, String> {
     let dir = std::env::temp_dir().join(format!("reaper-exp-{}", Uuid::new_v4().simple()));
-    fs::create_dir_all(&dir).map_err(|e| format!("failed to create export tmpdir: {e}"))?;
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| format!("failed to create export tmpdir: {e}"))?;
+    }
 
     let mut frame_w = project.width.max(320);
     let mut frame_h = project.height.max(180);
@@ -514,7 +528,7 @@ pub fn prepare_export_assets(
     )?;
 
     let webcam_size =
-        (((out_h as f64 * project.webcam.size.clamp(0.10, 0.36)).round() as u32) / 2) * 2;
+        (((out_h as f64 * project.webcam.size.clamp(0.10, 0.60)).round() as u32) / 2) * 2;
     let webcam_mask_pgm = if project.webcam.enabled
         && project
             .webcam_path
@@ -906,6 +920,9 @@ pub fn sweep_stale_temp_files(dir: &Path, max_age: std::time::Duration) -> usize
         "reaper-encoder-probe-",
         "reaper-render-audio-",
         "reaper-export-",
+        "reaper-exp-",
+        "reaper-stt-",
+        "reaper-mcp-sheet-",
     ];
     let my_uid = rustix::process::getuid().as_raw();
     let Ok(entries) = fs::read_dir(dir) else {
@@ -989,7 +1006,7 @@ where
         })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("reaper-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
-    let out_path: PathBuf = dir.join(format!("{stem}.{ext}"));
+    let out_path: PathBuf = unique_export_path(&dir, &stem, ext);
     let tmp_path: PathBuf = dir.join(format!(".{stem}-{}.{ext}", Uuid::new_v4().simple()));
 
     // Primary path: short-lived encoder-agnostic wgpu compositor + reaper-audio DSP worker
@@ -1102,6 +1119,16 @@ where
                 }
             }
         }
+    }
+
+    if !project.monitor_switches.is_empty()
+        || project.frame.aspect != "auto"
+        || project.frame.fit == "fill"
+    {
+        return Err(
+            "GPU compositor worker (reaper-render) is required for multi-monitor or custom aspect-ratio exports"
+                .into(),
+        );
     }
 
     let assets = prepare_export_assets(project, opts)?;
@@ -1272,6 +1299,20 @@ fn publish_video_export(
     result
 }
 
+fn unique_export_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let base = dir.join(format!("{stem}.{ext}"));
+    if !base.exists() {
+        return base;
+    }
+    for n in 2..1000u32 {
+        let candidate = dir.join(format!("{stem}-{n}.{ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{stem}-{}.{ext}", Uuid::new_v4().simple()))
+}
+
 fn find_gpu_render_worker() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -1327,6 +1368,7 @@ mod tests {
             peaks_path: None,
             poster_path: None,
             webcam_path: None,
+            webcam_offset_ms: None,
             telemetry_path: None,
             cursor_baked_in: false,
             audio_tracks: vec![],
@@ -1357,7 +1399,10 @@ mod tests {
                 scale: 1.8,
                 easing: EasingStyle::Smooth,
                 auto: false,
+                follow_cursor: true,
+                instant: false,
             }],
+            masks: vec![],
             chapters: vec![],
             transition: "fade".into(),
             smooth_cursor: true,
@@ -1441,6 +1486,7 @@ mod tests {
             peaks_path: None,
             poster_path: None,
             webcam_path: None,
+            webcam_offset_ms: None,
             telemetry_path: None,
             cursor_baked_in: false,
             audio_tracks: vec![],
@@ -1459,6 +1505,7 @@ mod tests {
                 speed_ramps: vec![],
             },
             zooms: vec![],
+            masks: vec![],
             chapters: vec![],
             transition: "cut".into(),
             smooth_cursor: true,
@@ -1552,6 +1599,7 @@ mod tests {
             peaks_path: None,
             poster_path: None,
             webcam_path: None,
+            webcam_offset_ms: None,
             telemetry_path: None,
             cursor_baked_in: false,
             audio_tracks: vec![],
@@ -1583,7 +1631,10 @@ mod tests {
                 scale: 1.6,
                 easing: EasingStyle::Smooth,
                 auto: false,
+                follow_cursor: true,
+                instant: false,
             }],
+            masks: vec![],
             chapters: vec![],
             transition: "fade".into(),
             smooth_cursor: true,
@@ -1633,6 +1684,7 @@ mod tests {
             peaks_path: None,
             poster_path: None,
             webcam_path: None,
+            webcam_offset_ms: None,
             telemetry_path: None,
             cursor_baked_in: false,
             audio_tracks: vec![],
@@ -1656,6 +1708,7 @@ mod tests {
                 speed_ramps: vec![],
             },
             zooms: vec![],
+            masks: vec![],
             chapters: vec![],
             transition: "cut".into(),
             smooth_cursor: true,
@@ -1716,6 +1769,8 @@ mod tests {
             scale: 1.5,
             easing: EasingStyle::Smooth,
             auto: false,
+            follow_cursor: true,
+            instant: false,
         }];
         let opts = ExportOptions {
             preset: ExportPreset::Share,

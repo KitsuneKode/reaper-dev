@@ -1,8 +1,10 @@
-import { memo, useMemo, useState } from "react";
+import { memo, useCallback, useMemo, useState } from "react";
 import { fileName } from "../../lib/files";
 import type { ChapterMarker, VideoProject, VideoTrimRange } from "../../lib/types";
 import { HOVER_W } from "./constants";
 import { buildWave, detectQuietSpans, pctOf, silenceSummary, snapTargetsOf } from "./timeline";
+import { TimelineOverview } from "./TimelineOverview";
+import { computeViewportWindow, scrollLeftFromOverviewClick } from "./timelineOverview";
 import {
   AudioTrackRow,
   OverlayTrackRow,
@@ -31,6 +33,7 @@ interface VideoTimelineProps {
   peaks: number[] | null;
   frames: string[];
   videoSrc: string | null;
+  playheadMs: number;
 }
 
 const NO_CHAPTERS: ChapterMarker[] = [];
@@ -49,15 +52,42 @@ export const VideoTimeline = memo(function VideoTimeline({
   peaks,
   frames,
   videoSrc,
+  playheadMs,
 }: VideoTimelineProps) {
   const layout = useTrackLayout(player);
   const hover = useTimelineHover(player, layout.msAtClientX);
   const scrub = useTimelineScrub(player, layout.msAtClientX, hover);
   const [dragTrim, setDragTrim] = useState<VideoTrimRange | null>(null);
   const [snapMs, setSnapMs] = useState<number | null>(null);
+  const [scrollState, setScrollState] = useState({ left: 0, clientW: 1, scrollW: 1 });
   const trim = dragTrim ?? project.trim;
   const { totalDur } = view;
   const { trackWidth, msAtClientX } = layout;
+  const viewport = useMemo(
+    () =>
+      layout.tlZoom <= 1.01
+        ? { leftPct: 0, widthPct: 100 }
+        : computeViewportWindow(
+            scrollState.left,
+            scrollState.clientW,
+            Math.max(scrollState.scrollW, trackWidth),
+          ),
+    [layout.tlZoom, scrollState.left, scrollState.clientW, scrollState.scrollW, trackWidth],
+  );
+  const onTimelineScroll = useCallback(() => {
+    const sc = player.tlScrollRef.current;
+    if (!sc) return;
+    setScrollState({ left: sc.scrollLeft, clientW: sc.clientWidth, scrollW: sc.scrollWidth });
+  }, [player.tlScrollRef]);
+  const onNavigateOverview = useCallback(
+    (ratio: number) => {
+      const sc = player.tlScrollRef.current;
+      if (!sc) return;
+      sc.scrollLeft = scrollLeftFromOverviewClick(ratio, sc.clientWidth, sc.scrollWidth);
+      setScrollState({ left: sc.scrollLeft, clientW: sc.clientWidth, scrollW: sc.scrollWidth });
+    },
+    [player.tlScrollRef],
+  );
   const geo = useMemo<TrackGeometry>(
     () => ({
       totalDur,
@@ -148,8 +178,24 @@ export const VideoTimeline = memo(function VideoTimeline({
         onZoom={layout.setTimelineZoom}
       />
 
+      <div className="px-3 pb-1.5">
+        <TimelineOverview
+          durationMs={totalDur}
+          playheadMs={playheadMs}
+          trim={trim}
+          zooms={project.zooms}
+          masks={project.masks}
+          chapters={project.chapters}
+          peaks={peaks}
+          viewportLeftPct={viewport.leftPct}
+          viewportWidthPct={viewport.widthPct}
+          onNavigateRatio={onNavigateOverview}
+          onSeekMs={player.seekTo}
+        />
+      </div>
+
       <div className="ve-tl-body">
-        <div ref={player.tlScrollRef} className="ve-tl-scroll">
+        <div ref={player.tlScrollRef} className="ve-tl-scroll" onScroll={onTimelineScroll}>
           <div
             ref={layout.tracksRef}
             className="ve-tl-content"

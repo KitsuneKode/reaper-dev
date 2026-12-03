@@ -330,7 +330,7 @@ export function useVideoEdits({ player, selection, updateProject, onFocusMotion 
 
   const aimSelectedZoom = useCallback(
     (target: { target_x: number; target_y: number }) =>
-      updateSelectedZoom({ ...target, auto: false }),
+      updateSelectedZoom({ ...target, auto: false, follow_cursor: false }),
     [updateSelectedZoom],
   );
 

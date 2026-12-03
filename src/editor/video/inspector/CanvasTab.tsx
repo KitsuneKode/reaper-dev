@@ -1,4 +1,4 @@
-import { Image, Monitor, Plus, RotateCcw, Sparkles, Trash2, Wand2 } from "lucide-react";
+import { Image, Monitor, Plus, RotateCcw, Sparkles, Trash2, Wand2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { SegmentedControl, SliderField, SwitchRow } from "../../../components/fields";
@@ -11,12 +11,17 @@ import {
   BYTES_PER_MB,
   estimateShareBytes,
   FRAME_ASPECTS,
+  FRAME_FITS,
   SOCIAL_PRESETS,
   type SocialPresetId,
   SPEEDS,
 } from "../constants";
 import { resetTrim } from "../projectEdits";
 import { isTrimDirty, rulerLabel, silenceSummary } from "../timeline";
+import { useEffect, useState } from "react";
+import { deleteStudioPreset, listStudioPresets, saveStudioPreset } from "../../../lib/bridge";
+import type { StudioPreset } from "../../../lib/types";
+import type { SafeAreaPlatform } from "../SafeAreaOverlay";
 import { type InspectorContext, InspectorGroup, InspNum } from "./InspectorGroup";
 
 function ClipGroup({ project, frames }: InspectorContext) {
@@ -146,6 +151,16 @@ function FrameGroup({ project, view, edits }: InspectorContext) {
         onChange={(aspect) => edits.updateFrame({ aspect })}
         options={FRAME_ASPECTS}
       />
+      {project.frame.aspect !== "auto" && (
+        <SegmentedControl
+          label="Framing"
+          full
+          size="sm"
+          value={project.frame.fit ?? "fit"}
+          onChange={(fit) => edits.updateFrame({ fit })}
+          options={FRAME_FITS}
+        />
+      )}
       <SwitchRow
         label="Browser bar"
         checked={Boolean(project.frame.browser_bar)}
@@ -425,11 +440,137 @@ function DisplaysGroup({ view, edits }: InspectorContext) {
   );
 }
 
+const SAFE_AREA_OPTIONS: { value: SafeAreaPlatform; label: string }[] = [
+  { value: "off", label: "Off" },
+  { value: "reels", label: "Reels" },
+  { value: "tiktok", label: "TikTok" },
+  { value: "shorts", label: "Shorts" },
+];
+
+function SafeAreaGroup({ safeArea, onChangeSafeArea }: InspectorContext) {
+  return (
+    <InspectorGroup
+      title="Safe zone guides"
+      aside={<InspNum>{safeArea === "off" ? "Off" : safeArea}</InspNum>}
+    >
+      <SegmentedControl<SafeAreaPlatform>
+        label="Platform safe area overlay"
+        full
+        size="sm"
+        value={safeArea}
+        onChange={onChangeSafeArea}
+        options={SAFE_AREA_OPTIONS}
+      />
+    </InspectorGroup>
+  );
+}
+
+function StylePresetsGroup({ project, edits }: InspectorContext) {
+  const [presets, setPresets] = useState<StudioPreset[]>([]);
+  const [draftName, setDraftName] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void listStudioPresets().then((list) => {
+      if (active) setPresets(list);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleSave = async () => {
+    const name = draftName.trim() || `Style ${presets.length + 1}`;
+    setSaving(true);
+    try {
+      const saved = await saveStudioPreset({
+        id: "",
+        name,
+        backdrop: project.backdrop,
+        frame: project.frame,
+        smooth_cursor: project.smooth_cursor,
+        click_ripples: project.click_ripples,
+        show_keystrokes: project.show_keystrokes,
+        cursor_scale: project.cursor_scale,
+        cursor_style: project.cursor_style,
+        caption_style: project.caption_style,
+        webcam: project.webcam,
+        audio_mix: project.audio_mix,
+      });
+      setPresets((cur) => [...cur.filter((p) => p.id !== saved.id), saved]);
+      setDraftName("");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const applyPreset = (preset: StudioPreset) => {
+    edits.updateProject({
+      backdrop: preset.backdrop,
+      frame: preset.frame,
+      smooth_cursor: preset.smooth_cursor,
+      click_ripples: preset.click_ripples,
+      show_keystrokes: preset.show_keystrokes,
+      cursor_scale: preset.cursor_scale,
+      cursor_style: preset.cursor_style,
+      caption_style: preset.caption_style,
+      webcam: preset.webcam,
+      audio_mix: preset.audio_mix,
+    });
+  };
+
+  const removePreset = async (id: string) => {
+    await deleteStudioPreset(id);
+    setPresets((cur) => cur.filter((p) => p.id !== id));
+  };
+
+  return (
+    <InspectorGroup title="Style presets" aside={<InspNum>{presets.length}</InspNum>}>
+      <div className="flex gap-1.5">
+        <input
+          value={draftName}
+          onChange={(e) => setDraftName(e.target.value)}
+          placeholder="Preset name…"
+          aria-label="Style preset name"
+          className="h-7 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-xs text-foreground"
+        />
+        <Button variant="secondary" size="sm" disabled={saving} onClick={() => void handleSave()}>
+          <Plus data-icon="inline-start" strokeWidth={2} />
+          Save
+        </Button>
+      </div>
+      {presets.length > 0 && (
+        <ul className="insp-list">
+          {presets.map((p) => (
+            <li key={p.id} className="flex items-center gap-1">
+              <button type="button" className="insp-list-row flex-1" onClick={() => applyPreset(p)}>
+                <span className="min-w-0 flex-1 truncate">{p.name}</span>
+                <InspNum>{p.frame.aspect}</InspNum>
+              </button>
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                aria-label={`Delete preset ${p.name}`}
+                onClick={() => void removePreset(p.id)}
+              >
+                <X className="size-3" strokeWidth={2} />
+              </Button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </InspectorGroup>
+  );
+}
+
 export function CanvasTab(ctx: InspectorContext) {
   return (
     <>
       <ClipGroup {...ctx} />
       <SocialGroup {...ctx} />
+      <SafeAreaGroup {...ctx} />
+      <StylePresetsGroup {...ctx} />
       <BackdropGroup {...ctx} />
       <FrameGroup {...ctx} />
       <TrimGroup {...ctx} />

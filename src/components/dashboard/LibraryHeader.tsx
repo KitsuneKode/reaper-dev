@@ -46,11 +46,22 @@ function LibrarySearch({
   onQueryChange,
   searchRef,
 }: Pick<LibraryHeaderProps, "space" | "query" | "onQueryChange" | "searchRef">) {
-  const video = space === "video";
+  const srLabel =
+    space === "video"
+      ? "Search recordings"
+      : space === "exports"
+        ? "Search exported files"
+        : "Search screenshots and their text";
+  const placeholder =
+    space === "video"
+      ? "Search recordings"
+      : space === "exports"
+        ? "Search exports"
+        : "Search titles and text";
   return (
     <label className="lib-search">
       <Search strokeWidth={1.75} aria-hidden="true" />
-      <span className="sr-only">Search {video ? "recordings" : "screenshots and their text"}</span>
+      <span className="sr-only">{srLabel}</span>
       <input
         ref={searchRef}
         value={query}
@@ -60,7 +71,7 @@ function LibrarySearch({
           onQueryChange("");
           e.currentTarget.blur();
         }}
-        placeholder={video ? "Search recordings" : "Search titles and text"}
+        placeholder={placeholder}
         spellCheck={false}
         autoComplete="off"
       />
@@ -108,6 +119,7 @@ export function LibraryHeader(props: LibraryHeaderProps) {
               value: "screenshot",
               label: <SpaceLabel label="Screenshots" count={counts.screenshot} />,
             },
+            { value: "exports", label: <SpaceLabel label="Exports" count={counts.exports} /> },
           ]}
         />
         <FolderHint space={space} target={target} onToast={props.onToast} />

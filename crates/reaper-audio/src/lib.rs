@@ -10,6 +10,12 @@ use std::process::{Command, Stdio};
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: usize = 2;
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct AudioLoudnessMetrics {
+    pub integrated_lufs: f64,
+    pub true_peak_dbtp: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioMixConfig {
     #[serde(default = "default_true")]
@@ -30,6 +36,14 @@ pub struct AudioMixConfig {
     pub music_gain: f32,
     #[serde(default = "default_true")]
     pub auto_duck_music: bool,
+    #[serde(default = "default_true")]
+    pub auto_duck_system: bool,
+    #[serde(default = "default_duck_depth_db")]
+    pub duck_depth_db: f32,
+    #[serde(default = "default_duck_attack_ms")]
+    pub duck_attack_ms: f32,
+    #[serde(default = "default_duck_release_ms")]
+    pub duck_release_ms: f32,
 }
 
 fn default_true() -> bool {
@@ -44,6 +58,15 @@ fn default_gain() -> f32 {
 fn default_music_gain() -> f32 {
     0.25
 }
+fn default_duck_depth_db() -> f32 {
+    -10.0
+}
+fn default_duck_attack_ms() -> f32 {
+    45.0
+}
+fn default_duck_release_ms() -> f32 {
+    380.0
+}
 
 impl Default for AudioMixConfig {
     fn default() -> Self {
@@ -57,6 +80,10 @@ impl Default for AudioMixConfig {
             music_path: None,
             music_gain: 0.25,
             auto_duck_music: true,
+            auto_duck_system: true,
+            duck_depth_db: default_duck_depth_db(),
+            duck_attack_ms: default_duck_attack_ms(),
+            duck_release_ms: default_duck_release_ms(),
         }
     }
 }
@@ -172,13 +199,93 @@ pub fn assemble_edl_audio(source_interleaved: &[f32], edl: &EditDecisionList) ->
     out
 }
 
-/// Deterministic VAD background music ducking (-12 dB when voice RMS > -32 dBFS).
+/// Smooth VAD ducking on `target` whenever `voice_detector` RMS exceeds -32 dBFS.
+pub fn apply_vad_ducking(target: &mut [f32], voice_detector: &[f32], duck_db: f32) {
+    apply_vad_ducking_tuned(target, voice_detector, duck_db, 45.0, 380.0);
+}
+
+/// Configurable VAD ducking with explicit depth (dB), attack (ms), and release (ms).
+pub fn apply_vad_ducking_tuned(
+    target: &mut [f32],
+    voice_detector: &[f32],
+    duck_db: f32,
+    attack_ms: f32,
+    release_ms: f32,
+) {
+    if target.is_empty() || voice_detector.is_empty() {
+        return;
+    }
+    const BLOCK_FRAMES: usize = 960; // 20 ms at 48 kHz
+    let total_frames = target.len() / CHANNELS;
+    let voice_frames = voice_detector.len() / CHANNELS;
+    let duck_gain = 10.0f32.powf(duck_db.clamp(-24.0, 0.0) / 20.0);
+    let thresh = 10.0f32.powf(-32.0 / 20.0);
+    let atk_s = attack_ms.clamp(10.0, 300.0) / 1000.0;
+    let rel_s = release_ms.clamp(80.0, 1500.0) / 1000.0;
+    let atk_coeff = (-1.0f32 / (atk_s * SAMPLE_RATE as f32)).exp();
+    let rel_coeff = (-1.0f32 / (rel_s * SAMPLE_RATE as f32)).exp();
+    let mut env = 1.0f32;
+    let mut f = 0usize;
+    while f < total_frames {
+        let block_end = (f + BLOCK_FRAMES).min(total_frames);
+        let mut sum_sq = 0.0f32;
+        let mut cnt = 0usize;
+        for i in f..block_end.min(voice_frames) {
+            let l = voice_detector[i * CHANNELS];
+            let r = voice_detector[i * CHANNELS + 1];
+            sum_sq += 0.5 * (l * l + r * r);
+            cnt += 1;
+        }
+        let rms = if cnt > 0 {
+            (sum_sq / cnt as f32).sqrt()
+        } else {
+            0.0
+        };
+        let target_gain = if rms > thresh { duck_gain } else { 1.0 };
+        let coeff = if target_gain < env {
+            atk_coeff
+        } else {
+            rel_coeff
+        };
+        for i in f..block_end {
+            env = coeff * env + (1.0 - coeff) * target_gain;
+            target[i * CHANNELS] *= env;
+            target[i * CHANNELS + 1] *= env;
+        }
+        f = block_end;
+    }
+}
+
+/// Deterministic VAD background music ducking with configurable depth/attack/release.
 pub fn mix_with_ducked_music(
     voice_and_sys: &mut [f32],
     voice_detector: &[f32],
     music_loop: &[f32],
     music_gain: f32,
     auto_duck: bool,
+) {
+    mix_with_ducked_music_tuned(
+        voice_and_sys,
+        voice_detector,
+        music_loop,
+        music_gain,
+        auto_duck,
+        -12.0,
+        150.0,
+        600.0,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn mix_with_ducked_music_tuned(
+    voice_and_sys: &mut [f32],
+    voice_detector: &[f32],
+    music_loop: &[f32],
+    music_gain: f32,
+    auto_duck: bool,
+    duck_db: f32,
+    attack_ms: f32,
+    release_ms: f32,
 ) {
     if music_loop.is_empty() {
         return;
@@ -188,15 +295,29 @@ pub fn mix_with_ducked_music(
         return;
     }
     let thresh = 10.0f32.powf(-32.0 / 20.0);
-    let duck_floor = 10.0f32.powf(-12.0 / 20.0);
-    let atk = (-1.0f32 / (0.150 * SAMPLE_RATE as f32)).exp();
-    let rel = (-1.0f32 / (0.600 * SAMPLE_RATE as f32)).exp();
+    let duck_floor = 10.0f32.powf(duck_db.clamp(-24.0, 0.0) / 20.0);
+    let atk = (-1.0f32 / ((attack_ms.clamp(10.0, 500.0) / 1000.0) * SAMPLE_RATE as f32)).exp();
+    let rel = (-1.0f32 / ((release_ms.clamp(80.0, 1500.0) / 1000.0) * SAMPLE_RATE as f32)).exp();
     let mut env = 0.0f32;
     let mut duck_gain = 1.0f32;
 
     let frames = voice_and_sys.len() / CHANNELS;
+    let xfade_frames = ((SAMPLE_RATE as f64) * 0.050).round() as usize;
+    let xfade = xfade_frames.min(music_frames / 4);
+    let fade_out_frames = ((SAMPLE_RATE as f64) * 1.5).round() as usize;
+    let fade_out_start = frames.saturating_sub(fade_out_frames);
     for i in 0..frames {
-        let m_idx = (i % music_frames) * CHANNELS;
+        let pos = i % music_frames;
+        let m_idx = pos * CHANNELS;
+        let (mut ml, mut mr) = (music_loop[m_idx], music_loop[m_idx + 1]);
+        if xfade > 0 && i >= music_frames && pos < xfade {
+            let u = pos as f32 / xfade as f32;
+            let fade_in = (u * std::f32::consts::FRAC_PI_2).sin();
+            let fade_out = (u * std::f32::consts::FRAC_PI_2).cos();
+            let tail_idx = (music_frames - xfade + pos) * CHANNELS;
+            ml = ml * fade_in + music_loop[tail_idx] * fade_out;
+            mr = mr * fade_in + music_loop[tail_idx + 1] * fade_out;
+        }
         if auto_duck && i * CHANNELS + 1 < voice_detector.len() {
             let v = voice_detector[i * CHANNELS]
                 .abs()
@@ -206,9 +327,15 @@ pub fn mix_with_ducked_music(
             let c = if target < duck_gain { atk } else { rel };
             duck_gain = c * duck_gain + (1.0 - c) * target;
         }
-        let g = music_gain * duck_gain;
-        voice_and_sys[i * CHANNELS] += music_loop[m_idx] * g;
-        voice_and_sys[i * CHANNELS + 1] += music_loop[m_idx + 1] * g;
+        let end_fade = if fade_out_frames > 0 && i >= fade_out_start {
+            let rem = frames.saturating_sub(i) as f32 / fade_out_frames.min(frames).max(1) as f32;
+            rem.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let g = music_gain * duck_gain * end_fade;
+        voice_and_sys[i * CHANNELS] += ml * g;
+        voice_and_sys[i * CHANNELS + 1] += mr * g;
     }
 }
 
@@ -230,17 +357,75 @@ pub fn normalize_ebu_r128(interleaved: &mut [f32], target_lufs: f64) -> Result<f
             *s *= lin;
         }
     }
-    // Brickwall soft-ceiling at -1.0 dBTP (~0.89125)
+    // Smooth soft-knee brickwall ceiling at -1.0 dBTP (~0.89125) with 2 ms release
     let ceiling = 10.0f32.powf(-1.0 / 20.0);
-    for s in interleaved.iter_mut() {
-        if s.abs() > ceiling {
-            *s = s.signum() * ceiling;
+    let knee_start = ceiling * 0.85;
+    let knee_span = (ceiling - knee_start).max(1e-5);
+    let release = (-1.0f32 / (0.040 * SAMPLE_RATE as f32)).exp();
+    let mut env = 1.0f32;
+    for frame in interleaved.as_chunks_mut::<CHANNELS>().0 {
+        let peak = frame[0].abs().max(frame[1].abs());
+        let target_gain = if peak > ceiling { ceiling / peak } else { 1.0 };
+        env = if target_gain < env {
+            target_gain
+        } else {
+            release * env + (1.0 - release) * target_gain
+        };
+        for s in frame.iter_mut() {
+            let v = *s * env;
+            let a = v.abs();
+            *s = if a > knee_start {
+                let over = (a - knee_start) / knee_span;
+                v.signum() * (knee_start + knee_span * over.tanh()).min(ceiling)
+            } else {
+                v
+            };
         }
     }
     let mut after = EbuR128::new(CHANNELS as u32, SAMPLE_RATE, Mode::I)
         .context("failed to init post-norm EbuR128")?;
     after.add_frames_f32(interleaved)?;
     Ok(after.loudness_global().unwrap_or(integrated))
+}
+
+/// Measures EBU R128 integrated loudness (LUFS) and true peak (dBTP) for Studio metering.
+pub fn measure_loudness_metrics(interleaved: &[f32]) -> AudioLoudnessMetrics {
+    if interleaved.len() < CHANNELS * 1024 {
+        return AudioLoudnessMetrics {
+            integrated_lufs: -70.0,
+            true_peak_dbtp: -70.0,
+        };
+    }
+    let Ok(mut meter) = EbuR128::new(CHANNELS as u32, SAMPLE_RATE, Mode::I | Mode::TRUE_PEAK)
+    else {
+        return AudioLoudnessMetrics {
+            integrated_lufs: -70.0,
+            true_peak_dbtp: -70.0,
+        };
+    };
+    if meter.add_frames_f32(interleaved).is_err() {
+        return AudioLoudnessMetrics {
+            integrated_lufs: -70.0,
+            true_peak_dbtp: -70.0,
+        };
+    }
+    let lufs = meter
+        .loudness_global()
+        .ok()
+        .filter(|v| v.is_finite())
+        .unwrap_or(-70.0);
+    let peak_lin = (0..CHANNELS as u32)
+        .filter_map(|ch| meter.true_peak(ch).ok())
+        .fold(0.0f64, f64::max);
+    let true_peak_dbtp = if peak_lin > 1e-6 {
+        20.0 * peak_lin.log10()
+    } else {
+        -70.0
+    };
+    AudioLoudnessMetrics {
+        integrated_lufs: (lufs * 10.0).round() / 10.0,
+        true_peak_dbtp: (true_peak_dbtp * 10.0).round() / 10.0,
+    }
 }
 
 fn probe_audio_stream_count(input_path: &Path) -> Result<usize> {
@@ -305,7 +490,18 @@ fn decode_audio_stream_f32(input_path: &Path, stream_index: usize) -> Result<Vec
         .args(["-loglevel", "error", "-i"])
         .arg(input_path)
         .args([
-            "-map", &map, "-vn", "-ac", "2", "-ar", "48000", "-f", "f32le", "pipe:1",
+            "-map",
+            &map,
+            "-vn",
+            "-af",
+            "aresample=async=1:first_pts=0",
+            "-ac",
+            "2",
+            "-ar",
+            "48000",
+            "-f",
+            "f32le",
+            "pipe:1",
         ])
         .stdin(Stdio::null())
         .output()
@@ -571,6 +767,15 @@ pub fn render_studio_mix_with_tracks(
         0
     };
     mixed.resize(mixed.len().max(edited_mic.len()).max(min_samples), 0.0);
+    if cfg.auto_duck_system && mic_gain > 0.0 && !edited_mic.is_empty() && cfg.system_gain > 0.0 {
+        apply_vad_ducking_tuned(
+            &mut mixed,
+            &edited_mic,
+            cfg.duck_depth_db,
+            cfg.duck_attack_ms,
+            cfg.duck_release_ms,
+        );
+    }
     for (index, sample) in mixed.iter_mut().enumerate() {
         let mic = edited_mic.get(index).copied().unwrap_or(0.0) * mic_gain;
         *sample = *sample * cfg.system_gain + mic;
@@ -580,26 +785,109 @@ pub fn render_studio_mix_with_tracks(
         if let Some(music_p) = cfg.music_path.as_deref().filter(|s| !s.is_empty()) {
             let music_pcm = decode_audio_stream_f32(Path::new(music_p), 0)
                 .with_context(|| format!("failed to decode configured music track: {music_p}"))?;
-            mix_with_ducked_music(
+            mix_with_ducked_music_tuned(
                 &mut mixed,
                 if mic_gain > 0.0 { &edited_mic } else { &[] },
                 &music_pcm,
                 cfg.music_gain,
                 cfg.auto_duck_music,
+                cfg.duck_depth_db.min(-6.0),
+                cfg.duck_attack_ms,
+                cfg.duck_release_ms,
             );
         }
     }
 
     drop(edited_mic);
 
-    let final_lufs = if cfg.normalize_lufs {
-        normalize_ebu_r128(&mut mixed, cfg.target_lufs)?
-    } else {
-        f64::NEG_INFINITY
-    };
+    if cfg.normalize_lufs {
+        let _ = normalize_ebu_r128(&mut mixed, cfg.target_lufs)?;
+    }
+    let metrics = measure_loudness_metrics(&mixed);
 
     encode_opus_from_f32(&mixed, edl, out_opus)?;
-    Ok(final_lufs)
+    Ok(metrics.integrated_lufs)
+}
+
+/// Renders the Studio mix and returns both measured integrated LUFS and true-peak dBTP.
+pub fn render_studio_mix_with_metrics(
+    video_path: &Path,
+    edl: &EditDecisionList,
+    cfg: &AudioMixConfig,
+    audio_tracks: &[String],
+    out_opus: &Path,
+) -> Result<AudioLoudnessMetrics> {
+    let has_music =
+        cfg.music_gain > 0.0 && cfg.music_path.as_deref().is_some_and(|p| !p.is_empty());
+    let (mut sys, mut mic) = decode_studio_tracks(video_path, audio_tracks)?;
+    if sys.is_empty() && mic.is_empty() && !has_music {
+        bail!("video has no audio streams");
+    }
+    let mut mic_gain = cfg.mic_gain;
+    if audio_tracks.is_empty() && mic.is_empty() && mic_gain > 0.0 {
+        mic = std::mem::take(&mut sys);
+        mic_gain = cfg.system_gain.max(mic_gain);
+    }
+    if !mic.is_empty() && mic_gain > 0.0 {
+        if cfg.highpass_mic {
+            apply_highpass_80hz(&mut mic);
+        }
+        if cfg.denoise_mic {
+            apply_rnnoise_stereo(&mut mic);
+        }
+        apply_vocal_compressor(&mut mic);
+    }
+    let edited_mic = assemble_edl_audio(&mic, edl);
+    drop(mic);
+    let mut mixed = assemble_edl_audio(&sys, edl);
+    drop(sys);
+    let min_samples = if has_music && mixed.is_empty() && edited_mic.is_empty() {
+        let kept_ms: u64 = edl
+            .segments_ms
+            .iter()
+            .map(|(a, b)| b.saturating_sub(*a))
+            .sum();
+        (((kept_ms as f64 / 1000.0) * SAMPLE_RATE as f64).round() as usize).saturating_mul(CHANNELS)
+    } else {
+        0
+    };
+    mixed.resize(mixed.len().max(edited_mic.len()).max(min_samples), 0.0);
+    if cfg.auto_duck_system && mic_gain > 0.0 && !edited_mic.is_empty() && cfg.system_gain > 0.0 {
+        apply_vad_ducking_tuned(
+            &mut mixed,
+            &edited_mic,
+            cfg.duck_depth_db,
+            cfg.duck_attack_ms,
+            cfg.duck_release_ms,
+        );
+    }
+    for (index, sample) in mixed.iter_mut().enumerate() {
+        let m = edited_mic.get(index).copied().unwrap_or(0.0) * mic_gain;
+        *sample = *sample * cfg.system_gain + m;
+    }
+    if cfg.music_gain > 0.0 {
+        if let Some(music_p) = cfg.music_path.as_deref().filter(|s| !s.is_empty()) {
+            let music_pcm = decode_audio_stream_f32(Path::new(music_p), 0)
+                .with_context(|| format!("failed to decode configured music track: {music_p}"))?;
+            mix_with_ducked_music_tuned(
+                &mut mixed,
+                if mic_gain > 0.0 { &edited_mic } else { &[] },
+                &music_pcm,
+                cfg.music_gain,
+                cfg.auto_duck_music,
+                cfg.duck_depth_db.min(-6.0),
+                cfg.duck_attack_ms,
+                cfg.duck_release_ms,
+            );
+        }
+    }
+    drop(edited_mic);
+    if cfg.normalize_lufs {
+        let _ = normalize_ebu_r128(&mut mixed, cfg.target_lufs)?;
+    }
+    let metrics = measure_loudness_metrics(&mixed);
+    encode_opus_from_f32(&mixed, edl, out_opus)?;
+    Ok(metrics)
 }
 
 #[cfg(test)]

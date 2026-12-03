@@ -1,5 +1,7 @@
 pub mod dmabuf_probe;
+pub mod multimon_session;
 pub mod shm_capture;
+pub mod toplevel_capture;
 pub mod wayland_probe;
 
 use serde::{Deserialize, Serialize};

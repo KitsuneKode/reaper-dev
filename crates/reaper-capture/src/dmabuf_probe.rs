@@ -86,7 +86,8 @@ pub fn detect_nvenc_encoders() -> Vec<String> {
         .collect()
 }
 
-/// Checks whether at least one readable/writable DRM render node (`/dev/dri/renderD*`) exists.
+/// Checks whether at least one readable/writable DRM render node (`/dev/dri/renderD*`) exists
+/// without opening the device file (avoiding waking a runtime-suspended discrete GPU).
 pub fn has_drm_render_node() -> bool {
     let Ok(entries) = std::fs::read_dir("/dev/dri") else {
         return false;
@@ -95,11 +96,11 @@ pub fn has_drm_render_node() -> bool {
         let name = entry.file_name();
         let is_render = name.to_str().is_some_and(|n| n.starts_with("renderD"));
         is_render
-            && std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(entry.path())
-                .is_ok()
+            && rustix::fs::access(
+                entry.path(),
+                rustix::fs::Access::READ_OK | rustix::fs::Access::WRITE_OK,
+            )
+            .is_ok()
     })
 }
 

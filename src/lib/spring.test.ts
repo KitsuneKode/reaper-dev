@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import {
   evaluateCamera,
+  evaluateSmoothZoomAt,
   evaluateTransitionAt,
   evaluateZoomAt,
+  followZoomCenter,
   formatPillTimer,
   formatTimecode,
   sampleCursorAt,
@@ -90,5 +92,45 @@ describe("Reaper camera spring & auto-zoom evaluator", () => {
     expect(moved).toEqual({ start: 2_000, end: 3_500, snapMs: 2_000 });
     const resized = clampRangeDrag("end", 1_000, 2_500, -2_400, 400, 0, 9_000, [], 100);
     expect(resized.end).toBe(1_400);
+  });
+
+  test("snaps cursor across monitor transitions and glides zoomed deadzone smoothly", () => {
+    const cross: CursorSample[] = [
+      { t_ms: 0, x: 0.02, y: 0.5, clicked: false, monitor: "DP-3" },
+      { t_ms: 100, x: 0.98, y: 0.5, clicked: false, monitor: "eDP-1" },
+    ];
+    expect(sampleCursorAt(50, cross, true).x).toBeCloseTo(0.02, 5);
+    const locked = followZoomCenter(0.5, 0.5, 2, 0.55, 0.5, true);
+    expect(locked.cx).toBeCloseTo(0.5, 5);
+    const pulled = followZoomCenter(0.5, 0.5, 2, 0.9, 0.5, true);
+    expect(pulled.cx).toBeGreaterThan(0.5);
+    expect(pulled.cx).toBeLessThan(0.9);
+  });
+
+  test("pans smoothly between back-to-back zooms without dipping to 1.0x", () => {
+    const pair: ZoomKeyframe[] = [
+      {
+        id: "z1",
+        start_ms: 1000,
+        end_ms: 3000,
+        target_x: 0.2,
+        target_y: 0.3,
+        scale: 1.8,
+        easing: "smooth",
+      },
+      {
+        id: "z2",
+        start_ms: 3300,
+        end_ms: 5300,
+        target_x: 0.8,
+        target_y: 0.7,
+        scale: 2.0,
+        easing: "smooth",
+      },
+    ];
+    const mid = evaluateSmoothZoomAt(3150, pair);
+    expect(mid.scale).toBeGreaterThan(1.75);
+    expect(mid.cx).toBeGreaterThan(0.2);
+    expect(mid.cx).toBeLessThan(0.8);
   });
 });

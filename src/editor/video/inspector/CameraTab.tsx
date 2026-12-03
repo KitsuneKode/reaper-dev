@@ -14,6 +14,15 @@ const SHAPES: { value: WebcamShape; label: string }[] = [
   { value: "rounded", label: "Rounded" },
 ];
 
+const PLACEMENTS: { id: string; label: string; x: number; y: number }[] = [
+  { id: "tl", label: "Top left", x: 0.14, y: 0.18 },
+  { id: "tr", label: "Top right", x: 0.86, y: 0.18 },
+  { id: "ml", label: "Mid left", x: 0.14, y: 0.5 },
+  { id: "mr", label: "Mid right", x: 0.86, y: 0.5 },
+  { id: "bl", label: "Bottom left", x: 0.14, y: 0.82 },
+  { id: "br", label: "Bottom right", x: 0.86, y: 0.82 },
+];
+
 function BubbleGroup({ view, edits }: InspectorContext) {
   const { webcam } = view;
   const off = !webcam.enabled;
@@ -36,10 +45,35 @@ function BubbleGroup({ view, edits }: InspectorContext) {
           onChange={(v) => edits.updateWebcam({ shape: v })}
           options={SHAPES}
         />
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between text-xs text-muted-foreground">
+            <span>Placement</span>
+            <span className="tnum">
+              {Math.round(webcam.x * 100)}%, {Math.round(webcam.y * 100)}%
+            </span>
+          </div>
+          <div className="grid grid-cols-2 gap-1">
+            {PLACEMENTS.map((p) => {
+              const active = Math.abs(webcam.x - p.x) < 0.06 && Math.abs(webcam.y - p.y) < 0.08;
+              return (
+                <Button
+                  key={p.id}
+                  variant={active ? "default" : "secondary"}
+                  size="sm"
+                  disabled={off}
+                  onClick={() => edits.updateWebcam({ x: p.x, y: p.y })}
+                >
+                  {p.label}
+                </Button>
+              );
+            })}
+          </div>
+          <p className="insp-note">Drag bubble on preview to move, or drag its corner to resize.</p>
+        </div>
         <SliderField
           label="Size"
-          min={0.12}
-          max={0.34}
+          min={0.1}
+          max={0.6}
           step={0.01}
           value={webcam.size}
           disabled={off}

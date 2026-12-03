@@ -1,18 +1,22 @@
+use crate::capture_backend::GsrCaptureBackend;
 use crate::hypr::{
     active_window, cursor_position, find_window_by_address, focused_monitor, list_monitors,
     list_visible_windows, HyprClient, HyprMonitor, Rect,
 };
 use crate::project::{
-    exports_dir, media_dir, new_id, now_iso, projects_dir, save_project, save_project_cas,
-    write_file_durable, BackdropConfig, CaptionStyle, FrameStyle, MonitorSwitch, MonitorTrack,
-    ReaperProject, ScreenshotProject, VideoProject, VideoTrimRange, WebcamConfig,
+    exports_dir, media_dir, new_id, now_iso, projects_dir, proxy_cache_dir, save_project,
+    save_project_cas, write_file_durable, BackdropConfig, CaptionStyle, FrameStyle, MonitorSwitch,
+    MonitorTrack, ReaperProject, ScreenshotProject, VideoProject, VideoTrimRange, WebcamConfig,
 };
-use crate::telemetry::{generate_auto_zooms, CursorSample, KeystrokeEvent, TelemetrySidecar};
+use crate::telemetry::{
+    generate_auto_zooms_with_telemetry, CursorSample, KeystrokeEvent, TelemetrySidecar,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -20,15 +24,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use ts_rs::TS;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, TS)]
 #[serde(rename_all = "lowercase")]
 pub enum CaptureMode {
     Screenshot,
     Video,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, TS)]
 #[serde(rename_all = "lowercase")]
 pub enum CaptureSource {
     Region,
@@ -36,7 +41,7 @@ pub enum CaptureSource {
     Screen,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct CaptureCapabilities {
     pub has_grim: bool,
     pub has_slurp: bool,
@@ -49,14 +54,14 @@ pub struct CaptureCapabilities {
     pub bridge_connected: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct AudioDeviceInfo {
     pub id: String,
     pub label: String,
     pub kind: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, TS)]
 pub struct AudioInventory {
     pub outputs: Vec<AudioDeviceInfo>,
     pub inputs: Vec<AudioDeviceInfo>,
@@ -87,6 +92,8 @@ pub struct RecordStartOptions {
     pub display: Option<String>,
     #[serde(default)]
     pub window_address: Option<String>,
+    #[serde(default)]
+    pub region: Option<Rect>,
     #[serde(default = "default_true")]
     pub track_cursor: bool,
     #[serde(default = "default_true")]
@@ -141,13 +148,14 @@ fn default_replay_secs() -> u32 {
     60
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, TS)]
 pub struct RecordingStatus {
     pub recording: bool,
     pub paused: bool,
     pub replay_active: bool,
     #[serde(default)]
     pub phase: String,
+    #[ts(type = "number")]
     pub elapsed_ms: u64,
     pub active_project_id: Option<String>,
     pub source: Option<CaptureSource>,
@@ -266,6 +274,7 @@ struct ActiveRecording {
     primary_monitor_rect: Rect,
     webcam_child: Option<Child>,
     webcam_path: Option<PathBuf>,
+    webcam_started_realtime_us: Option<u64>,
     started_at: Instant,
     started_realtime_us: u64,
     paused_at: Option<Instant>,
@@ -342,6 +351,28 @@ pub fn recording_marker_path() -> PathBuf {
     reaper_runtime_dir().join("recording.active")
 }
 
+pub fn recording_saved_marker_path() -> PathBuf {
+    reaper_runtime_dir().join("recording.saved")
+}
+
+fn write_recording_marker(
+    marker_path: &Path,
+    project_id: &str,
+    started_epoch: u64,
+    target_label: &str,
+    pid: u32,
+    paused: bool,
+) {
+    let sanitized_target: String = target_label
+        .chars()
+        .filter(|c| *c != '\t' && *c != '\n' && *c != '\r')
+        .collect();
+    let paused_flag = if paused { 1 } else { 0 };
+    let marker_content =
+        format!("{project_id}\t{started_epoch}\t{sanitized_target}\t{pid}\t{paused_flag}\n");
+    let _ = write_file_durable(marker_path, marker_content.as_bytes());
+}
+
 fn now_realtime_us() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -372,16 +403,17 @@ impl ActiveRecording {
             request_gsr_stop(&mut monitor.child, &monitor.ipc_socket, ipc_id);
         }
 
-        let deadline = Instant::now() + Duration::from_millis(2500);
+        let aux_deadline = Instant::now() + Duration::from_millis(2000);
         if let Some(webcam) = &mut self.webcam_child {
-            reap_child(webcam, deadline);
+            reap_child(webcam, aux_deadline);
         }
         for monitor in &mut self.extra_monitors {
-            reap_child(&mut monitor.child, deadline);
+            reap_child(&mut monitor.child, aux_deadline);
             let _ = fs::remove_file(&monitor.ipc_socket);
             let _ = fs::remove_file(&monitor.log_path);
         }
-        reap_child(&mut self.child, deadline);
+        let primary_deadline = Instant::now() + Duration::from_millis(4500);
+        reap_child(&mut self.child, primary_deadline);
         let _ = fs::remove_file(&self.ipc_socket);
     }
 
@@ -481,7 +513,22 @@ impl Drop for ActiveReplay {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
+pub struct MediaPrepProgress {
+    pub project_id: String,
+    pub phase: String,
+    pub phase_pct: u8,
+    pub overall_pct: u8,
+    pub ready_poster: bool,
+    pub ready_peaks: bool,
+    pub ready_proxy: bool,
+    pub done: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 type CatalogCallback = Arc<dyn Fn() + Send + Sync>;
+pub type MediaPrepCallback = Arc<dyn Fn(MediaPrepProgress) + Send + Sync>;
 
 pub struct RecorderController {
     starting: AtomicBool,
@@ -489,6 +536,7 @@ pub struct RecorderController {
     active: Mutex<Option<ActiveRecording>>,
     replay: Mutex<Option<ActiveReplay>>,
     on_catalog_change: Mutex<Option<CatalogCallback>>,
+    on_media_prep: Mutex<Option<MediaPrepCallback>>,
 }
 
 impl Default for RecorderController {
@@ -577,7 +625,38 @@ pub fn parse_first_frame_ts(path: &Path) -> Option<(u64, u64)> {
 pub fn is_software_cursor_active() -> bool {
     crate::hypr::get_option_json("cursor:no_hardware_cursors")
         .and_then(|v| v.get("int").and_then(|n| n.as_i64()))
-        .is_some_and(|n| n != 0)
+        .is_some_and(|n| n == 1)
+}
+
+/// Finds a non-NVIDIA VA-API render node (`/dev/dri/renderD*`) and the matching
+/// child-scoped `LIBVA_DRIVER_NAME` override so Intel/AMD VA-API works even on
+/// hybrid laptops whose desktop session exports `LIBVA_DRIVER_NAME=nvidia`.
+pub fn find_vaapi_render_node() -> Option<(PathBuf, Option<&'static str>)> {
+    let mut nodes: Vec<PathBuf> = fs::read_dir("/dev/dri")
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("renderD"))
+        })
+        .collect();
+    nodes.sort();
+    for node in nodes {
+        let Some(name) = node.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let vendor =
+            fs::read_to_string(format!("/sys/class/drm/{name}/device/vendor")).unwrap_or_default();
+        match vendor.trim().to_ascii_lowercase().as_str() {
+            "0x8086" => return Some((node, Some("iHD"))),
+            "0x1002" => return Some((node, Some("radeonsi"))),
+            "0x10de" => continue,
+            _ => return Some((node, None)),
+        }
+    }
+    None
 }
 
 fn pactl_device_roles() -> (HashSet<String>, HashSet<String>) {
@@ -798,29 +877,61 @@ fn spawn_v4l2_webcam(device: &str, out_path: &Path) -> Option<Child> {
     if !Path::new(device).exists() {
         return None;
     }
+    let common_in = [
+        "-y",
+        "-loglevel",
+        "error",
+        "-use_wallclock_as_timestamps",
+        "1",
+        "-f",
+        "v4l2",
+        "-input_format",
+        "mjpeg",
+        "-video_size",
+        "1280x720",
+        "-framerate",
+        "30",
+        "-i",
+        device,
+        "-fps_mode",
+        "cfr",
+        "-r",
+        "30",
+        "-g",
+        "30",
+    ];
+    if let Some((dev, driver)) = find_vaapi_render_node() {
+        let mut cmd = pdeathsig_command("ffmpeg");
+        if let Some(drv) = driver {
+            cmd.env("LIBVA_DRIVER_NAME", drv);
+        }
+        cmd.arg("-vaapi_device")
+            .arg(&dev)
+            .args(common_in)
+            .args([
+                "-vf",
+                "format=nv12,hwupload",
+                "-c:v",
+                "h264_vaapi",
+                "-qp",
+                "23",
+                "-movflags",
+                "+hybrid_fragmented+frag_keyframe",
+            ])
+            .arg(out_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Ok(mut child) = cmd.spawn() {
+            thread::sleep(Duration::from_millis(80));
+            if child.try_wait().is_ok_and(|st| st.is_none()) {
+                return Some(child);
+            }
+        }
+    }
     pdeathsig_command("ffmpeg")
+        .args(common_in)
         .args([
-            "-y",
-            "-loglevel",
-            "error",
-            "-use_wallclock_as_timestamps",
-            "1",
-            "-f",
-            "v4l2",
-            "-input_format",
-            "mjpeg",
-            "-video_size",
-            "1280x720",
-            "-framerate",
-            "30",
-            "-i",
-            device,
-            "-fps_mode",
-            "cfr",
-            "-r",
-            "30",
-            "-g",
-            "30",
             "-c:v",
             "libx264",
             "-preset",
@@ -849,13 +960,251 @@ fn hypr_socket2_path() -> Option<PathBuf> {
 }
 
 fn monitor_for_point(monitors: &[(String, Rect)], px: f64, py: f64) -> Option<&(String, Rect)> {
-    monitors.iter().find(|(_, r)| {
-        let bx = r.x as f64;
-        let by = r.y as f64;
-        let bw = r.width.max(1) as f64;
-        let bh = r.height.max(1) as f64;
-        px >= bx && px <= bx + bw && py >= by && py <= by + bh
-    })
+    monitors
+        .iter()
+        .find(|(_, r)| {
+            let bx = r.x as f64;
+            let by = r.y as f64;
+            let bw = r.width.max(1) as f64;
+            let bh = r.height.max(1) as f64;
+            px >= bx && px < bx + bw && py >= by && py < by + bh
+        })
+        .or_else(|| {
+            monitors.iter().find(|(_, r)| {
+                let bx = r.x as f64;
+                let by = r.y as f64;
+                let bw = r.width.max(1) as f64;
+                let bh = r.height.max(1) as f64;
+                px >= bx && px <= bx + bw && py >= by && py <= by + bh
+            })
+        })
+}
+
+fn record_monitor_switch(
+    current_monitor: &Arc<Mutex<Option<String>>>,
+    monitor_switches: &Arc<Mutex<Vec<TimedMonitorSwitch>>>,
+    paused_total_ms: &Arc<AtomicU64>,
+    target_mon: &str,
+) {
+    let prev = {
+        let Ok(mut cur) = current_monitor.lock() else {
+            return;
+        };
+        if cur.as_deref() == Some(target_mon) {
+            return;
+        }
+        cur.replace(target_mon.to_string())
+    };
+    if let Some(from_monitor) = prev {
+        if let Ok(mut list) = monitor_switches.lock() {
+            list.push(TimedMonitorSwitch {
+                realtime_us: now_realtime_us(),
+                paused_offset_ms: paused_total_ms.load(Ordering::Relaxed),
+                from_monitor,
+                to_monitor: target_mon.to_string(),
+            });
+        }
+    }
+}
+
+pub fn is_valid_shortcut_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    if trimmed.is_empty() || trimmed.len() > 48 {
+        return false;
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split(" + ").collect();
+    if parts.len() < 2 || parts.len() > 5 {
+        return false;
+    }
+    let mut has_cmd_mod = false;
+    let mut seen_mods = [false; 4];
+    for &m in &parts[..parts.len() - 1] {
+        let idx = match m {
+            "Super" => {
+                has_cmd_mod = true;
+                0
+            }
+            "Ctrl" => {
+                has_cmd_mod = true;
+                1
+            }
+            "Alt" => {
+                has_cmd_mod = true;
+                2
+            }
+            "Shift" => 3,
+            _ => return false,
+        };
+        if seen_mods[idx] {
+            return false;
+        }
+        seen_mods[idx] = true;
+    }
+    if !has_cmd_mod {
+        return false;
+    }
+    let key = parts[parts.len() - 1];
+    if key.is_empty() || key.len() > 12 {
+        return false;
+    }
+    if matches!(key, "Super" | "Ctrl" | "Alt" | "Shift") {
+        return false;
+    }
+    if key.len() == 1 {
+        return key.bytes().all(|b| b.is_ascii_graphic());
+    }
+    matches!(
+        key,
+        "Esc"
+            | "Backspace"
+            | "Tab"
+            | "Enter"
+            | "Space"
+            | "Up"
+            | "Down"
+            | "Left"
+            | "Right"
+            | "Del"
+            | "Home"
+            | "End"
+            | "PgUp"
+            | "PgDn"
+            | "F1"
+            | "F2"
+            | "F3"
+            | "F4"
+            | "F5"
+            | "F6"
+            | "F7"
+            | "F8"
+            | "F9"
+            | "F10"
+            | "F11"
+            | "F12"
+    )
+}
+
+pub fn is_sensitive_window_info(class: &str, title: &str) -> bool {
+    let cls = class.to_ascii_lowercase();
+    let ttl = title.to_ascii_lowercase();
+    const SENSITIVE_CLASSES: &[&str] = &[
+        "pinentry",
+        "polkit",
+        "askpass",
+        "1password",
+        "bitwarden",
+        "keepass",
+        "proton",
+        "kwallet",
+        "gcr-prompter",
+        "gnome-keyring",
+        "hyprlock",
+        "kuwai-auth",
+    ];
+    if SENSITIVE_CLASSES.iter().any(|p| cls.contains(p)) {
+        return true;
+    }
+    const SENSITIVE_TITLES: &[&str] = &[
+        "password",
+        "passphrase",
+        "unlock",
+        "sign in",
+        "authenticate",
+    ];
+    SENSITIVE_TITLES.iter().any(|p| ttl.contains(p))
+}
+
+pub fn is_sensitive_pty_proc_name(comm: &str) -> bool {
+    let name = comm.trim().to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "sudo"
+            | "doas"
+            | "su"
+            | "passwd"
+            | "ssh"
+            | "gpg"
+            | "gpg-agent"
+            | "pinentry"
+            | "pinentry-tty"
+            | "pinentry-curses"
+            | "pinentry-gtk"
+            | "pinentry-qt"
+            | "systemd-ask-pas"
+            | "systemd-ask-password"
+            | "cryptsetup"
+            | "pkexec"
+            | "age"
+            | "pass"
+            | "rbw"
+            | "bw"
+            | "op"
+    )
+}
+
+fn any_user_pty_suppressing_echo_or_auth() -> bool {
+    let Ok(entries) = fs::read_dir("/dev/pts") else {
+        return false;
+    };
+    let my_uid = rustix::process::getuid().as_raw();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.is_empty() || !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.uid() != my_uid {
+            continue;
+        }
+        let Ok(fd) = rustix::fs::open(
+            entry.path(),
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOCTTY | rustix::fs::OFlags::NONBLOCK,
+            rustix::fs::Mode::empty(),
+        ) else {
+            continue;
+        };
+        if let Ok(termios) = rustix::termios::tcgetattr(&fd) {
+            if !termios
+                .local_modes
+                .contains(rustix::termios::LocalModes::ECHO)
+                && termios
+                    .local_modes
+                    .contains(rustix::termios::LocalModes::ICANON)
+            {
+                return true;
+            }
+        }
+        if let Ok(pgid) = rustix::termios::tcgetpgrp(&fd) {
+            let comm_path = format!("/proc/{}/comm", pgid.as_raw_nonzero());
+            if let Ok(comm) = fs::read_to_string(comm_path) {
+                if is_sensitive_pty_proc_name(&comm) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_password_context_active(active_win: Option<(&str, &str)>) -> bool {
+    if let Some((cls, title)) = active_win {
+        if is_sensitive_window_info(cls, title) {
+            return true;
+        }
+    } else if let Some(w) = active_window() {
+        if is_sensitive_window_info(&w.class, &w.title) {
+            return true;
+        }
+    }
+    any_user_pty_suppressing_echo_or_auth()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -865,7 +1214,7 @@ fn spawn_hypr_event_listener(
     paused_total_ms: Arc<AtomicU64>,
     bounds: Rect,
     tracked_monitors: Vec<(String, Rect)>,
-    initial_monitor: Option<String>,
+    current_monitor: Arc<Mutex<Option<String>>>,
     samples: Arc<Mutex<Vec<TimedCursorSample>>>,
     keystrokes: Arc<Mutex<Vec<TimedKeystroke>>>,
     monitor_switches: Arc<Mutex<Vec<TimedMonitorSwitch>>>,
@@ -875,7 +1224,7 @@ fn spawn_hypr_event_listener(
         return;
     };
     thread::spawn(move || {
-        let mut current_monitor = initial_monitor;
+        let mut active_win: Option<(String, String)> = active_window().map(|w| (w.class, w.title));
         while !stop.load(Ordering::Relaxed) {
             let Ok(stream) = UnixStream::connect(&sock_path) else {
                 thread::sleep(Duration::from_millis(200));
@@ -885,41 +1234,37 @@ fn spawn_hypr_event_listener(
             let mut reader = BufReader::new(stream);
             let mut line = String::new();
             while !stop.load(Ordering::Relaxed) {
-                line.clear();
                 match reader.read_line(&mut line) {
                     Ok(0) => break,
                     Ok(_) => {
+                        let owned_line = std::mem::take(&mut line);
                         if paused.load(Ordering::Relaxed) {
                             continue;
                         }
-                        let trimmed = line.trim();
+                        let trimmed = owned_line.trim();
                         if let Some(rest) = trimmed.strip_prefix("focusedmon>>") {
                             if let Some(mon_name) = rest.split(',').next().map(str::trim) {
                                 if !mon_name.is_empty()
                                     && tracked_monitors.iter().any(|(n, _)| n == mon_name)
                                 {
-                                    let changed = current_monitor.as_deref() != Some(mon_name);
-                                    if changed {
-                                        if let Some(prev) =
-                                            current_monitor.replace(mon_name.to_string())
-                                        {
-                                            if let Ok(mut list) = monitor_switches.lock() {
-                                                list.push(TimedMonitorSwitch {
-                                                    realtime_us: now_realtime_us(),
-                                                    paused_offset_ms: paused_total_ms
-                                                        .load(Ordering::Relaxed),
-                                                    from_monitor: prev,
-                                                    to_monitor: mon_name.to_string(),
-                                                });
-                                            }
-                                        }
-                                    }
+                                    record_monitor_switch(
+                                        &current_monitor,
+                                        &monitor_switches,
+                                        &paused_total_ms,
+                                        mon_name,
+                                    );
                                 }
                             }
                             continue;
                         }
                         if let Some(win_info) = trimmed.strip_prefix("activewindow>>") {
-                            let win_class = win_info.split(',').next().unwrap_or("");
+                            let (win_class, win_title) =
+                                win_info.split_once(',').unwrap_or((win_info, ""));
+                            active_win = if win_class.is_empty() && win_title.is_empty() {
+                                None
+                            } else {
+                                Some((win_class.to_string(), win_title.to_string()))
+                            };
                             let inferred = infer_cursor_shape(win_class, false);
                             if let Ok(mut cur) = cursor_shape_state.lock() {
                                 *cur = Some(inferred.to_string());
@@ -961,7 +1306,8 @@ fn spawn_hypr_event_listener(
                                         None => continue,
                                     }
                                 } else {
-                                    (bounds, current_monitor.clone())
+                                    let mon = current_monitor.lock().ok().and_then(|g| g.clone());
+                                    (bounds, mon)
                                 };
                                 let bx = active_bounds.x as f64;
                                 let by = active_bounds.y as f64;
@@ -999,7 +1345,11 @@ fn spawn_hypr_event_listener(
                             }
                         } else if let Some(label) = key_payload {
                             let clean = label.trim();
-                            if !clean.is_empty() {
+                            if is_valid_shortcut_label(clean)
+                                && !is_password_context_active(
+                                    active_win.as_ref().map(|(c, t)| (c.as_str(), t.as_str())),
+                                )
+                            {
                                 if let Ok(mut list) = keystrokes.lock() {
                                     list.push(TimedKeystroke {
                                         realtime_us: now_realtime_us(),
@@ -1043,11 +1393,23 @@ fn clear_marker_if_matches(marker_path: &Path, project_id: &str) {
     }
 }
 
+#[cfg(test)]
 fn recover_orphaned_recordings_in(
     mdir: &Path,
     pdir: &Path,
     marker_path: &Path,
     spawn_jobs: bool,
+) -> Vec<String> {
+    recover_orphaned_recordings_with_callbacks(mdir, pdir, marker_path, spawn_jobs, None, None)
+}
+
+fn recover_orphaned_recordings_with_callbacks(
+    mdir: &Path,
+    pdir: &Path,
+    marker_path: &Path,
+    spawn_jobs: bool,
+    on_change: Option<CatalogCallback>,
+    on_prep: Option<MediaPrepCallback>,
 ) -> Vec<String> {
     let mut recovered = Vec::new();
     let Ok(entries) = fs::read_dir(mdir) else {
@@ -1088,6 +1450,30 @@ fn recover_orphaned_recordings_in(
             clear_marker_if_matches(marker_path, &meta.project_id);
             continue;
         };
+        let recovered_telemetry = {
+            let journal_path = mdir.join(format!("{}.telemetry.jsonl", meta.project_id));
+            let origin_us = parse_first_frame_ts(&ts_path)
+                .map(|(mono, _)| mono)
+                .unwrap_or(0);
+            if journal_path.is_file() {
+                let sidecar = crate::telemetry::read_telemetry_journal(
+                    &journal_path,
+                    origin_us,
+                    w,
+                    h,
+                    meta.fps,
+                    dur_ms.max(500),
+                );
+                let _ = fs::remove_file(&journal_path);
+                if sidecar.samples.is_empty() && sidecar.keystrokes.is_empty() {
+                    None
+                } else {
+                    Some(sidecar)
+                }
+            } else {
+                None
+            }
+        };
         let proj = VideoProject {
             id: meta.project_id.clone(),
             revision: 1,
@@ -1098,6 +1484,7 @@ fn recover_orphaned_recordings_in(
             peaks_path: None,
             poster_path: None,
             webcam_path: None,
+            webcam_offset_ms: None,
             telemetry_path: None,
             cursor_baked_in: meta.cursor_baked_in,
             audio_tracks: meta.audio_tracks,
@@ -1116,6 +1503,7 @@ fn recover_orphaned_recordings_in(
                 speed_ramps: Vec::new(),
             },
             zooms: Vec::new(),
+            masks: Vec::new(),
             chapters: Vec::new(),
             transition: "cut".into(),
             smooth_cursor: true,
@@ -1132,14 +1520,21 @@ fn recover_orphaned_recordings_in(
             monitor_tracks: Vec::new(),
             monitor_switches: Vec::new(),
             monitor_transition_ms: 320,
-            telemetry: None,
+            telemetry: recovered_telemetry,
         };
         if save_project(pdir, &ReaperProject::Video(proj.clone())).is_ok() {
             let _ = fs::remove_file(&path);
             let _ = fs::remove_file(&ts_path);
             clear_marker_if_matches(marker_path, &meta.project_id);
             if spawn_jobs {
-                spawn_post_capture_jobs(proj.id.clone(), meta.video_path.clone(), None);
+                spawn_post_capture_jobs(
+                    proj.id.clone(),
+                    meta.video_path.clone(),
+                    proj.duration_ms,
+                    Vec::new(),
+                    on_change.clone(),
+                    on_prep.clone(),
+                );
             }
             recovered.push(proj.id);
         }
@@ -1173,6 +1568,7 @@ impl RecorderController {
             active: Mutex::new(None),
             replay: Mutex::new(None),
             on_catalog_change: Mutex::new(None),
+            on_media_prep: Mutex::new(None),
         }
     }
 
@@ -1180,16 +1576,26 @@ impl RecorderController {
         *lock_unpoison(&self.on_catalog_change) = Some(cb);
     }
 
+    pub fn set_on_media_prep(&self, cb: MediaPrepCallback) {
+        *lock_unpoison(&self.on_media_prep) = Some(cb);
+    }
+
     fn catalog_callback(&self) -> Option<CatalogCallback> {
         lock_unpoison(&self.on_catalog_change).clone()
     }
 
+    fn media_prep_callback(&self) -> Option<MediaPrepCallback> {
+        lock_unpoison(&self.on_media_prep).clone()
+    }
+
     pub fn recover_orphaned_recordings(&self) -> Vec<String> {
-        recover_orphaned_recordings_in(
+        recover_orphaned_recordings_with_callbacks(
             &media_dir(),
             &projects_dir(),
             &recording_marker_path(),
             true,
+            self.catalog_callback(),
+            self.media_prep_callback(),
         )
     }
 
@@ -1211,7 +1617,7 @@ impl RecorderController {
         CaptureCapabilities {
             has_grim: has_cmd("grim"),
             has_slurp: has_cmd("slurp"),
-            has_gsr: has_cmd("gpu-screen-recorder"),
+            has_gsr: GsrCaptureBackend::probe_version().is_some() || has_cmd("gpu-screen-recorder"),
             has_ffmpeg: has_cmd("ffmpeg"),
             has_wl_copy: has_cmd("wl-copy"),
             has_nvenc: enc_list.contains("hevc_nvenc") || enc_list.contains("h264_nvenc"),
@@ -1463,35 +1869,40 @@ impl RecorderController {
                             .ok_or_else(|| "no target window found for capture".to_string())?
                     };
                     logical_bounds = win.rect();
-                    region_rect = scale_logical_rect_for_monitor(&logical_bounds, &mons);
-                    capture_dims = (
-                        region_rect.width.max(2) as u32,
-                        region_rect.height.max(2) as u32,
-                    );
+                    // gpu-screen-recorder 6+ scales Wayland logical region coordinates internally.
+                    region_rect = logical_bounds;
+                    let phys = scale_logical_rect_for_monitor(&logical_bounds, &mons);
+                    capture_dims = (phys.width.max(2) as u32, phys.height.max(2) as u32);
                     "region".into()
                 }
                 CaptureSource::Region => {
-                    let out = Command::new("slurp")
-                        .output()
-                        .map_err(|e| format!("slurp failed: {e}"))?;
-                    if !out.status.success() {
-                        return Err("selection cancelled".into());
-                    }
-                    let geom = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    let r = parse_slurp_rect(&geom)
-                        .ok_or_else(|| "invalid selection geometry".to_string())?;
+                    let r = if let Some(preselected) = opts.region {
+                        preselected
+                    } else {
+                        let out = Command::new("slurp")
+                            .output()
+                            .map_err(|e| format!("slurp failed: {e}"))?;
+                        if !out.status.success() {
+                            return Err("selection cancelled".into());
+                        }
+                        let geom = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        parse_slurp_rect(&geom)
+                            .ok_or_else(|| "invalid selection geometry".to_string())?
+                    };
                     logical_bounds = r;
-                    region_rect = scale_logical_rect_for_monitor(&logical_bounds, &mons);
-                    capture_dims = (
-                        region_rect.width.max(2) as u32,
-                        region_rect.height.max(2) as u32,
-                    );
+                    region_rect = logical_bounds;
+                    let phys = scale_logical_rect_for_monitor(&logical_bounds, &mons);
+                    capture_dims = (phys.width.max(2) as u32, phys.height.max(2) as u32);
                     "region".into()
                 }
             }
         };
 
-        let cursor_baked_in = is_software_cursor_active();
+        let cursor_baked_in = selected_mon
+            .as_ref()
+            .and_then(|m| m.hardware_cursors_in_use)
+            .map(|hw| !hw)
+            .unwrap_or_else(is_software_cursor_active);
         let (args, audio_tracks) = build_gsr_args_with_ipc(
             &window_arg,
             &opts,
@@ -1532,15 +1943,16 @@ impl RecorderController {
             return Err(format!("gpu-screen-recorder failed ({exit_st}): {log_msg}"));
         }
 
-        let (webcam_child, webcam_path) = if opts.webcam_enabled {
+        let (webcam_child, webcam_path, webcam_started_realtime_us) = if opts.webcam_enabled {
             let cam_dev = opts.camera_device.as_deref().unwrap_or("/dev/video0");
             let wpath = mdir.join(format!("{id}.cam.mp4"));
+            let w_ts = now_realtime_us();
             match spawn_v4l2_webcam(cam_dev, &wpath) {
-                Some(c) => (Some(c), Some(wpath)),
-                None => (None, None),
+                Some(c) => (Some(c), Some(wpath), Some(w_ts)),
+                None => (None, None, None),
             }
         } else {
-            (None, None)
+            (None, None, None)
         };
 
         let primary_monitor_name = selected_mon.as_ref().map(|m| m.name.clone());
@@ -1635,18 +2047,23 @@ impl RecorderController {
             let initial_shape =
                 active_window().map(|w| infer_cursor_shape(&w.class, false).to_string());
             let cursor_shape_state = Arc::new(Mutex::new(initial_shape));
+            let current_monitor = Arc::new(Mutex::new(primary_monitor_name.clone()));
             let stop_c = Arc::clone(&stop_flag);
             let paused_c = Arc::clone(&paused_flag);
             let paused_tot_c = Arc::clone(&paused_total_ms);
             let samples_c = Arc::clone(&samples);
             let shape_c = Arc::clone(&cursor_shape_state);
+            let cur_mon_c = Arc::clone(&current_monitor);
+            let mon_sw_c = Arc::clone(&monitor_switches);
             let bounds = logical_bounds;
             let tracked_c = tracked_monitors.clone();
             let primary_c = primary_monitor_name.clone();
             thread::spawn(move || {
+                const CURSOR_SWITCH_DWELL: Duration = Duration::from_millis(180);
                 let mut last_emitted_pos: Option<(f64, f64)> = None;
                 let mut last_emitted_monitor: Option<String> = None;
                 let mut last_emitted_at: Option<Instant> = None;
+                let mut pending_switch: Option<(String, Instant)> = None;
                 let mut dwell_ticks: u32 = 0;
                 let poll_period = Duration::from_secs_f64(1.0 / 60.0);
                 while !stop_c.load(Ordering::Relaxed) {
@@ -1661,6 +2078,36 @@ impl RecorderController {
                             } else {
                                 (bounds, primary_c.clone())
                             };
+                            if tracked_c.len() > 1 {
+                                if let Some(ref target_name) = active_mon {
+                                    let is_different = cur_mon_c.lock().ok().is_some_and(|cur| {
+                                        cur.as_deref() != Some(target_name.as_str())
+                                    });
+                                    if is_different {
+                                        let should_switch = match &pending_switch {
+                                            Some((name, since)) if name == target_name => {
+                                                since.elapsed() >= CURSOR_SWITCH_DWELL
+                                            }
+                                            _ => {
+                                                pending_switch =
+                                                    Some((target_name.clone(), Instant::now()));
+                                                false
+                                            }
+                                        };
+                                        if should_switch {
+                                            record_monitor_switch(
+                                                &cur_mon_c,
+                                                &mon_sw_c,
+                                                &paused_tot_c,
+                                                target_name,
+                                            );
+                                            pending_switch = None;
+                                        }
+                                    } else {
+                                        pending_switch = None;
+                                    }
+                                }
+                            }
                             let nx = ((px - active_bounds.x as f64)
                                 / active_bounds.width.max(1) as f64)
                                 .clamp(0.0, 1.0);
@@ -1712,7 +2159,7 @@ impl RecorderController {
                 Arc::clone(&paused_total_ms),
                 logical_bounds,
                 tracked_monitors,
-                primary_monitor_name.clone(),
+                current_monitor,
                 Arc::clone(&samples),
                 Arc::clone(&keystrokes),
                 Arc::clone(&monitor_switches),
@@ -1750,15 +2197,14 @@ impl RecorderController {
                 }
             }
         };
-        let sanitized_target: String = target_label
-            .chars()
-            .filter(|c| *c != '\t' && *c != '\n' && *c != '\r')
-            .collect();
-        let marker_content = format!(
-            "{id}\t{started_epoch}\t{sanitized_target}\t{}\n",
-            child.id()
+        write_recording_marker(
+            &marker_path,
+            &id,
+            started_epoch,
+            target_label,
+            child.id(),
+            false,
         );
-        let _ = write_file_durable(&marker_path, marker_content.as_bytes());
         *guard = Some(ActiveRecording {
             project_id: id,
             video_path,
@@ -1773,6 +2219,7 @@ impl RecorderController {
             primary_monitor_rect,
             webcam_child,
             webcam_path,
+            webcam_started_realtime_us,
             started_at,
             started_realtime_us,
             paused_at: None,
@@ -1809,10 +2256,23 @@ impl RecorderController {
         }
         let (px, py) =
             cursor_position().ok_or_else(|| "cannot read cursor position".to_string())?;
-        let nx = ((px - rec.logical_bounds.x as f64) / rec.logical_bounds.width.max(1) as f64)
-            .clamp(0.0, 1.0);
-        let ny = ((py - rec.logical_bounds.y as f64) / rec.logical_bounds.height.max(1) as f64)
-            .clamp(0.0, 1.0);
+        let mut tracked = Vec::new();
+        if let Some(ref pname) = rec.primary_monitor_name {
+            tracked.push((pname.clone(), rec.primary_monitor_rect));
+        }
+        for em in &rec.extra_monitors {
+            tracked.push((em.name.clone(), em.rect));
+        }
+        let (bounds, mon_name) = if tracked.len() > 1 {
+            match monitor_for_point(&tracked, px, py) {
+                Some((name, rect)) => (*rect, Some(name.clone())),
+                None => (rec.logical_bounds, rec.primary_monitor_name.clone()),
+            }
+        } else {
+            (rec.logical_bounds, rec.primary_monitor_name.clone())
+        };
+        let nx = ((px - bounds.x as f64) / bounds.width.max(1) as f64).clamp(0.0, 1.0);
+        let ny = ((py - bounds.y as f64) / bounds.height.max(1) as f64).clamp(0.0, 1.0);
         let click_shape = active_window()
             .map(|w| infer_cursor_shape(&w.class, true).to_string())
             .or_else(|| Some("pointer".into()));
@@ -1824,7 +2284,7 @@ impl RecorderController {
                 y: ny,
                 clicked: true,
                 button: Some(button.unwrap_or_else(|| "left".into())),
-                monitor: rec.primary_monitor_name.clone(),
+                monitor: mon_name,
                 shape: click_shape,
             });
         }
@@ -1863,6 +2323,8 @@ impl RecorderController {
                     y: em.rect.y,
                     width: em.width,
                     height: em.height,
+                    logical_width: Some(em.rect.width.max(2) as u32),
+                    logical_height: Some(em.rect.height.max(2) as u32),
                     video_path: em.video_path.to_string_lossy().into_owned(),
                     proxy_path: None,
                     first_frame_offset_ms,
@@ -1875,7 +2337,7 @@ impl RecorderController {
         let metadata = has_video
             .then(|| probe_video_metadata(&rec.video_path))
             .flatten();
-        if !has_video || (interrupted && metadata.is_none()) {
+        if !has_video || metadata.is_none() {
             let log_tail = fs::read_to_string(&rec.log_path).unwrap_or_default();
             let _ = fs::remove_file(&rec.log_path);
             let _ = fs::remove_file(&rec.sidecar_path);
@@ -1957,12 +2419,6 @@ impl RecorderController {
         if let Ok(json) = serde_json::to_string_pretty(&sidecar) {
             let _ = write_file_durable(&rec.telemetry_path, json.as_bytes());
         }
-        let zooms = if rec.auto_zoom {
-            generate_auto_zooms(&samples, duration_ms, 1.65)
-        } else {
-            Vec::new()
-        };
-
         let saved_webcam = rec.webcam_path.as_ref().and_then(|p| {
             if p.exists() && fs::metadata(p).map(|m| m.len()).unwrap_or(0) > 1024 {
                 Some(p.to_string_lossy().into_owned())
@@ -1971,11 +2427,21 @@ impl RecorderController {
                 None
             }
         });
+        let webcam_offset_ms = saved_webcam.as_ref().and_then(|_| {
+            rec.webcam_started_realtime_us.map(|w_us| {
+                let delta_us = i128::from(w_us) - i128::from(anchor_realtime_us);
+                i64::try_from(delta_us / 1000).unwrap_or(0)
+            })
+        });
         let webcam = WebcamConfig {
             enabled: rec.webcam_enabled || saved_webcam.is_some(),
             ..WebcamConfig::default()
         };
 
+        let extra_proxy_inputs: Vec<(String, PathBuf)> = saved_extra_tracks
+            .iter()
+            .map(|t| (t.name.clone(), PathBuf::from(&t.video_path)))
+            .collect();
         let mut monitor_tracks = Vec::new();
         if !saved_extra_tracks.is_empty() {
             if let Some(ref pname) = rec.primary_monitor_name {
@@ -1985,6 +2451,8 @@ impl RecorderController {
                     y: rec.primary_monitor_rect.y,
                     width: probed_w,
                     height: probed_h,
+                    logical_width: Some(rec.primary_monitor_rect.width.max(2) as u32),
+                    logical_height: Some(rec.primary_monitor_rect.height.max(2) as u32),
                     video_path: rec.video_path.to_string_lossy().into_owned(),
                     proxy_path: None,
                     first_frame_offset_ms: None,
@@ -2006,6 +2474,18 @@ impl RecorderController {
             .collect();
         monitor_switches.sort_by_key(|sw| sw.t_ms);
 
+        let zooms = if rec.auto_zoom {
+            generate_auto_zooms_with_telemetry(
+                &samples,
+                &keystrokes,
+                duration_ms,
+                1.65,
+                &monitor_switches,
+            )
+        } else {
+            Vec::new()
+        };
+
         let proj = VideoProject {
             id: rec.project_id.clone(),
             revision: 1,
@@ -2020,6 +2500,7 @@ impl RecorderController {
             peaks_path: None,
             poster_path: None,
             webcam_path: saved_webcam,
+            webcam_offset_ms,
             telemetry_path: Some(rec.telemetry_path.to_string_lossy().into_owned()),
             cursor_baked_in: rec.cursor_baked_in,
             audio_tracks: rec.audio_tracks.clone(),
@@ -2038,6 +2519,7 @@ impl RecorderController {
                 speed_ramps: Vec::new(),
             },
             zooms,
+            masks: Vec::new(),
             chapters: Vec::new(),
             transition: "cut".into(),
             smooth_cursor: true,
@@ -2060,12 +2542,27 @@ impl RecorderController {
             .map_err(|e| e.to_string())?;
         let _ = fs::remove_file(&rec.sidecar_path);
         let _ = fs::remove_file(first_frame_path(&rec.video_path));
+        if !interrupted {
+            let safe_title: String = proj
+                .title
+                .chars()
+                .filter(|c| *c != '\t' && *c != '\n' && *c != '\r')
+                .collect();
+            let saved_line = format!(
+                "{}\t{}\t{}\t{}\n",
+                proj.id, proj.duration_ms, safe_title, proj.video_path
+            );
+            let _ = write_file_durable(&recording_saved_marker_path(), saved_line.as_bytes());
+        }
 
-        // Kick off non-blocking background proxy + peaks + poster generation
+        // Kick off non-blocking background proxy + peaks + poster generation (including extra monitors)
         spawn_post_capture_jobs(
             rec.project_id.clone(),
             rec.video_path.clone(),
+            proj.duration_ms,
+            extra_proxy_inputs,
             self.catalog_callback(),
+            self.media_prep_callback(),
         );
 
         Ok(proj)
@@ -2098,14 +2595,6 @@ impl RecorderController {
                 Duration::from_secs(2),
             );
         }
-        if let Some(ref wc) = rec.webcam_child {
-            let sig = if next_paused {
-                rustix::process::Signal::STOP
-            } else {
-                rustix::process::Signal::CONT
-            };
-            signal_child(wc, sig);
-        }
         if let Some(p_at) = rec.paused_at.take() {
             let delta = p_at.elapsed().as_millis() as u64;
             rec.paused_total_ms.fetch_add(delta, Ordering::Relaxed);
@@ -2114,6 +2603,19 @@ impl RecorderController {
             rec.paused_at = Some(Instant::now());
             rec.paused_flag.store(true, Ordering::Relaxed);
         }
+        let target_label = rec
+            .primary_monitor_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("the screen");
+        write_recording_marker(
+            &rec.marker_path,
+            &rec.project_id,
+            rec.started_realtime_us / 1_000_000,
+            target_label,
+            rec.child.id(),
+            rec.paused_at.is_some(),
+        );
         drop(guard);
         Ok(self.status())
     }
@@ -2135,15 +2637,16 @@ impl RecorderController {
         let _ = fs::remove_file(&ipc_socket);
 
         let secs = opts.seconds.clamp(10, 600);
+        let replay_storage = if secs > 120 { "disk" } else { "ram" };
         let mut args = vec![
             "-w".into(),
             target_mon,
             "-f".into(),
-            opts.fps.clamp(30, 120).to_string(),
+            opts.fps.clamp(30, 240).to_string(),
             "-r".into(),
             secs.to_string(),
             "-replay-storage".into(),
-            "ram".into(),
+            replay_storage.into(),
             "-k".into(),
             "hevc".into(),
             "-q".into(),
@@ -2301,8 +2804,9 @@ pub fn build_gsr_args_with_ipc(
     rect: Rect,
     ipc_socket: Option<&Path>,
 ) -> (Vec<String>, Vec<String>) {
-    let clamped_fps = opts.fps.clamp(24, 120);
-    let keyint = clamped_fps.to_string();
+    let clamped_fps = opts.fps.clamp(24, 240);
+    // gpu-screen-recorder `-keyint` takes seconds, not frames; 1s keeps seeking and cuts instant.
+    let keyint = "1".to_string();
     let (codec, pixfmt, quality) = match opts.preset.as_str() {
         "sharp" => ("hevc", "yuv444", "very_high"),
         "showcase" => ("av1", "yuv420", "very_high"),
@@ -2338,6 +2842,10 @@ pub fn build_gsr_args_with_ipc(
     if let Some(sock) = ipc_socket {
         args.push("-ipc".into());
         args.push(sock.to_string_lossy().into_owned());
+    }
+    if window_arg == "portal" {
+        args.push("-restore-portal-session".into());
+        args.push("yes".into());
     }
     if window_arg == "region" {
         args.push("-region".into());
@@ -2405,7 +2913,7 @@ fn patch_project_derivatives(
         return;
     }
     let pdir = projects_dir();
-    for _ in 0..4 {
+    for _ in 0..20 {
         let Ok(ReaperProject::Video(mut vp)) = crate::project::load_project(&pdir, project_id)
         else {
             return;
@@ -2441,24 +2949,331 @@ fn patch_project_derivatives(
     }
 }
 
+fn patch_monitor_track_proxies(
+    project_id: &str,
+    track_proxies: &[(String, PathBuf)],
+    on_change: &Option<CatalogCallback>,
+) {
+    if track_proxies.is_empty() {
+        return;
+    }
+    let pdir = projects_dir();
+    for _ in 0..20 {
+        let Ok(ReaperProject::Video(mut vp)) = crate::project::load_project(&pdir, project_id)
+        else {
+            return;
+        };
+        let expected = Some(vp.revision);
+        let mut changed = false;
+        for (mon_name, proxy_path) in track_proxies {
+            let ps = proxy_path.to_string_lossy().into_owned();
+            for tr in &mut vp.monitor_tracks {
+                if &tr.name == mon_name && tr.proxy_path.as_deref() != Some(ps.as_str()) {
+                    tr.proxy_path = Some(ps.clone());
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return;
+        }
+        match save_project_cas(&pdir, &ReaperProject::Video(vp), expected) {
+            Ok(_) => {
+                if let Some(cb) = on_change {
+                    cb();
+                }
+                return;
+            }
+            Err(crate::project::SaveError::Conflict { .. }) => {
+                thread::sleep(Duration::from_millis(80));
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+fn safe_monitor_slug(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+pub fn ensure_missing_monitor_proxies(
+    project_id: String,
+    missing: Vec<(String, PathBuf)>,
+    on_change: Option<CatalogCallback>,
+    on_prep: Option<MediaPrepCallback>,
+) {
+    if missing.is_empty() {
+        return;
+    }
+    thread::spawn(move || {
+        let total = missing.len().max(1);
+        let mut ready = Vec::new();
+        for (idx, (mon_name, src_path)) in missing.into_iter().enumerate() {
+            if !src_path.is_file() {
+                continue;
+            }
+            let slug = safe_monitor_slug(&mon_name);
+            let proxy_dest = proxy_cache_dir().join(format!("{project_id}.mon-{slug}.proxy.mp4"));
+            if proxy_dest.is_file()
+                && fs::metadata(&proxy_dest).map(|m| m.len()).unwrap_or(0) > 1024
+            {
+                ready.push((mon_name, proxy_dest));
+                continue;
+            }
+            let duration_ms = probe_video_metadata(&src_path)
+                .map(|(_, _, d)| d)
+                .unwrap_or(0);
+            let mut last_overall = ((idx * 100) / total).min(99) as u8;
+            if let Some(cb) = &on_prep {
+                cb(MediaPrepProgress {
+                    project_id: project_id.clone(),
+                    phase: "tracks".into(),
+                    phase_pct: 0,
+                    overall_pct: last_overall,
+                    ready_poster: true,
+                    ready_peaks: true,
+                    ready_proxy: true,
+                    done: false,
+                    error: None,
+                });
+            }
+            let done = generate_preview_proxy_to_with_progress(
+                &src_path,
+                &proxy_dest,
+                duration_ms,
+                |pct| {
+                    let overall = (((idx * 100) + usize::from(pct)) / total).min(99) as u8;
+                    if overall > last_overall {
+                        last_overall = overall;
+                        if let Some(cb) = &on_prep {
+                            cb(MediaPrepProgress {
+                                project_id: project_id.clone(),
+                                phase: "tracks".into(),
+                                phase_pct: pct,
+                                overall_pct: overall,
+                                ready_poster: true,
+                                ready_peaks: true,
+                                ready_proxy: true,
+                                done: false,
+                                error: None,
+                            });
+                        }
+                    }
+                },
+            );
+            if let Some(done_path) = done {
+                ready.push((mon_name, done_path));
+            }
+        }
+        patch_monitor_track_proxies(&project_id, &ready, &on_change);
+        if let Some(cb) = &on_prep {
+            cb(MediaPrepProgress {
+                project_id,
+                phase: "ready".into(),
+                phase_pct: 100,
+                overall_pct: 100,
+                ready_poster: true,
+                ready_peaks: true,
+                ready_proxy: true,
+                done: true,
+                error: None,
+            });
+        }
+    });
+}
+
+fn emit_prep(cb: &Option<MediaPrepCallback>, progress: MediaPrepProgress) {
+    if let Some(f) = cb {
+        f(progress);
+    }
+}
+
 fn spawn_post_capture_jobs(
     project_id: String,
     video_path: PathBuf,
+    duration_ms: u64,
+    extra_monitors: Vec<(String, PathBuf)>,
     on_change: Option<CatalogCallback>,
+    on_prep: Option<MediaPrepCallback>,
 ) {
     thread::spawn(move || {
+        let dur_ms = if duration_ms > 0 {
+            duration_ms
+        } else {
+            probe_video_metadata(&video_path)
+                .map(|(_, _, d)| d)
+                .unwrap_or(0)
+        };
+        let extra_list: Vec<(String, PathBuf)> = extra_monitors
+            .into_iter()
+            .filter(|(_, p)| p.is_file())
+            .collect();
+        let total_proxy_tracks = (1 + extra_list.len()).max(1);
+
+        emit_prep(
+            &on_prep,
+            MediaPrepProgress {
+                project_id: project_id.clone(),
+                phase: "poster".into(),
+                phase_pct: 0,
+                overall_pct: 0,
+                ready_poster: false,
+                ready_peaks: false,
+                ready_proxy: false,
+                done: false,
+                error: None,
+            },
+        );
+
         // Publish fast poster first so Library cards render immediately
         let poster = generate_poster_frame(&video_path, &project_id);
+        let ready_poster = poster.is_some();
         patch_project_derivatives(&project_id, None, None, poster.as_ref(), &on_change);
+        emit_prep(
+            &on_prep,
+            MediaPrepProgress {
+                project_id: project_id.clone(),
+                phase: "peaks".into(),
+                phase_pct: 0,
+                overall_pct: 2,
+                ready_poster,
+                ready_peaks: false,
+                ready_proxy: false,
+                done: false,
+                error: None,
+            },
+        );
 
-        let peaks = generate_audio_peaks(&video_path, &project_id, 600);
-        let proxy = generate_preview_proxy(&video_path, &project_id);
-        patch_project_derivatives(
-            &project_id,
-            proxy.as_ref(),
-            peaks.as_ref(),
-            None,
-            &on_change,
+        let mut last_overall: u8 = 2;
+        let peaks =
+            generate_audio_peaks_with_progress(&video_path, &project_id, 600, dur_ms, |pct| {
+                let overall = 2 + ((u16::from(pct) * 8) / 100) as u8;
+                if overall > last_overall {
+                    last_overall = overall;
+                    emit_prep(
+                        &on_prep,
+                        MediaPrepProgress {
+                            project_id: project_id.clone(),
+                            phase: "peaks".into(),
+                            phase_pct: pct,
+                            overall_pct: overall.min(10),
+                            ready_poster,
+                            ready_peaks: false,
+                            ready_proxy: false,
+                            done: false,
+                            error: None,
+                        },
+                    );
+                }
+            });
+        let ready_peaks = peaks.is_some();
+        if ready_peaks {
+            patch_project_derivatives(&project_id, None, peaks.as_ref(), None, &on_change);
+        }
+        last_overall = last_overall.max(10);
+        emit_prep(
+            &on_prep,
+            MediaPrepProgress {
+                project_id: project_id.clone(),
+                phase: "proxy".into(),
+                phase_pct: 0,
+                overall_pct: last_overall,
+                ready_poster,
+                ready_peaks,
+                ready_proxy: false,
+                done: false,
+                error: None,
+            },
+        );
+
+        let proxy_path = proxy_cache_dir().join(format!("{project_id}.proxy.mp4"));
+        let proxy =
+            generate_preview_proxy_to_with_progress(&video_path, &proxy_path, dur_ms, |pct| {
+                let proxy_slice = ((usize::from(pct) * 90) / (total_proxy_tracks * 100)) as u8;
+                let overall = (10 + proxy_slice).min(99);
+                if overall > last_overall || pct == 99 {
+                    last_overall = last_overall.max(overall);
+                    emit_prep(
+                        &on_prep,
+                        MediaPrepProgress {
+                            project_id: project_id.clone(),
+                            phase: "proxy".into(),
+                            phase_pct: pct,
+                            overall_pct: last_overall,
+                            ready_poster,
+                            ready_peaks,
+                            ready_proxy: false,
+                            done: false,
+                            error: None,
+                        },
+                    );
+                }
+            });
+        let ready_proxy = proxy.is_some();
+        patch_project_derivatives(&project_id, proxy.as_ref(), None, None, &on_change);
+
+        let mut extra_proxies = Vec::new();
+        for (idx, (mon_name, extra_path)) in extra_list.into_iter().enumerate() {
+            let track_num = idx + 1;
+            let slug = safe_monitor_slug(&mon_name);
+            let dest = proxy_cache_dir().join(format!("{project_id}.mon-{slug}.proxy.mp4"));
+            let extra_dur = probe_video_metadata(&extra_path)
+                .map(|(_, _, d)| d)
+                .unwrap_or(dur_ms);
+            if let Some(done) =
+                generate_preview_proxy_to_with_progress(&extra_path, &dest, extra_dur, |pct| {
+                    let completed_units = track_num * 100 + usize::from(pct);
+                    let overall =
+                        (10 + ((completed_units * 90) / (total_proxy_tracks * 100))).min(99) as u8;
+                    if overall > last_overall {
+                        last_overall = overall;
+                        emit_prep(
+                            &on_prep,
+                            MediaPrepProgress {
+                                project_id: project_id.clone(),
+                                phase: "tracks".into(),
+                                phase_pct: pct,
+                                overall_pct: last_overall,
+                                ready_poster,
+                                ready_peaks,
+                                ready_proxy,
+                                done: false,
+                                error: None,
+                            },
+                        );
+                    }
+                })
+            {
+                extra_proxies.push((mon_name, done));
+            }
+        }
+        patch_monitor_track_proxies(&project_id, &extra_proxies, &on_change);
+
+        emit_prep(
+            &on_prep,
+            MediaPrepProgress {
+                project_id,
+                phase: if ready_proxy { "ready" } else { "error" }.into(),
+                phase_pct: 100,
+                overall_pct: 100,
+                ready_poster,
+                ready_peaks,
+                ready_proxy,
+                done: true,
+                error: if ready_proxy {
+                    None
+                } else {
+                    Some("Preview proxy could not be built; using master video".into())
+                },
+            },
         );
     });
 }
@@ -2480,7 +3295,17 @@ pub fn generate_audio_peaks(
     project_id: &str,
     buckets: usize,
 ) -> Option<PathBuf> {
-    let mut child = Command::new("ffmpeg")
+    generate_audio_peaks_with_progress(video_path, project_id, buckets, 0, |_| {})
+}
+
+fn generate_audio_peaks_with_progress(
+    video_path: &Path,
+    project_id: &str,
+    buckets: usize,
+    duration_ms: u64,
+    mut on_pct: impl FnMut(u8),
+) -> Option<PathBuf> {
+    let mut child = pdeathsig_command("ffmpeg")
         .args(["-loglevel", "error", "-i"])
         .arg(video_path)
         .args(["-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"])
@@ -2489,27 +3314,80 @@ pub fn generate_audio_peaks(
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let mut raw = Vec::new();
+    // Stream 64KB chunks into 64-sample block peaks (~125 blocks/sec) so long recordings never bloat RAM.
+    const BLOCK_SAMPLES: usize = 64;
+    let expected_samples = ((duration_ms.max(1) as u128 * 8000) / 1000).max(1) as usize;
+    let mut last_reported_pct: u8 = 0;
+    let mut block_peaks: Vec<f32> = Vec::new();
+    let mut cur_block_peak = 0.0f32;
+    let mut cur_block_count = 0usize;
+    let mut total_samples = 0usize;
+    let mut carry: Option<u8> = None;
+    let mut buf = [0u8; 65536];
     if let Some(mut stdout) = child.stdout.take() {
-        let _ = stdout.read_to_end(&mut raw);
+        while let Ok(read_n) = stdout.read(&mut buf) {
+            if read_n == 0 {
+                break;
+            }
+            let mut idx = 0usize;
+            if let Some(prev) = carry.take() {
+                let sample = i16::from_le_bytes([prev, buf[0]]);
+                let v = (sample as f32 / 32768.0).abs();
+                if v > cur_block_peak {
+                    cur_block_peak = v;
+                }
+                cur_block_count += 1;
+                total_samples += 1;
+                if cur_block_count >= BLOCK_SAMPLES {
+                    block_peaks.push(cur_block_peak);
+                    cur_block_peak = 0.0;
+                    cur_block_count = 0;
+                }
+                idx = 1;
+            }
+            while idx + 1 < read_n {
+                let sample = i16::from_le_bytes([buf[idx], buf[idx + 1]]);
+                let v = (sample as f32 / 32768.0).abs();
+                if v > cur_block_peak {
+                    cur_block_peak = v;
+                }
+                cur_block_count += 1;
+                total_samples += 1;
+                if cur_block_count >= BLOCK_SAMPLES {
+                    block_peaks.push(cur_block_peak);
+                    cur_block_peak = 0.0;
+                    cur_block_count = 0;
+                }
+                idx += 2;
+            }
+            if idx < read_n {
+                carry = Some(buf[idx]);
+            }
+            if duration_ms > 0 {
+                let pct = ((total_samples.saturating_mul(100)) / expected_samples).min(99) as u8;
+                if pct > last_reported_pct {
+                    last_reported_pct = pct;
+                    on_pct(pct);
+                }
+            }
+        }
+    }
+    if cur_block_count > 0 {
+        block_peaks.push(cur_block_peak);
     }
     let _ = child.wait();
-    let sample_count = raw.len() / 2;
-    if sample_count < 64 {
+    if total_samples < 64 || block_peaks.is_empty() {
         return None;
     }
     let n = buckets.clamp(64, 1200);
-    let step = (sample_count / n).max(1);
     let mut peaks = Vec::with_capacity(n);
     let mut max_val = 0.0f32;
+    let bcount = block_peaks.len();
     for i in 0..n {
-        let start = i * step;
-        let end = ((i + 1) * step).min(sample_count);
+        let start = (i * bcount) / n;
+        let end = (((i + 1) * bcount) / n).max(start + 1).min(bcount);
         let mut peak = 0.0f32;
-        for s_idx in start..end {
-            let b0 = raw[s_idx * 2];
-            let b1 = raw[s_idx * 2 + 1];
-            let v = (i16::from_le_bytes([b0, b1]) as f32 / 32768.0).abs();
+        for &v in &block_peaks[start..end] {
             if v > peak {
                 peak = v;
             }
@@ -2527,13 +3405,102 @@ pub fn generate_audio_peaks(
     let peaks_path = media_dir().join(format!("{project_id}.peaks.json"));
     let json = serde_json::to_string(&peaks).ok()?;
     write_file_durable(&peaks_path, json.as_bytes()).ok()?;
+    on_pct(100);
     Some(peaks_path)
 }
 
-fn generate_preview_proxy(video_path: &Path, project_id: &str) -> Option<PathBuf> {
-    let proxy_path = media_dir().join(format!("{project_id}.proxy.mp4"));
-    let nvenc_ok = Command::new("ffmpeg")
-        .args(["-y", "-loglevel", "error", "-i"])
+fn low_priority_ffmpeg() -> Command {
+    if Path::new("/usr/bin/nice").is_file() {
+        let mut cmd = pdeathsig_command("/usr/bin/nice");
+        cmd.args(["-n", "10", "ffmpeg"]);
+        cmd
+    } else {
+        pdeathsig_command("ffmpeg")
+    }
+}
+
+pub fn parse_ffmpeg_progress_pct(line: &str, duration_ms: u64) -> Option<u8> {
+    if duration_ms == 0 {
+        return None;
+    }
+    let trimmed = line.trim();
+    if let Some(raw) = trimmed
+        .strip_prefix("out_time_us=")
+        .or_else(|| trimmed.strip_prefix("out_time_ms="))
+    {
+        let us = raw.trim().parse::<i64>().ok()?;
+        if us < 0 {
+            return None;
+        }
+        let total_us = i128::from(duration_ms) * 1000;
+        if total_us <= 0 {
+            return None;
+        }
+        let pct = ((i128::from(us) * 100) / total_us).clamp(0, 99) as u8;
+        return Some(pct);
+    }
+    if trimmed == "progress=end" {
+        return Some(99);
+    }
+    None
+}
+
+fn run_ffmpeg_with_progress(
+    mut cmd: Command,
+    duration_ms: u64,
+    on_pct: &mut impl FnMut(u8),
+) -> bool {
+    let Ok(mut child) = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let mut last_pct: u8 = 0;
+    if let Some(stdout) = child.stdout.take() {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if let Some(pct) = parse_ffmpeg_progress_pct(&line, duration_ms) {
+                if pct > last_pct {
+                    last_pct = pct;
+                    on_pct(pct);
+                }
+            }
+        }
+    }
+    child.wait().is_ok_and(|s| s.success())
+}
+
+fn part_proxy_path(proxy_path: &Path) -> PathBuf {
+    let mut os = OsString::from(proxy_path.as_os_str());
+    os.push(".part");
+    os.into()
+}
+
+fn generate_preview_proxy_to_with_progress(
+    video_path: &Path,
+    proxy_path: &Path,
+    duration_ms: u64,
+    mut on_pct: impl FnMut(u8),
+) -> Option<PathBuf> {
+    let part_path = part_proxy_path(proxy_path);
+    let _ = fs::remove_file(&part_path);
+
+    let mut nvenc = low_priority_ffmpeg();
+    nvenc
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-nostats",
+            "-stats_period",
+            "0.25",
+            "-progress",
+            "pipe:1",
+            "-i",
+        ])
         .arg(video_path)
         .args([
             "-map",
@@ -2556,57 +3523,36 @@ fn generate_preview_proxy(video_path: &Path, project_id: &str) -> Option<PathBuf
             "aac",
             "-b:a",
             "128k",
+            "-f",
+            "mp4",
         ])
-        .arg(&proxy_path)
-        .status()
-        .is_ok_and(|s| s.success());
-    if nvenc_ok && proxy_path.exists() {
-        return Some(proxy_path);
+        .arg(&part_path);
+    if run_ffmpeg_with_progress(nvenc, duration_ms, &mut on_pct)
+        && part_path.is_file()
+        && fs::rename(&part_path, proxy_path).is_ok()
+    {
+        return Some(proxy_path.to_path_buf());
     }
-    let vaapi_dev = std::fs::read_dir("/dev/dri").ok().and_then(|rd| {
-        rd.flatten()
-            .find(|e| {
-                e.file_name()
-                    .to_str()
-                    .is_some_and(|n| n.starts_with("renderD"))
-            })
-            .map(|e| e.path())
-    });
-    if let Some(dev) = vaapi_dev {
-        let vaapi_ok = Command::new("ffmpeg")
-            .args(["-y", "-loglevel", "error", "-vaapi_device"])
-            .arg(&dev)
-            .args(["-i"])
-            .arg(video_path)
-            .args([
-                "-map",
-                "0:v:0",
-                "-map",
-                "0:a?",
-                "-vf",
-                "scale=-2:min(ih\\,1080),format=nv12,hwupload",
-                "-c:v",
-                "h264_vaapi",
-                "-qp",
-                "23",
-                "-g",
-                "30",
-                "-movflags",
-                "+faststart",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "128k",
-            ])
-            .arg(&proxy_path)
-            .status()
-            .is_ok_and(|s| s.success());
-        if vaapi_ok && proxy_path.exists() {
-            return Some(proxy_path);
+    let _ = fs::remove_file(&part_path);
+
+    if let Some((dev, driver)) = find_vaapi_render_node() {
+        let mut cmd = low_priority_ffmpeg();
+        if let Some(drv) = driver {
+            cmd.env("LIBVA_DRIVER_NAME", drv);
         }
-    }
-    let sw_ok = Command::new("ffmpeg")
-        .args(["-y", "-loglevel", "error", "-i"])
+        cmd.args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-nostats",
+            "-stats_period",
+            "0.25",
+            "-progress",
+            "pipe:1",
+            "-vaapi_device",
+        ])
+        .arg(&dev)
+        .args(["-i"])
         .arg(video_path)
         .args([
             "-map",
@@ -2614,12 +3560,10 @@ fn generate_preview_proxy(video_path: &Path, project_id: &str) -> Option<PathBuf
             "-map",
             "0:a?",
             "-vf",
-            "scale=-2:min(ih\\,1080),format=yuv420p",
+            "scale=-2:min(ih\\,1080),format=nv12,hwupload",
             "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-crf",
+            "h264_vaapi",
+            "-qp",
             "23",
             "-g",
             "30",
@@ -2629,13 +3573,64 @@ fn generate_preview_proxy(video_path: &Path, project_id: &str) -> Option<PathBuf
             "aac",
             "-b:a",
             "128k",
+            "-f",
+            "mp4",
         ])
-        .arg(&proxy_path)
-        .status()
-        .is_ok_and(|s| s.success());
-    if sw_ok && proxy_path.exists() {
-        Some(proxy_path)
+        .arg(&part_path);
+        if run_ffmpeg_with_progress(cmd, duration_ms, &mut on_pct)
+            && part_path.is_file()
+            && fs::rename(&part_path, proxy_path).is_ok()
+        {
+            return Some(proxy_path.to_path_buf());
+        }
+        let _ = fs::remove_file(&part_path);
+    }
+
+    let mut sw = low_priority_ffmpeg();
+    sw.args([
+        "-y",
+        "-loglevel",
+        "error",
+        "-nostats",
+        "-stats_period",
+        "0.25",
+        "-progress",
+        "pipe:1",
+        "-i",
+    ])
+    .arg(video_path)
+    .args([
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a?",
+        "-vf",
+        "scale=-2:min(ih\\,1080),format=yuv420p",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "23",
+        "-g",
+        "30",
+        "-movflags",
+        "+faststart",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-f",
+        "mp4",
+    ])
+    .arg(&part_path);
+    if run_ffmpeg_with_progress(sw, duration_ms, &mut on_pct)
+        && part_path.is_file()
+        && fs::rename(&part_path, proxy_path).is_ok()
+    {
+        Some(proxy_path.to_path_buf())
     } else {
+        let _ = fs::remove_file(&part_path);
         None
     }
 }
@@ -2658,8 +3653,26 @@ pub fn copy_png_to_clipboard(path: &Path) -> Result<(), String> {
 }
 
 pub fn copy_png_bytes_to_clipboard(bytes: &[u8]) -> Result<(), String> {
-    let mut child = Command::new("wl-copy")
-        .args(["--type", "image/png"])
+    let mut cmd = if is_systemd_user_active() {
+        let mut scoped = Command::new("systemd-run");
+        scoped.args([
+            "--user",
+            "--scope",
+            "--collect",
+            "--quiet",
+            "--description=Reaper Clipboard",
+            "--",
+            "wl-copy",
+            "--type",
+            "image/png",
+        ]);
+        scoped
+    } else {
+        let mut plain = Command::new("wl-copy");
+        plain.args(["--type", "image/png"]);
+        plain
+    };
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -2795,6 +3808,7 @@ mod tests {
             preset: "sharp".into(),
             display: None,
             window_address: None,
+            region: None,
             track_cursor: true,
             auto_zoom: true,
             webcam_enabled: false,
@@ -2817,7 +3831,7 @@ mod tests {
         assert!(args.contains(&"yuv444".to_string()));
         assert!(args.contains(&"limited".to_string()));
         assert!(args.contains(&"cfr".to_string()));
-        assert!(args.windows(2).any(|w| w[0] == "-keyint" && w[1] == "60"));
+        assert!(args.windows(2).any(|w| w[0] == "-keyint" && w[1] == "1"));
         assert!(args.contains(&"movflags=+hybrid_fragmented+frag_keyframe".to_string()));
         assert!(args.contains(&"-write-first-frame-ts".to_string()));
         assert!(args.contains(&"/tmp/gsr.sock".to_string()));
@@ -2843,6 +3857,7 @@ mod tests {
             refresh_rate: 60.0,
             transform: 0,
             focused: true,
+            hardware_cursors_in_use: Some(true),
         };
         let logical = Rect {
             x: 100,
@@ -2958,6 +3973,7 @@ mod tests {
             },
             webcam_child: Some(webcam_child),
             webcam_path: Some(webcam.clone()),
+            webcam_started_realtime_us: None,
             started_at: Instant::now(),
             started_realtime_us: 0,
             paused_at: None,
@@ -3135,6 +4151,7 @@ mod tests {
             preset: "sharp".into(),
             display: None,
             window_address: None,
+            region: None,
             track_cursor: false,
             auto_zoom: false,
             webcam_enabled: false,
@@ -3196,5 +4213,45 @@ mod tests {
         assert!(!sock.exists(), "replay socket should be removed on drop");
         let _ = fs::remove_dir_all(&base);
         Ok(())
+    }
+
+    #[test]
+    fn shortcut_label_validator_rejects_plain_text_and_accepts_chords() {
+        assert!(is_valid_shortcut_label("Ctrl + C"));
+        assert!(is_valid_shortcut_label("Super + Shift + K"));
+        assert!(is_valid_shortcut_label("Ctrl + Alt + F12"));
+        assert!(!is_valid_shortcut_label("secretpassword123"));
+        assert!(!is_valid_shortcut_label("Shift + A"));
+        assert!(!is_valid_shortcut_label("Ctrl + Ctrl + C"));
+        assert!(!is_valid_shortcut_label("Ctrl + "));
+        assert!(!is_valid_shortcut_label(""));
+    }
+
+    #[test]
+    fn sensitive_window_and_pty_matchers_cover_sudo_and_auth() {
+        assert!(is_sensitive_window_info("Bitwarden", "Vault"));
+        assert!(is_sensitive_window_info("pinentry-gtk-2", ""));
+        assert!(is_sensitive_window_info("firefox", "Sign in — Example"));
+        assert!(!is_sensitive_window_info("kitty", "~/Projects/reaper"));
+        assert!(is_sensitive_pty_proc_name("sudo\n"));
+        assert!(is_sensitive_pty_proc_name("doas"));
+        assert!(is_sensitive_pty_proc_name("passwd"));
+        assert!(is_sensitive_pty_proc_name("ssh"));
+        assert!(!is_sensitive_pty_proc_name("fish"));
+    }
+
+    #[test]
+    fn ffmpeg_progress_parser_computes_monotonic_percentage() {
+        assert_eq!(
+            parse_ffmpeg_progress_pct("out_time_us=5000000", 10_000),
+            Some(50)
+        );
+        assert_eq!(
+            parse_ffmpeg_progress_pct("out_time_us=12000000", 10_000),
+            Some(99)
+        );
+        assert_eq!(parse_ffmpeg_progress_pct("progress=end", 10_000), Some(99));
+        assert_eq!(parse_ffmpeg_progress_pct("out_time_us=N/A", 10_000), None);
+        assert_eq!(parse_ffmpeg_progress_pct("out_time_us=5000000", 0), None);
     }
 }

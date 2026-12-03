@@ -96,6 +96,25 @@ pub(crate) struct Selection {
     device: Option<PathBuf>,
 }
 
+fn vaapi_driver_for_device(device: &Path) -> Option<&'static str> {
+    let name = device.file_name()?.to_str()?;
+    let vendor = std::fs::read_to_string(format!("/sys/class/drm/{name}/device/vendor")).ok()?;
+    match vendor.trim().to_ascii_lowercase().as_str() {
+        "0x8086" => Some("iHD"),
+        "0x1002" => Some("radeonsi"),
+        _ => None,
+    }
+}
+
+fn is_nvidia_render_node(device: &Path) -> bool {
+    let Some(name) = device.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    std::fs::read_to_string(format!("/sys/class/drm/{name}/device/vendor"))
+        .map(|v| v.trim().eq_ignore_ascii_case("0x10de"))
+        .unwrap_or(false)
+}
+
 impl Selection {
     pub(crate) fn is_ten_bit(&self) -> bool {
         self.depth == BitDepth::Ten
@@ -110,6 +129,13 @@ impl Selection {
             }
             option
         };
+        if let Some(dev) = &self.device {
+            if matches!(self.encoder, Encoder::Vaapi(_) | Encoder::Qsv(_)) {
+                if let Some(drv) = vaapi_driver_for_device(dev) {
+                    cmd.env("LIBVA_DRIVER_NAME", drv);
+                }
+            }
+        }
         match self.encoder {
             Encoder::Vaapi(_) => {
                 cmd.arg("-init_hw_device")
@@ -276,6 +302,7 @@ fn render_nodes() -> Vec<PathBuf> {
         .flatten()
         .filter(|entry| entry.file_name().as_encoded_bytes().starts_with(b"renderD"))
         .map(|entry| entry.path())
+        .filter(|path| !is_nvidia_render_node(path))
         .collect();
     nodes.sort_unstable();
     nodes

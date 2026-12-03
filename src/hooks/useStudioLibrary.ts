@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  BridgeHttpError,
   fetchCapabilities,
   fetchProjectTelemetry,
   fetchStudioSync,
@@ -82,15 +83,36 @@ export function useStudioLibrary({ enabled, showToast, refreshStatus }: LibraryD
     () =>
       createSaveQueue<ReaperProject>({
         debounceMs: SAVE_DEBOUNCE_MS,
-        save: (p, opts) => saveProjectRemote(p, opts),
+        save: async (p, opts) => {
+          try {
+            return await saveProjectRemote(p, opts);
+          } catch (err) {
+            if (
+              err instanceof BridgeHttpError &&
+              err.status === 409 &&
+              typeof err.currentRevision === "number"
+            ) {
+              // Background derivatives (proxy/peaks/poster/mix) bump revision on disk;
+              // the bridge preserves server-owned fields on client save, so rebase once cleanly.
+              return saveProjectRemote(p, {
+                ...opts,
+                expectedRevision: err.currentRevision,
+              });
+            }
+            throw err;
+          }
+        },
         onSaved: (id, revision) => {
           if (typeof revision !== "number") return;
           setProjects((prev) =>
             prev.map((item) => (item.id === id ? { ...item, revision } : item)),
           );
         },
+        onError: (_id, err) => {
+          showToast(errorText(err, "Couldn’t autosave your changes"), { error: true });
+        },
       }),
-    [],
+    [showToast],
   );
 
   const refreshCatalog = useCallback(

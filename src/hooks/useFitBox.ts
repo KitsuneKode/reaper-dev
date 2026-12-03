@@ -10,6 +10,9 @@ export function useFitBox(
   insetFor: InsetFor,
 ): Box {
   const [box, setBox] = useState<Box>({ w: 0, h: 0 });
+  const [dpr, setDpr] = useState(() =>
+    typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1,
+  );
 
   useLayoutEffect(() => {
     const el = ref.current;
@@ -27,8 +30,17 @@ export function useFitBox(
     measure();
     const ro = new ResizeObserver(measure);
     ro.observe(el);
-    return () => ro.disconnect();
-  }, [ref, outW, outH, insetFor]);
+    const mql =
+      typeof window.matchMedia === "function"
+        ? window.matchMedia(`(resolution: ${dpr}dppx)`)
+        : null;
+    const onDprChange = () => setDpr(window.devicePixelRatio || 1);
+    mql?.addEventListener("change", onDprChange);
+    return () => {
+      ro.disconnect();
+      mql?.removeEventListener("change", onDprChange);
+    };
+  }, [ref, outW, outH, insetFor, dpr]);
 
   return box;
 }

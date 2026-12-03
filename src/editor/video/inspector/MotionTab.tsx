@@ -8,6 +8,7 @@ import type { CursorStyle, EasingStyle, TransitionStyle, ZoomKeyframe } from "..
 import { TRANSITION_LABEL, TRANSITIONS } from "../constants";
 import { rulerLabel } from "../timeline";
 import { type InspectorContext, InspectorGroup, InspNum } from "./InspectorGroup";
+import { MasksPanel } from "./MasksPanel";
 
 const CURSOR_STYLES: { value: CursorStyle; label: string }[] = [
   { value: "default", label: "Arrow" },
@@ -120,6 +121,18 @@ function SelectedZoomGroup({ edits, selection }: InspectorContext) {
           options={EASINGS}
         />
       </div>
+      <SwitchRow
+        label="Follow cursor"
+        hint="Glide gently to keep pointer in frame"
+        checked={zoom.follow_cursor !== false}
+        onChange={(v) => edits.updateSelectedZoom({ follow_cursor: v })}
+      />
+      <SwitchRow
+        label="Instant zoom"
+        hint="Snap immediately with no animated ramp"
+        checked={Boolean(zoom.instant)}
+        onChange={(v) => edits.updateSelectedZoom({ instant: v })}
+      />
       <div className="flex gap-1.5">
         <Button
           variant="secondary"
@@ -210,6 +223,17 @@ export function MotionTab(ctx: InspectorContext) {
     <>
       <ZoomsGroup {...ctx} />
       <SelectedZoomGroup {...ctx} />
+      <MasksPanel
+        masks={ctx.project.masks ?? []}
+        selectedMaskId={ctx.selectedMaskId}
+        playheadMs={ctx.playheadMs}
+        durationMs={ctx.project.duration_ms}
+        onSelect={ctx.onSelectMask}
+        onAddMask={ctx.onAddMask}
+        onChangeMask={ctx.onChangeMask}
+        onDeleteMask={ctx.onDeleteMask}
+        onSeek={ctx.player.seekTo}
+      />
       <CursorGroup {...ctx} />
       <TransitionGroup {...ctx} />
     </>

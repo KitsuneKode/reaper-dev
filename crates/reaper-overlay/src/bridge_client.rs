@@ -72,6 +72,14 @@ pub struct BridgeAudioLevel {
     pub mic_muted: bool,
 }
 
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct RegionRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct StartRecordPayload {
     pub source: String,
@@ -80,6 +88,8 @@ pub struct StartRecordPayload {
     pub preset: String,
     pub display: Option<String>,
     pub window_address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<RegionRect>,
     pub track_cursor: bool,
     pub auto_zoom: bool,
     pub webcam_enabled: bool,
@@ -210,7 +220,7 @@ impl BridgeClient {
 
     pub fn start_recording(&self, payload: &StartRecordPayload) -> Result<BridgeStatus, String> {
         let val = serde_json::to_value(payload).map_err(|e| e.to_string())?;
-        let resp = self.post_json("/api/record/start", &val)?;
+        let resp = self.post_json_with_timeout("/api/record/start", &val, STOP_TIMEOUT)?;
         serde_json::from_value(resp).map_err(|e| e.to_string())
     }
 
@@ -340,6 +350,7 @@ mod tests {
             preset: "sharp".into(),
             display: None,
             window_address: None,
+            region: None,
             track_cursor: true,
             auto_zoom: true,
             webcam_enabled: false,

@@ -1,0 +1,19 @@
+[package]
+name = "reaper-stt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Enable embedded whisper.cpp bindings on hosts with libclang + cmake + Vulkan SDK.
+whisper-cpu = []
+whisper-vulkan = ["whisper-cpu"]
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true

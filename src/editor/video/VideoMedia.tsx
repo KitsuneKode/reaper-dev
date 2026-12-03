@@ -1,5 +1,7 @@
+import { useEffect, useMemo, useRef } from "react";
 import { mediaUrl } from "../../lib/bridge";
 import type { MonitorTrack } from "../../lib/types";
+import { detachVideoElement, secondaryMonitorTracks } from "./decoderScheduler";
 import type { VideoSources } from "./media";
 import type { VideoPlayer } from "./useVideoPlayer";
 
@@ -12,13 +14,25 @@ interface VideoMediaProps {
 }
 
 function MonitorVideo({ track, player }: { track: MonitorTrack; player: VideoPlayer }) {
-  const { monitorVideosRef, playheadRef, playingRef, renderAt } = player;
+  const { monitorVideosRef, playheadRef, playingRef, renderAt, flushPendingSeek } = player;
+  const elRef = useRef<HTMLVideoElement | null>(null);
   const repaintIfPaused = () => {
     if (!playingRef.current) renderAt(playheadRef.current);
   };
+  useEffect(() => {
+    const map = monitorVideosRef.current;
+    return () => {
+      const el = elRef.current;
+      detachVideoElement(el);
+      if (map[track.name] === el) {
+        map[track.name] = null;
+      }
+    };
+  }, [monitorVideosRef, track.name]);
   return (
     <video
       ref={(el) => {
+        elRef.current = el;
         monitorVideosRef.current[track.name] = el;
       }}
       src={mediaUrl(track.proxy_path || track.video_path) ?? undefined}
@@ -26,18 +40,58 @@ function MonitorVideo({ track, player }: { track: MonitorTrack; player: VideoPla
       className="hidden"
       muted
       playsInline
-      preload="auto"
+      preload="metadata"
       onLoadedData={(e) => {
-        e.currentTarget.currentTime = playheadRef.current / 1000;
-        repaintIfPaused();
+        const offset =
+          player.projectRef.current.monitor_tracks?.find((t) => t.name === track.name)
+            ?.first_frame_offset_ms ?? 0;
+        e.currentTarget.currentTime = Math.max(0, playheadRef.current - offset) / 1000;
+        if (playingRef.current) {
+          void e.currentTarget.play().catch(() => undefined);
+        } else {
+          repaintIfPaused();
+        }
       }}
-      onSeeked={repaintIfPaused}
+      onSeeked={(e) => {
+        if (!flushPendingSeek(e.currentTarget)) repaintIfPaused();
+      }}
     />
   );
 }
 
-function MainVideo({ src, player }: { src: string; player: VideoPlayer }) {
-  const { videoRef, playheadRef, playingRef, renderAt, applyMediaRate, clearBuffering } = player;
+function MainVideo({
+  src,
+  primaryMonitorNames,
+  player,
+}: {
+  src: string;
+  primaryMonitorNames: string[];
+  player: VideoPlayer;
+}) {
+  const {
+    videoRef,
+    monitorVideosRef,
+    playheadRef,
+    playingRef,
+    renderAt,
+    applyMediaRate,
+    clearBuffering,
+    flushPendingSeek,
+  } = player;
+  useEffect(() => {
+    const el = videoRef.current;
+    const map = monitorVideosRef.current;
+    for (const name of primaryMonitorNames) {
+      map[name] = el;
+    }
+    return () => {
+      for (const name of primaryMonitorNames) {
+        if (map[name] === el) {
+          map[name] = null;
+        }
+      }
+    };
+  }, [videoRef, monitorVideosRef, primaryMonitorNames]);
   return (
     <video
       ref={videoRef}
@@ -50,9 +104,11 @@ function MainVideo({ src, player }: { src: string; player: VideoPlayer }) {
       onPlaying={clearBuffering}
       onPause={clearBuffering}
       onCanPlay={clearBuffering}
-      onSeeked={() => {
+      onSeeked={(e) => {
         clearBuffering();
-        if (!playingRef.current) renderAt(playheadRef.current);
+        if (!flushPendingSeek(e.currentTarget) && !playingRef.current) {
+          renderAt(playheadRef.current);
+        }
       }}
       onLoadedData={(e) => {
         clearBuffering();
@@ -91,9 +147,19 @@ export function VideoMedia({
   demo,
 }: VideoMediaProps) {
   const webcamSrc = liveCamActive ? undefined : (sources.webcamFileSrc ?? undefined);
+  const { secondary, primaryMonitorNames } = useMemo(
+    () => secondaryMonitorTracks(monitorTracks, sources.videoSrc),
+    [monitorTracks, sources.videoSrc],
+  );
   return (
     <>
-      {sources.videoSrc && <MainVideo src={sources.videoSrc} player={player} />}
+      {sources.videoSrc && (
+        <MainVideo
+          src={sources.videoSrc}
+          primaryMonitorNames={primaryMonitorNames}
+          player={player}
+        />
+      )}
       {sources.mixAudioSrc && <MixAudio src={sources.mixAudioSrc} player={player} />}
       <video
         ref={player.webcamVideoRef}
@@ -109,7 +175,7 @@ export function VideoMedia({
         }}
       />
       <video ref={player.pipVideoRef} className="hidden" muted playsInline />
-      {!demo && monitorTracks.map((t) => <MonitorVideo key={t.name} track={t} player={player} />)}
+      {!demo && secondary.map((t) => <MonitorVideo key={t.name} track={t} player={player} />)}
     </>
   );
 }

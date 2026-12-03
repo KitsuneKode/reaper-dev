@@ -77,7 +77,7 @@ fn overlap_rows(top: &[u8], top_h: u32, bottom: &[u8], bottom_h: u32, width: u32
         if mad < 8.5 {
             match best_overlap {
                 None => best_overlap = Some((overlap, mad)),
-                Some((_, best_mad)) if mad < best_mad => best_overlap = Some((overlap, mad)),
+                Some((_, best_mad)) if mad <= best_mad => best_overlap = Some((overlap, mad)),
                 _ => {}
             }
         }
@@ -121,6 +121,16 @@ impl Stitcher {
         let row_bytes = self.width as usize * 4;
         let tail_rows = self.height.min(next.height);
         let tail_start = (self.height - tail_rows) as usize * row_bytes;
+        if tail_rows == next.height
+            && frames_nearly_identical(
+                &self.pixels[tail_start..],
+                &next.pixels,
+                self.width,
+                next.height,
+            )
+        {
+            return Ok(());
+        }
         let overlap = overlap_rows(
             &self.pixels[tail_start..],
             tail_rows,
@@ -152,6 +162,37 @@ impl Stitcher {
             pixels: self.pixels,
         }
     }
+}
+
+fn frames_nearly_identical(a: &[u8], b: &[u8], width: u32, height: u32) -> bool {
+    if a.len() != b.len() || width == 0 || height == 0 {
+        return false;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let x0 = (w / 10).min(w.saturating_sub(1));
+    let x1 = (w - x0).max(x0 + 1);
+    let x_step = ((x1 - x0) / 48).max(1);
+    let y_step = (h / 48).max(1);
+    let mut diff_sum: u64 = 0;
+    let mut samples: u64 = 0;
+    let mut y = 0usize;
+    while y < h {
+        let row = y * w * 4;
+        let mut x = x0;
+        while x < x1 {
+            let i = row + x * 4;
+            if i + 2 < a.len() {
+                diff_sum += u64::from(a[i].abs_diff(b[i]))
+                    + u64::from(a[i + 1].abs_diff(b[i + 1]))
+                    + u64::from(a[i + 2].abs_diff(b[i + 2]));
+                samples += 3;
+            }
+            x += x_step;
+        }
+        y += y_step;
+    }
+    samples > 0 && (diff_sum as f64 / samples as f64) < 3.0
 }
 
 fn check_frame_buffer(img: &RgbaImage) -> Result<(), String> {

@@ -1,10 +1,27 @@
-import { Captions, Download, FolderOpen, Music, Plus, Trash2, Wand2, X } from "lucide-react";
-import { type FormEvent, useId, useRef, useState } from "react";
+import {
+  Captions,
+  Check,
+  ChevronDown,
+  Download,
+  FolderOpen,
+  Music,
+  Plus,
+  Trash2,
+  Wand2,
+  X,
+} from "lucide-react";
+import { type FormEvent, useCallback, useEffect, useId, useRef, useState } from "react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { SegmentedControl, SliderField, SwitchRow } from "../../../components/fields";
 import { Hint } from "../../../components/hint";
-import { pickAudioFile } from "../../../lib/bridge";
+import {
+  downloadSttModel,
+  getSttModels,
+  pickAudioFile,
+  type SttCapabilities,
+} from "../../../lib/bridge";
 import { fileName } from "../../../lib/files";
 import { formatTimecode } from "../../../lib/spring";
 import {
@@ -12,7 +29,9 @@ import {
   type CaptionPreset,
   DEFAULT_CAPTION_STYLE,
 } from "../../../lib/types";
+import { AudioMasteringPanel } from "./AudioMasteringPanel";
 import { type InspectorContext, InspectorGroup, InspNum } from "./InspectorGroup";
+import { TranscriptPanel } from "./TranscriptPanel";
 
 const CAPTION_POSITIONS: { value: CaptionPosition; label: string }[] = [
   { value: "bottom", label: "Bottom" },
@@ -23,6 +42,7 @@ const CAPTION_POSITIONS: { value: CaptionPosition; label: string }[] = [
 const CAPTION_PRESETS: { value: CaptionPreset; label: string }[] = [
   { value: "pill", label: "Pill" },
   { value: "karaoke", label: "Karaoke" },
+  { value: "bold", label: "Bold" },
   { value: "outline", label: "Outline" },
   { value: "minimal", label: "Minimal" },
 ];
@@ -85,6 +105,12 @@ function LevelsGroup({ view, edits }: InspectorContext) {
         value={mix.system_gain}
         onChange={(v) => edits.updateAudioMix({ system_gain: v })}
         format={percent}
+      />
+      <SwitchRow
+        label="Auto-duck system audio"
+        hint="Lowers desktop audio −10 dB when you speak"
+        checked={mix.auto_duck_system !== false}
+        onChange={(v) => edits.updateAudioMix({ auto_duck_system: v })}
       />
     </InspectorGroup>
   );
@@ -274,6 +300,109 @@ function retimeWords(start: number, end: number, text: string) {
   }));
 }
 
+function SpeechModelsPanel() {
+  const [open, setOpen] = useState(false);
+  const [caps, setCaps] = useState<SttCapabilities | null>(null);
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    void getSttModels()
+      .then((res) => {
+        if (alive) setCaps(res);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const handleDownload = (id: string) => {
+    setDownloadingId(id);
+    setError(null);
+    void downloadSttModel(id)
+      .then((res) => setCaps(res.capabilities))
+      .catch((err) => setError(err instanceof Error ? err.message : "Download failed"))
+      .finally(() => setDownloadingId(null));
+  };
+
+  if (!caps) return null;
+  const engineLabel = caps.active_engine ?? "No STT binary";
+  return (
+    <div className="space-y-1.5 rounded-md border border-border/60 bg-well/60 p-2">
+      <button
+        type="button"
+        className="flex w-full items-center justify-between gap-2 text-left text-xs"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span className="flex items-center gap-1.5 font-medium text-ink-2">
+          <span>Engine: {engineLabel}</span>
+          <Badge variant={caps.word_timestamps ? "default" : "secondary"}>
+            {caps.word_timestamps ? "Word-timed" : "Estimated"}
+          </Badge>
+        </span>
+        <ChevronDown
+          className={`size-3.5 text-ink-3 transition-transform ${open ? "rotate-180" : ""}`}
+          strokeWidth={1.75}
+        />
+      </button>
+      {open && (
+        <div className="space-y-1.5 pt-1">
+          {!caps.whisper_cli_installed && (
+            <p className="insp-note">
+              Install <code className="mono ink-2">whisper.cpp</code> (
+              <code className="mono ink-2">whisper-cli</code>) for exact syllable-level word
+              timestamps.
+            </p>
+          )}
+          <ul className="space-y-1">
+            {caps.models.map((m) => {
+              const busy = downloadingId === m.id;
+              return (
+                <li
+                  key={m.id}
+                  className="flex items-center justify-between gap-2 rounded-sm bg-background/60 px-2 py-1 text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 font-medium text-ink-1">
+                      <span className="truncate">{m.label}</span>
+                      <span className="tnum text-ink-3">{m.size_mb} MB</span>
+                    </div>
+                    <div className="truncate text-ink-3">{m.description}</div>
+                  </div>
+                  {m.installed ? (
+                    <Badge variant={m.active ? "default" : "secondary"}>
+                      <Check className="size-3" strokeWidth={2} />
+                      {m.active ? "Active" : "Ready"}
+                    </Badge>
+                  ) : (
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      disabled={downloadingId !== null}
+                      onClick={() => handleDownload(m.id)}
+                    >
+                      {busy ? <Spinner className="size-3" /> : <Download className="size-3" />}
+                      {busy ? "Saving…" : "Get"}
+                    </Button>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+          {error && (
+            <p className="insp-note text-danger-ink" role="alert">
+              {error}
+            </p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function CaptionsGroup({ project, edits, tasks, player }: InspectorContext) {
   const cues = project.captions ?? [];
   const capStyle = project.caption_style ?? DEFAULT_CAPTION_STYLE;
@@ -366,6 +495,7 @@ function CaptionsGroup({ project, edits, tasks, player }: InspectorContext) {
             ? "Regenerate captions"
             : "Generate local captions"}
       </Button>
+      <SpeechModelsPanel />
       {visible.length > 0 && (
         <ul className="insp-list">
           {visible.map((cue) => (
@@ -451,14 +581,47 @@ function CaptionsGroup({ project, edits, tasks, player }: InspectorContext) {
   );
 }
 
+function TranscriptGroup({ project, player, edits, tasks, playheadMs }: InspectorContext) {
+  const { updateProject } = edits;
+  const { projectRef, seekTo } = player;
+  const handleChangeCuts = useCallback(
+    (nextCuts: [number, number][]) => {
+      updateProject({ trim: { ...projectRef.current.trim, cuts: nextCuts } });
+    },
+    [projectRef, updateProject],
+  );
+  const handleTranscribe = useCallback(() => {
+    void tasks.generateCaptions();
+  }, [tasks]);
+  return (
+    <TranscriptPanel
+      captions={project.captions ?? []}
+      cuts={project.trim.cuts}
+      playheadMs={playheadMs}
+      onSeek={seekTo}
+      onChangeCuts={handleChangeCuts}
+      onTranscribe={handleTranscribe}
+      transcribing={tasks.transcribing}
+    />
+  );
+}
+
 export function AudioTab(ctx: InspectorContext) {
   return (
     <>
       <CleanupGroup {...ctx} />
       <LevelsGroup {...ctx} />
+      <AudioMasteringPanel
+        mix={ctx.view.audioMix}
+        loudness={ctx.tasks.loudness}
+        rawBypass={ctx.rawAudioBypass}
+        onToggleRawBypass={ctx.onToggleRawAudioBypass}
+        onChangeMix={ctx.edits.updateAudioMix}
+      />
       <MusicGroup {...ctx} />
       <StudioMixGroup {...ctx} />
       <CaptionsGroup {...ctx} />
+      <TranscriptGroup {...ctx} />
       <PreviewGroup {...ctx} />
     </>
   );

@@ -48,6 +48,13 @@ case "${1:---status}" in
         url="${2:-}"
         dev="${3:-/dev/video10}"
         [ -n "$url" ] || { usage >&2; exit 2; }
+        case "$url" in
+            http://*|https://*|rtsp://*) ;;
+            *)
+                echo "reaper-iphone-cam: URL must start with http://, https://, or rtsp://" >&2
+                exit 2
+                ;;
+        esac
         [ -e "$dev" ] || {
             echo "reaper-iphone-cam: $dev not found. Load virtual camera once:" >&2
             echo "  sudo modprobe v4l2loopback video_nr=10 card_label='Reaper iPhone Cam' exclusive_caps=1" >&2

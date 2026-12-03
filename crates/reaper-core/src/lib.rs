@@ -1,11 +1,14 @@
 pub mod ai_cut;
 pub mod cameras;
 pub mod capture;
+pub mod capture_backend;
 pub mod export;
 pub mod hypr;
 pub mod project;
 pub mod scroll;
+pub mod storage;
 pub mod telemetry;
+pub mod typegen;
 
 pub use ai_cut::{
     analyze_video_project, apply_agent_patch, transcribe_video_project, AgentVideoPatch,
@@ -22,10 +25,10 @@ pub use export::{
 };
 pub use hypr::{HyprClient, HyprMonitor, Rect};
 pub use project::{
-    export_captions_srt, export_captions_vtt, AnnotationItem, BackdropConfig, CaptionCue,
-    CaptionStyle, CaptionWord, ChapterMarker, FrameStyle, ProjectKind, ProjectSummary,
-    ReaperProject, ScreenshotProject, SpeedRamp, VideoProject, VideoTrimRange, WebcamConfig,
-    WebcamKeyframe,
+    delete_preset, export_captions_srt, export_captions_vtt, list_presets, presets_dir,
+    save_preset, AnnotationItem, BackdropConfig, CaptionCue, CaptionStyle, CaptionWord,
+    ChapterMarker, FrameStyle, ProjectKind, ProjectSummary, ReaperProject, ScreenshotProject,
+    SpeedRamp, StudioPreset, VideoMask, VideoProject, VideoTrimRange, WebcamConfig, WebcamKeyframe,
 };
 pub use scroll::{find_vertical_overlap, stitch_png_files, stitch_vertical_frames, RgbaImage};
 pub use telemetry::{

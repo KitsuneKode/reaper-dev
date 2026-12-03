@@ -1,3 +1,4 @@
+import { useState } from "react";
 import {
   Camera,
   Circle,
@@ -55,26 +56,35 @@ export interface CommandMenuProps extends CommandActions {
 
 export default function CommandMenu({ open, onOpenChange: setOpen, ...props }: CommandMenuProps) {
   const { activeProject, theme, canReveal } = props;
+  const [query, setQuery] = useState("");
 
   const run = (fn: () => void) => () => {
+    setQuery("");
     setOpen(false);
     fn();
   };
   const exportable =
     activeProject?.kind === "video" && !isSampleProject(activeProject) ? activeProject : null;
-  const recent = props.projects.slice(0, PROJECT_LIMIT);
+  const visibleProjects = query.trim() ? props.projects : props.projects.slice(0, PROJECT_LIMIT);
   const dark = theme === "dark";
 
   return (
     <CommandDialog
       open={open}
-      onOpenChange={setOpen}
+      onOpenChange={(next) => {
+        if (!next) setQuery("");
+        setOpen(next);
+      }}
       className="max-w-lg"
       title="Command palette"
       description="Record, open a project, export, or change the appearance"
     >
       <Command>
-        <CommandInput placeholder="Type a command or project name" />
+        <CommandInput
+          value={query}
+          onValueChange={setQuery}
+          placeholder="Type a command or project name"
+        />
         <CommandList>
           <CommandEmpty>Nothing matches that.</CommandEmpty>
           <CommandGroup heading="Capture">
@@ -103,9 +113,9 @@ export default function CommandMenu({ open, onOpenChange: setOpen, ...props }: C
               ))}
             </CommandGroup>
           )}
-          {recent.length > 0 && (
+          {visibleProjects.length > 0 && (
             <CommandGroup heading="Open project">
-              {recent.map((p) => (
+              {visibleProjects.map((p) => (
                 <CommandItem
                   key={p.id}
                   value={`${p.title || "Untitled"} ${p.id}`}

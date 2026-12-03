@@ -12,7 +12,8 @@ uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
 base64 = "0.22"
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["fs", "process", "termios"] }
+ts-rs = { version = "10", features = ["serde-compat", "no-serde-warnings"] }
 
 [lints]
 workspace = true

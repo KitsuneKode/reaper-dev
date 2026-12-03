@@ -1,7 +1,9 @@
 import type { ReactElement } from "react";
 import { Button } from "@/components/ui/button";
+import type { ExportedFileEntry } from "../../lib/bridge";
 import { LIBRARY_FOLDERS } from "../../lib/files";
 import type { ScreenshotProject, VideoProject } from "../../lib/types";
+import { ExportsGrid } from "./ExportsGrid";
 import { EngineOfflineCard, LibraryEmpty, ReplayStrip, SpaceHeading } from "./LibraryParts";
 import { type LibraryView, libraryView } from "./model";
 import { RecordingCard } from "./RecordingCard";
@@ -14,6 +16,10 @@ interface LibraryContentProps extends DashboardProps {
   onClearQuery: () => void;
   recordings: VideoProject[];
   shots: ScreenshotProject[];
+  exportFiles: ExportedFileEntry[];
+  exportsDir: string;
+  onRefreshExports: () => void;
+  onDeleteExport: (name: string) => void;
   totals: Record<Space, number>;
 }
 
@@ -25,7 +31,9 @@ function NoMatches({ space, query, onClearQuery }: LibraryContentProps) {
       body={
         space === "screenshot"
           ? `No screenshot title or recognised text contains “${q}”.`
-          : `No recording is called “${q}”.`
+          : space === "exports"
+            ? `No exported file matches “${q}”.`
+            : `No recording is called “${q}”.`
       }
       actions={
         <Button variant="secondary" onClick={onClearQuery}>
@@ -37,8 +45,21 @@ function NoMatches({ space, query, onClearQuery }: LibraryContentProps) {
 }
 
 function EmptyLibrary(props: LibraryContentProps) {
-  const video = props.space === "video";
   const folder = LIBRARY_FOLDERS[props.space].path;
+  if (props.space === "exports") {
+    return (
+      <LibraryEmpty
+        title="No exports yet"
+        body={`Finished videos and clips you export from Studio appear right here and save to ${folder}.`}
+        actions={
+          <Button variant="secondary" onClick={props.onRefreshExports}>
+            Refresh folder
+          </Button>
+        }
+      />
+    );
+  }
+  const video = props.space === "video";
   return (
     <LibraryEmpty
       title={video ? "No recordings yet" : "No screenshots yet"}
@@ -108,13 +129,33 @@ function ShotSheet(props: LibraryContentProps) {
   );
 }
 
+function ExportsSpace(props: LibraryContentProps) {
+  return (
+    <ExportsGrid
+      files={props.exportFiles}
+      total={props.totals.exports}
+      exportsDir={props.exportsDir}
+      canReveal={props.capabilities.bridge_connected}
+      onRefresh={props.onRefreshExports}
+      onDelete={props.onDeleteExport}
+      onToast={props.onToast}
+    />
+  );
+}
+
 const VIEWS: Record<Space, Record<LibraryView, (p: LibraryContentProps) => ReactElement>> = {
   video: { grid: RecordingGrid, "no-matches": NoMatches, empty: EmptyLibrary },
   screenshot: { grid: ShotSheet, "no-matches": NoMatches, empty: EmptyLibrary },
+  exports: { grid: ExportsSpace, "no-matches": NoMatches, empty: EmptyLibrary },
 };
 
 export function LibraryContent(props: LibraryContentProps) {
-  const visible = props.space === "video" ? props.recordings.length : props.shots.length;
+  const visible =
+    props.space === "video"
+      ? props.recordings.length
+      : props.space === "exports"
+        ? props.exportFiles.length
+        : props.shots.length;
   const View = VIEWS[props.space][libraryView(visible, props.query)];
   return (
     <main className="lib-main scroll-y">

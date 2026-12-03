@@ -9,6 +9,7 @@ import {
 } from "react";
 import type { AnnotationItem, AnnotationTool, ScreenshotProject } from "../../lib/types";
 import type { RedactStyle } from "../annotations";
+import type { ResizeHandle } from "./AnnotationShape";
 import { newAnnotationId } from "./constants";
 import {
   constrainSquare,
@@ -33,6 +34,7 @@ interface DragSession {
   startY: number;
   orig: AnnotationItem;
   pushed: boolean;
+  handle?: ResizeHandle;
 }
 
 interface DrawingDeps {
@@ -219,7 +221,25 @@ export function useShotDrawing({
     };
   };
 
-  const dragTo = (d: DragSession, x: number, y: number) => {
+  const onHandleDown =
+    (a: AnnotationItem, handle: ResizeHandle) => (e: ReactPointerEvent<SVGElement>) => {
+      if (e.button !== 0) return;
+      e.stopPropagation();
+      setSelectedId(a.id);
+      svgRef.current?.setPointerCapture(e.pointerId);
+      const p = toNorm(e.clientX, e.clientY);
+      dragRef.current = {
+        id: e.pointerId,
+        itemId: a.id,
+        startX: p.x,
+        startY: p.y,
+        orig: a,
+        pushed: false,
+        handle,
+      };
+    };
+
+  const dragTo = (d: DragSession, x: number, y: number, square: boolean) => {
     const dx = x - d.startX;
     const dy = y - d.startY;
     if (!d.pushed) {
@@ -227,9 +247,31 @@ export function useShotDrawing({
       checkpoint();
       d.pushed = true;
     }
-    const moved = moveAnnotation(d.orig, dx, dy);
+    let nextItem: AnnotationItem;
+    if (d.handle) {
+      const o = d.orig;
+      if (d.handle === "start") {
+        nextItem = { ...o, x1: x, y1: y };
+      } else if (d.handle === "end") {
+        nextItem = { ...o, x2: x, y2: y };
+      } else {
+        const minX = Math.min(o.x1, o.x2);
+        const maxX = Math.max(o.x1, o.x2);
+        const minY = Math.min(o.y1, o.y2);
+        const maxY = Math.max(o.y1, o.y2);
+        const ax = d.handle === "nw" || d.handle === "sw" ? maxX : minX;
+        const ay = d.handle === "nw" || d.handle === "ne" ? maxY : minY;
+        const end =
+          square && (o.kind === "rect" || o.kind === "ellipse")
+            ? constrainSquare(ax, ay, x, y, W, H)
+            : { x, y };
+        nextItem = { ...o, x1: ax, y1: ay, x2: end.x, y2: end.y };
+      }
+    } else {
+      nextItem = moveAnnotation(d.orig, dx, dy);
+    }
     commit(
-      projectRef.current.annotations.map((a) => (a.id === d.itemId ? moved : a)),
+      projectRef.current.annotations.map((a) => (a.id === d.itemId ? nextItem : a)),
       false,
     );
   };
@@ -242,7 +284,7 @@ export function useShotDrawing({
       return;
     }
     const d = dragRef.current;
-    if (d && d.id === e.pointerId) dragTo(d, p.x, p.y);
+    if (d && d.id === e.pointerId) dragTo(d, p.x, p.y, e.shiftKey);
   };
 
   const onStageUp = (e: SvgPointer) => {
@@ -282,6 +324,7 @@ export function useShotDrawing({
     visible,
     onStageDown,
     onItemDown,
+    onHandleDown,
     onStageMove,
     onStageUp,
     onStageCancel,

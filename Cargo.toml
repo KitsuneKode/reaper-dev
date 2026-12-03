@@ -8,6 +8,7 @@ members = [
     "crates/reaper-scene",
     "crates/reaper-audio",
     "crates/reaper-render",
+    "crates/reaper-stt",
     "crates/reaper-mcp",
 ]
 

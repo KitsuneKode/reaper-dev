@@ -5,6 +5,7 @@ import { HOLD_MS, SKIP_MS } from "./constants";
 import type { HoldSource } from "./useVideoPlayer";
 
 export interface VideoKeyActions {
+  playbackDisabled?: boolean;
   undo: () => void;
   redo: () => void;
   togglePlay: () => void;
@@ -70,6 +71,13 @@ function handleHistoryKey(e: KeyboardEvent, a: VideoKeyActions): boolean {
   return true;
 }
 
+const SPACE_OWNERS =
+  'button, a[href], summary, [role="button"], [role="switch"], [role="checkbox"], [role="radio"], [role="menuitem"], [role="option"], [role="tab"]';
+
+function ownsSpaceKey(target: EventTarget | null): boolean {
+  return Boolean((target as HTMLElement | null)?.closest?.(SPACE_OWNERS));
+}
+
 const ARROW_OWNERS =
   '[role="radiogroup"], [role="tablist"], [role="slider"], [role="menu"], [role="listbox"], [data-slot="toggle-group"], [data-arrow-keys]';
 
@@ -77,8 +85,14 @@ export function ownsArrowKeys(target: EventTarget | null): boolean {
   return Boolean((target as HTMLElement | null)?.closest?.(ARROW_OWNERS));
 }
 
+const PLAYBACK_COMMAND_CODES = new Set(["KeyJ", "KeyK", "KeyL"]);
+
 function handleCommandKey(e: KeyboardEvent, a: VideoKeyActions) {
   if (e.repeat) return;
+  if (a.playbackDisabled && PLAYBACK_COMMAND_CODES.has(e.code)) {
+    e.preventDefault();
+    return;
+  }
   const command = COMMANDS[e.code];
   if (command) {
     e.preventDefault();
@@ -139,12 +153,18 @@ export function useVideoKeyboard(actions: VideoKeyActions) {
       const a = actionsRef.current;
       if (handleHistoryKey(e, a) || e.altKey || isTyping(e.target)) return;
       if (e.code === "Space") {
+        if (ownsSpaceKey(e.target)) return;
+        if (a.playbackDisabled) {
+          e.preventDefault();
+          return;
+        }
         onSpaceDown(e);
         return;
       }
       const arrow = e.code.startsWith("Arrow") && !ownsArrowKeys(e.target);
       if (arrow && (e.code === "ArrowLeft" || e.code === "ArrowRight")) {
         e.preventDefault();
+        if (a.playbackDisabled) return;
         seekArrow(e, a);
         return;
       }

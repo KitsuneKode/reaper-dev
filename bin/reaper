@@ -53,11 +53,21 @@ bridge_healthy() {
     if curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; then
         return 0
     fi
-    curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/api/status" \
-        -H "X-Reaper-Token: $(cat "$TOKEN_FILE")" >/dev/null 2>&1
+    local tok
+    tok="$(cat "$TOKEN_FILE")"
+    printf 'header = "X-Reaper-Token: %s"\n' "$tok" \
+        | curl -fsS --max-time 2 -K - "http://127.0.0.1:${PORT}/api/status" >/dev/null 2>&1
 }
 
 reap_stale_bridge() {
+    if [ -r "$RT_DIR/recording.active" ]; then
+        local _id _ep _tgt rec_pid _paused
+        IFS=$'\t' read -r _id _ep _tgt rec_pid _paused < "$RT_DIR/recording.active" || true
+        if [ -n "${rec_pid:-}" ] && [ -r "/proc/${rec_pid}/cmdline" ] \
+            && tr '\0' ' ' < "/proc/${rec_pid}/cmdline" 2>/dev/null | grep -q "gpu-screen-recorder"; then
+            return 0
+        fi
+    fi
     local ver_json stale_pid cmdline
     ver_json=$(curl -fsS --max-time 1 "http://127.0.0.1:${PORT}/api/version" 2>/dev/null || true)
     stale_pid=$(printf '%s' "$ver_json" | sed -n 's/.*"pid":\([0-9]*\).*/\1/p')
@@ -107,16 +117,16 @@ api_call() {
     local tok payload
     tok="$(cat "$TOKEN_FILE")"
     if [ "$method" = "GET" ]; then
-        curl -fsS "http://127.0.0.1:${PORT}${path}" -H "X-Reaper-Token: ${tok}"
+        printf 'header = "X-Reaper-Token: %s"\n' "$tok" \
+            | curl -fsS -K - "http://127.0.0.1:${PORT}${path}"
     else
         payload='{}'
         if [ -n "$body" ]; then
             payload="$body"
         fi
-        curl -fsS -X "$method" "http://127.0.0.1:${PORT}${path}" \
-            -H "Content-Type: application/json" \
-            -H "X-Reaper-Token: ${tok}" \
-            -d "$payload"
+        printf 'header = "X-Reaper-Token: %s"\nheader = "Content-Type: application/json"\n' "$tok" \
+            | curl -fsS -K - -X "$method" "http://127.0.0.1:${PORT}${path}" \
+                -d "$payload"
     fi
 }
 
@@ -242,8 +252,8 @@ launch_electron() {
         fi
         sleep 0.1
     done
-    rm -f "$err_log"
     wait "$pid" || true
+    rm -f "$err_log"
     return 0
 }
 
@@ -652,12 +662,12 @@ status_cmd() {
         esac
     done
     local marker="$RT_DIR/recording.active"
-    local active=0 proj_id="" started_epoch=0 target="" pid="" elapsed=0
+    local active=0 paused=0 proj_id="" started_epoch=0 target="" pid="" elapsed=0
     if [ -r "$marker" ]; then
         local line
         IFS= read -r line < "$marker" || true
         if [ -n "$line" ]; then
-            IFS=$'\t' read -r proj_id started_epoch target pid <<< "$line"
+            IFS=$'\t' read -r proj_id started_epoch target pid paused <<< "$line"
             if [ -n "$pid" ] && [[ "$pid" =~ ^[0-9]+$ ]]; then
                 if [ -r "/proc/$pid/cmdline" ] && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "gpu-screen-recorder"; then
                     active=1
@@ -674,16 +684,23 @@ status_cmd() {
             elapsed=$((now - started_epoch))
         fi
     fi
-    local mins secs clock esc_target esc_id
+    local mins secs clock esc_target esc_id phase="recording"
     mins=$((elapsed / 60))
     secs=$((elapsed % 60))
     clock=$(printf '%d:%02d' "$mins" "$secs")
     esc_target=$(json_escape "${target:-the screen}")
     esc_id=$(json_escape "$proj_id")
+    if [ "${paused:-0}" = "1" ]; then
+        phase="paused"
+    fi
 
     if [ "$mode" = "waybar" ]; then
         if [ "$active" -eq 1 ]; then
-            printf '{"text":"● %s","tooltip":"Reaper recording %s — click to stop","class":"recording","alt":"recording"}\n' "$clock" "$esc_target"
+            if [ "$phase" = "paused" ]; then
+                printf '{"text":"⏸ %s","tooltip":"Reaper paused on %s — click to resume","class":"paused","alt":"paused"}\n' "$clock" "$esc_target"
+            else
+                printf '{"text":"● %s","tooltip":"Reaper recording %s — click to stop","class":"recording","alt":"recording"}\n' "$clock" "$esc_target"
+            fi
         else
             printf '{"text":"","tooltip":"Reaper idle","class":"idle","alt":"idle"}\n'
         fi
@@ -691,10 +708,10 @@ status_cmd() {
     fi
 
     if [ "$active" -eq 1 ]; then
-        printf '{"version":1,"recording":true,"phase":"recording","project_id":"%s","target":"%s","elapsed_secs":%d,"clock":"%s"}\n' \
-            "$esc_id" "$esc_target" "$elapsed" "$clock"
+        printf '{"version":1,"recording":true,"paused":%s,"phase":"%s","project_id":"%s","target":"%s","elapsed_secs":%d,"clock":"%s"}\n' \
+            "$([ "$phase" = "paused" ] && echo true || echo false)" "$phase" "$esc_id" "$esc_target" "$elapsed" "$clock"
     else
-        printf '{"version":1,"recording":false,"phase":"idle","project_id":null,"target":null,"elapsed_secs":0,"clock":"0:00"}\n'
+        printf '{"version":1,"recording":false,"paused":false,"phase":"idle","project_id":null,"target":null,"elapsed_secs":0,"clock":"0:00"}\n'
     fi
 }
 
@@ -900,6 +917,9 @@ case "$cmd" in
     last)
         last_cmd "$@"
         ;;
+    pause)
+        api_call POST "/api/record/pause" "{}"
+        ;;
     stop)
         if [ -S "$RT_DIR/overlay.sock" ] && obin=$(overlay_bin); then
             exec env GSK_RENDERER="${GSK_RENDERER:-cairo}" GDK_DISABLE="${GDK_DISABLE:-gl:vulkan}" "$obin" --stop
@@ -932,15 +952,15 @@ case "$cmd" in
         exit 1
         ;;
     click)
+        [ -r "$RT_DIR/recording.active" ] || exit 0
         tok="$(cat "$TOKEN_FILE" 2>/dev/null || true)"
         [ -n "$tok" ] || exit 0
-        curl -fsS -X POST "http://127.0.0.1:${PORT}/api/record/click" \
-            -H "Content-Type: application/json" \
-            -H "X-Reaper-Token: ${tok}" \
-            -d "{\"button\":\"${1:-left}\"}" >/dev/null 2>&1 || true
+        printf 'header = "X-Reaper-Token: %s"\nheader = "Content-Type: application/json"\n' "$tok" \
+            | curl -fsS -K - -X POST "http://127.0.0.1:${PORT}/api/record/click" \
+                -d "{\"button\":\"${1:-left}\"}" >/dev/null 2>&1 || true
         ;;
     *)
-        echo "Usage: reaper-studio [pill|shot|scroll-shot|pins|last|stop|studio|status|setup|bridge|bridge-fg|mcp|doctor|install|agent|iphone-cam|click]" >&2
+        echo "Usage: reaper-studio [pill|shot|scroll-shot|pins|last|pause|stop|studio|status|setup|bridge|bridge-fg|mcp|doctor|install|agent|iphone-cam|click]" >&2
         exit 2
         ;;
 esac

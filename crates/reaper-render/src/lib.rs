@@ -36,6 +36,22 @@ pub struct CompositorUniforms {
     pub scene_alpha: f32,
     pub browser_bar_height: f32,
     pub caption_alpha: f32,
+    pub mask_count: [f32; 4],
+    pub mask_rects: [[f32; 4]; 8],
+    pub mask_styles: [[f32; 4]; 8],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GpuMaskSpec {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// `0` = privacy mask, `1` = highlight spotlight.
+    pub kind: u8,
+    /// `0` = blur, `1` = pixelate, `2` = solid.
+    pub style: u8,
+    pub opacity: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -110,6 +126,7 @@ pub fn per_output_frame(per_source_second: f64, speed: f64, fps: u32) -> f32 {
 pub struct FrameRenderParams<'a> {
     pub padding: f32,
     pub content_size: Option<[f32; 2]>,
+    pub cover_fill: bool,
     pub browser_bar: bool,
     pub radius: f32,
     /// Frame shadow strength (0 is none): opacity `0.18 + 0.5 s`, blur `64 s` px, drop `22 s` px.
@@ -148,6 +165,7 @@ pub struct FrameRenderParams<'a> {
     pub hud: Option<ActiveKeystroke<'a>>,
     pub caption: Option<ActiveCaption<'a>>,
     pub caption_style: Option<&'a CaptionStyle>,
+    pub masks: &'a [GpuMaskSpec],
 }
 
 pub const BROWSER_BAR_RATIO: f32 = 0.026;
@@ -183,7 +201,7 @@ pub fn webcam_layout_at(
     height: f32,
     zoom: f32,
 ) -> WebcamLayout {
-    let full = (height * config.size.clamp(0.1, 0.36) as f32).round();
+    let full = (height * config.size.clamp(0.1, 0.6) as f32).round();
     let size = if config.auto_shrink_on_zoom && zoom > 1.02 {
         full * (1.0 - 0.32 * ((zoom - 1.0) / 0.85).min(1.0))
     } else {
@@ -466,45 +484,81 @@ fn rasterize_caption_pill(
         x1: f32,
         highlighted: bool,
     }
-    let mut laid = Vec::new();
+    struct LaidLine {
+        words: Vec<LaidWord>,
+        width: f32,
+    }
+    let mut lines: Vec<LaidLine> = Vec::new();
+    let mut cur_words: Vec<LaidWord> = Vec::new();
     let mut cursor_x = 0.0f32;
+
     for (idx, word) in words.iter().enumerate() {
-        if idx > 0 {
-            cursor_x += space_w;
-        }
-        let word_start = cursor_x;
         let mut glyphs = Vec::new();
+        let mut wx = 0.0f32;
         let mut prev = None;
         for ch in word.chars() {
             let id = scale.glyph_id(ch);
-            let gx = cursor_x + prev.map_or(0.0, |p| scale.kern(p, id));
+            let gx = wx + prev.map_or(0.0, |p| scale.kern(p, id));
             let end = gx + scale.h_advance(id);
-            if end > text_limit && !laid.is_empty() {
+            if end > text_limit && !glyphs.is_empty() {
                 break;
             }
             glyphs.push((id, gx));
-            cursor_x = end;
+            wx = end;
             prev = Some(id);
         }
-        if !glyphs.is_empty() {
-            laid.push(LaidWord {
-                glyphs,
-                x0: word_start,
-                x1: cursor_x,
-                highlighted: active_word == Some(idx),
-            });
+        if glyphs.is_empty() {
+            continue;
         }
-        if cursor_x >= text_limit {
+        let needed = if cur_words.is_empty() {
+            wx
+        } else {
+            cursor_x + space_w + wx
+        };
+        if !cur_words.is_empty() && needed > text_limit && lines.is_empty() {
+            lines.push(LaidLine {
+                words: std::mem::take(&mut cur_words),
+                width: cursor_x,
+            });
+            cursor_x = 0.0;
+        }
+        let word_start = if cur_words.is_empty() {
+            0.0
+        } else {
+            cursor_x + space_w
+        };
+        if word_start + wx > text_limit && !cur_words.is_empty() {
             break;
         }
+        let shifted: Vec<_> = glyphs
+            .into_iter()
+            .map(|(id, gx)| (id, word_start + gx))
+            .collect();
+        cursor_x = word_start + wx;
+        cur_words.push(LaidWord {
+            glyphs: shifted,
+            x0: word_start,
+            x1: cursor_x,
+            highlighted: active_word == Some(idx),
+        });
+    }
+    if !cur_words.is_empty() {
+        lines.push(LaidLine {
+            words: cur_words,
+            width: cursor_x,
+        });
     }
 
-    let total_text_w = laid.last().map_or(0.0, |w| w.x1);
-    let is_outline = preset == "outline";
+    let max_line_w = lines.iter().map(|l| l.width).fold(0.0f32, f32::max);
+    let line_count = lines.len().max(1);
+    let is_outline = preset == "outline" || preset == "bold";
+    let is_bold = preset == "bold";
     let is_minimal = preset == "minimal";
     let is_karaoke = preset == "karaoke";
-    let width = ((total_text_w + pad_x * 2.0).ceil() as u32).clamp(1, max_width);
-    let height = ((size * if is_minimal { 1.85 } else { 2.15 }).ceil() as u32).max(2);
+    let line_step = size * 1.28;
+    let pad_y = size * if is_minimal { 0.42 } else { 0.56 };
+    let width = ((max_line_w + pad_x * 2.0).ceil() as u32).clamp(1, max_width);
+    let height = (((line_count as f32 * line_step) + pad_y * 2.0).ceil() as u32).max(2);
     let cx = width as f32 * 0.5;
     let cy = height as f32 * 0.5;
     let radius = (size * if is_minimal { 0.36 } else { 0.62 }).min(cx.min(cy));
@@ -536,120 +590,143 @@ fn rasterize_caption_pill(
         }
     }
 
-    let left = (width as f32 - total_text_w) * 0.5;
-    let baseline = cy + 1.0 + (scale.ascent() + scale.descent()) * 0.5;
+    let first_line_cy = pad_y + line_step * 0.5;
+    let baseline_off = 1.0 + (scale.ascent() + scale.descent()) * 0.5;
 
     // Active-word highlight badge (pill/karaoke) or crisp underline (minimal)
-    for word in &laid {
-        if !word.highlighted || is_outline {
-            continue;
-        }
-        if is_minimal {
-            let ux0 = (left + word.x0).max(2.0).floor() as usize;
-            let ux1 = (left + word.x1).min(width as f32 - 2.0).ceil() as usize;
-            let uy0 = (baseline + size * 0.18).clamp(0.0, (height as f32 - 3.0).max(0.0)) as usize;
-            let uy1 = (uy0 + (size * 0.10).round().max(2.0) as usize).min(height as usize - 1);
-            for y in uy0..=uy1 {
-                for x in ux0..=ux1.min(width as usize - 1) {
-                    let off = (y * width as usize + x) * 4;
-                    if let Some(px) = pixels.get_mut(off..off + 4) {
-                        px.copy_from_slice(&[235, 235, 235, 235]);
+    for (line_idx, line) in lines.iter().enumerate() {
+        let left = (width as f32 - line.width) * 0.5;
+        let line_cy = first_line_cy + line_idx as f32 * line_step;
+        let baseline = line_cy + baseline_off;
+        for word in &line.words {
+            if !word.highlighted || is_outline {
+                continue;
+            }
+            if is_minimal {
+                let ux0 = (left + word.x0).max(2.0).floor() as usize;
+                let ux1 = (left + word.x1).min(width as f32 - 2.0).ceil() as usize;
+                let uy0 =
+                    (baseline + size * 0.18).clamp(0.0, (height as f32 - 3.0).max(0.0)) as usize;
+                let uy1 = (uy0 + (size * 0.10).round().max(2.0) as usize).min(height as usize - 1);
+                for y in uy0..=uy1 {
+                    for x in ux0..=ux1.min(width as usize - 1) {
+                        let off = (y * width as usize + x) * 4;
+                        if let Some(px) = pixels.get_mut(off..off + 4) {
+                            px.copy_from_slice(&[235, 235, 235, 235]);
+                        }
                     }
                 }
+                continue;
             }
-            continue;
-        }
-        let badge_rgba = if is_karaoke {
-            [245.0, 158.0, 11.0, 255.0]
-        } else {
-            [10.0, 132.0, 255.0, 255.0]
-        };
-        let hx0 = (left + word.x0 - size * 0.26).max(2.0);
-        let hx1 = (left + word.x1 + size * 0.26).min(width as f32 - 2.0);
-        let hy0 = (cy - size * 0.72).max(2.0);
-        let hy1 = (cy + size * 0.72).min(height as f32 - 2.0);
-        let hcx = (hx0 + hx1) * 0.5;
-        let hcy = (hy0 + hy1) * 0.5;
-        let hrx = ((hx1 - hx0) * 0.5).max(1.0);
-        let hry = ((hy1 - hy0) * 0.5).max(1.0);
-        let hr = (size * 0.34).min(hrx.min(hry));
-        for y in (hy0.floor() as usize)..=(hy1.ceil() as usize).min(height as usize - 1) {
-            for x in (hx0.floor() as usize)..=(hx1.ceil() as usize).min(width as usize - 1) {
-                let dx = ((x as f32 + 0.5 - hcx).abs() - (hrx - hr)).max(0.0);
-                let dy = ((y as f32 + 0.5 - hcy).abs() - (hry - hr)).max(0.0);
-                let dist = dx.hypot(dy) - hr;
-                let a = (0.5 - dist).clamp(0.0, 1.0) * 0.94;
-                if a > 0.001 {
-                    let off = (y * width as usize + x) * 4;
-                    for (dst, channel) in pixels[off..off + 4].iter_mut().zip(badge_rgba) {
-                        *dst = (f32::from(*dst) * (1.0 - a) + channel * a).round() as u8;
+            let badge_rgba = if is_karaoke {
+                [245.0, 158.0, 11.0, 255.0]
+            } else {
+                [10.0, 132.0, 255.0, 255.0]
+            };
+            let hx0 = (left + word.x0 - size * 0.24).max(2.0);
+            let hx1 = (left + word.x1 + size * 0.24).min(width as f32 - 2.0);
+            let hy0 = (line_cy - size * 0.62).max(2.0);
+            let hy1 = (line_cy + size * 0.62).min(height as f32 - 2.0);
+            let hcx = (hx0 + hx1) * 0.5;
+            let hcy = (hy0 + hy1) * 0.5;
+            let hrx = ((hx1 - hx0) * 0.5).max(1.0);
+            let hry = ((hy1 - hy0) * 0.5).max(1.0);
+            let hr = (size * 0.30).min(hrx.min(hry));
+            for y in (hy0.floor() as usize)..=(hy1.ceil() as usize).min(height as usize - 1) {
+                for x in (hx0.floor() as usize)..=(hx1.ceil() as usize).min(width as usize - 1) {
+                    let dx = ((x as f32 + 0.5 - hcx).abs() - (hrx - hr)).max(0.0);
+                    let dy = ((y as f32 + 0.5 - hcy).abs() - (hry - hr)).max(0.0);
+                    let dist = dx.hypot(dy) - hr;
+                    let a = (0.5 - dist).clamp(0.0, 1.0) * 0.94;
+                    if a > 0.001 {
+                        let off = (y * width as usize + x) * 4;
+                        for (dst, channel) in pixels[off..off + 4].iter_mut().zip(badge_rgba) {
+                            *dst = (f32::from(*dst) * (1.0 - a) + channel * a).round() as u8;
+                        }
                     }
                 }
             }
         }
     }
 
-    for word in laid {
-        let ink = if word.highlighted {
-            if is_karaoke {
-                [9.0, 9.0, 11.0, 255.0]
-            } else if is_outline {
-                [56.0, 189.0, 248.0, 255.0]
+    for (line_idx, line) in lines.into_iter().enumerate() {
+        let left = (width as f32 - line.width) * 0.5;
+        let line_cy = first_line_cy + line_idx as f32 * line_step;
+        let baseline = line_cy + baseline_off;
+        for word in line.words {
+            let ink = if word.highlighted {
+                if is_bold {
+                    [250.0, 204.0, 21.0, 255.0]
+                } else if is_karaoke {
+                    [9.0, 9.0, 11.0, 255.0]
+                } else if is_outline {
+                    [56.0, 189.0, 248.0, 255.0]
+                } else {
+                    [255.0, 255.0, 255.0, 255.0]
+                }
             } else {
-                [255.0, 255.0, 255.0, 255.0]
-            }
-        } else {
-            [236.0, 238.0, 244.0, 255.0]
-        };
-        for (id, x) in word.glyphs {
-            let glyph = id.with_scale_and_position(scale.scale(), point(left + x, baseline));
-            let Some(outline) = font.outline_glyph(glyph) else {
-                continue;
+                [244.0, 246.0, 250.0, 255.0]
             };
-            let bounds = outline.px_bounds();
-            if is_outline {
-                let s_off = (size * 0.08).round().max(1.0) as i32;
-                outline.draw(|gx, gy, coverage| {
-                    let alpha = (coverage * 0.85).clamp(0.0, 1.0);
-                    for (dx, dy) in [
-                        (-s_off, 0),
-                        (s_off, 0),
-                        (0, -s_off),
-                        (0, s_off),
-                        (0, s_off + 1),
-                    ] {
-                        let px = bounds.min.x as i32 + gx as i32 + dx;
-                        let py = bounds.min.y as i32 + gy as i32 + dy;
-                        if (0..width as i32).contains(&px) && (0..height as i32).contains(&py) {
-                            let offset = (py as usize * width as usize + px as usize) * 4;
-                            for (dst, channel) in pixels[offset..offset + 4]
-                                .iter_mut()
-                                .zip([0.0, 0.0, 0.0, 255.0])
-                            {
-                                *dst = (f32::from(*dst) * (1.0 - alpha) + channel * alpha).round()
-                                    as u8;
+            for (id, x) in word.glyphs {
+                let glyph = id.with_scale_and_position(scale.scale(), point(left + x, baseline));
+                let Some(outline) = font.outline_glyph(glyph) else {
+                    continue;
+                };
+                let bounds = outline.px_bounds();
+                if is_outline {
+                    let s_off = (size * if is_bold { 0.11 } else { 0.08 }).round().max(1.0) as i32;
+                    outline.draw(|gx, gy, coverage| {
+                        let alpha = (coverage * if is_bold { 0.94 } else { 0.85 }).clamp(0.0, 1.0);
+                        for (dx, dy) in [
+                            (-s_off, 0),
+                            (s_off, 0),
+                            (0, -s_off),
+                            (0, s_off),
+                            (-s_off, -s_off),
+                            (s_off, -s_off),
+                            (-s_off, s_off),
+                            (s_off, s_off),
+                            (0, s_off + 2),
+                        ] {
+                            let px = bounds.min.x as i32 + gx as i32 + dx;
+                            let py = bounds.min.y as i32 + gy as i32 + dy;
+                            if (0..width as i32).contains(&px) && (0..height as i32).contains(&py) {
+                                let offset = (py as usize * width as usize + px as usize) * 4;
+                                for (dst, channel) in pixels[offset..offset + 4]
+                                    .iter_mut()
+                                    .zip([0.0, 0.0, 0.0, 255.0])
+                                {
+                                    *dst = (f32::from(*dst) * (1.0 - alpha) + channel * alpha)
+                                        .round() as u8;
+                                }
                             }
+                        }
+                    });
+                }
+                outline.draw(|gx, gy, coverage| {
+                    let px = bounds.min.x as i32 + gx as i32;
+                    let py = bounds.min.y as i32 + gy as i32;
+                    if (0..width as i32).contains(&px) && (0..height as i32).contains(&py) {
+                        let offset = (py as usize * width as usize + px as usize) * 4;
+                        let alpha = coverage.clamp(0.0, 1.0);
+                        for (dst, channel) in pixels[offset..offset + 4].iter_mut().zip(ink) {
+                            *dst =
+                                (f32::from(*dst) * (1.0 - alpha) + channel * alpha).round() as u8;
                         }
                     }
                 });
             }
-            outline.draw(|gx, gy, coverage| {
-                let px = bounds.min.x as i32 + gx as i32;
-                let py = bounds.min.y as i32 + gy as i32;
-                if (0..width as i32).contains(&px) && (0..height as i32).contains(&py) {
-                    let offset = (py as usize * width as usize + px as usize) * 4;
-                    let alpha = coverage.clamp(0.0, 1.0);
-                    for (dst, channel) in pixels[offset..offset + 4].iter_mut().zip(ink) {
-                        *dst = (f32::from(*dst) * (1.0 - alpha) + channel * alpha).round() as u8;
-                    }
-                }
-            });
         }
     }
     Ok((width, height, pixels))
 }
 
-fn sampled_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
+fn sampled_texture_with_format(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+) -> wgpu::TextureView {
     device
         .create_texture(&wgpu::TextureDescriptor {
             label: Some("reaper-rgba"),
@@ -661,18 +738,23 @@ fn sampled_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Text
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         })
         .create_view(&wgpu::TextureViewDescriptor::default())
 }
 
-fn upload_frame(
+fn sampled_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
+    sampled_texture_with_format(device, width, height, wgpu::TextureFormat::Rgba8Unorm)
+}
+
+fn upload_frame_with_format(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     view: &mut wgpu::TextureView,
     frame: RgbaFrame<'_>,
+    format: wgpu::TextureFormat,
 ) -> Result<()> {
     let RgbaFrame {
         width,
@@ -688,8 +770,11 @@ fn upload_frame(
         pixels.len() as u64 == u64::from(width) * u64::from(height) * 4,
         "incomplete RGBA frame"
     );
-    if view.texture().width() != width || view.texture().height() != height {
-        *view = sampled_texture(device, width, height);
+    if view.texture().width() != width
+        || view.texture().height() != height
+        || view.texture().format() != format
+    {
+        *view = sampled_texture_with_format(device, width, height, format);
     }
     queue.write_texture(
         view.texture().as_image_copy(),
@@ -702,6 +787,15 @@ fn upload_frame(
         view.texture().size(),
     );
     Ok(())
+}
+
+fn upload_frame(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    view: &mut wgpu::TextureView,
+    frame: RgbaFrame<'_>,
+) -> Result<()> {
+    upload_frame_with_format(device, queue, view, frame, wgpu::TextureFormat::Rgba8Unorm)
 }
 
 struct PendingReadback {
@@ -982,19 +1076,55 @@ impl GpuCompositor {
         src_height: u32,
         params: &FrameRenderParams<'_>,
     ) -> Result<()> {
+        self.submit_frame_with_format(
+            src_rgba,
+            src_width,
+            src_height,
+            wgpu::TextureFormat::Rgba8Unorm,
+            params,
+        )
+    }
+
+    /// Uploads packed `Rgb10a2Unorm` screen pixels (4 bytes/pixel) so 10-bit masters
+    /// stay 10-bit end-to-end from decode through GPU compositing to 10-bit HEVC/AV1 encode.
+    pub fn submit_frame_rgb10a2(
+        &mut self,
+        src_rgb10a2: &[u8],
+        src_width: u32,
+        src_height: u32,
+        params: &FrameRenderParams<'_>,
+    ) -> Result<()> {
+        self.submit_frame_with_format(
+            src_rgb10a2,
+            src_width,
+            src_height,
+            wgpu::TextureFormat::Rgb10a2Unorm,
+            params,
+        )
+    }
+
+    fn submit_frame_with_format(
+        &mut self,
+        src_pixels: &[u8],
+        src_width: u32,
+        src_height: u32,
+        src_format: wgpu::TextureFormat,
+        params: &FrameRenderParams<'_>,
+    ) -> Result<()> {
         ensure!(
             self.pending.len() < self.readback_bufs.len(),
             "GPU readback queue is full"
         );
-        upload_frame(
+        upload_frame_with_format(
             &self.device,
             &self.queue,
             &mut self.screen,
             RgbaFrame {
-                pixels: src_rgba,
+                pixels: src_pixels,
                 width: src_width,
                 height: src_height,
             },
+            src_format,
         )?;
         if let Some(bg_img) = params.backdrop_image {
             upload_frame(&self.device, &self.queue, &mut self.backdrop, bg_img)?;
@@ -1088,7 +1218,8 @@ impl GpuCompositor {
         let default_cap_style = CaptionStyle::default();
         let cap_style = params.caption_style.unwrap_or(&default_cap_style);
         let cap_scale = cap_style.font_scale.clamp(0.75, 1.5) as f32;
-        let cap_font_px = (28.0 * unit * cap_scale).round().max(1.0) as u32;
+        let canvas_unit = (self.out_width.min(self.out_height) as f32 / 1080.0).max(unit);
+        let cap_font_px = (30.0 * canvas_unit * cap_scale).round().max(12.0) as u32;
         if cap_font_px != self.caption_font_px || self.caption_preset != cap_style.preset {
             self.caption_font_px = cap_font_px;
             self.caption_preset.clone_from(&cap_style.preset);
@@ -1152,6 +1283,23 @@ impl GpuCompositor {
             } else {
                 params.backdrop_kind
             };
+        let mut mask_rects = [[0.0f32; 4]; 8];
+        let mut mask_styles = [[0.0f32; 4]; 8];
+        let mut active_mask_count = 0usize;
+        let mut has_highlight = 0.0f32;
+        for m in params.masks.iter().take(8) {
+            mask_rects[active_mask_count] = [m.x, m.y, m.w, m.h];
+            mask_styles[active_mask_count] = [
+                f32::from(m.kind),
+                f32::from(m.style),
+                m.opacity.clamp(0.0, 1.0),
+                0.0,
+            ];
+            if m.kind == 1 {
+                has_highlight = 1.0;
+            }
+            active_mask_count += 1;
+        }
         let uniforms = CompositorUniforms {
             out_size: [self.out_width as f32, self.out_height as f32],
             _pad0: [0.0, 0.0],
@@ -1165,6 +1313,9 @@ impl GpuCompositor {
             scene_alpha: params.scene_alpha.clamp(0.0, 1.0),
             browser_bar_height: bar,
             caption_alpha,
+            mask_count: [active_mask_count as f32, has_highlight, 0.0, 0.0],
+            mask_rects,
+            mask_styles,
             frame_rect: [fx, fy, fw, fh],
             cam_params: [
                 params.scale,
@@ -1208,10 +1359,11 @@ impl GpuCompositor {
             ],
             shadow_params: {
                 let s = params.shadow.max(0.0);
+                let cover = if params.cover_fill { 1.0 } else { 0.0 };
                 if s > 0.0 {
-                    [0.18 + s * 0.5, s * 32.0, s * 22.0, 0.0]
+                    [0.18 + s * 0.5, s * 32.0, s * 22.0, cover]
                 } else {
-                    [0.0; 4]
+                    [0.0, 0.0, 0.0, cover]
                 }
             },
             color_a: [params.color_a[0], params.color_a[1], params.color_a[2], 1.0],
@@ -1418,6 +1570,48 @@ impl GpuCompositor {
     }
 }
 
+/// Computes global luminance SSIM (Wang-Bovik) in `[0.0, 1.0]` across two equal-sized RGBA8 frames
+/// for automated preview-vs-export golden-frame parity checks.
+pub fn compute_ssim_rgba8(a: &[u8], b: &[u8]) -> f64 {
+    if a.len() != b.len() || a.len() < 4 {
+        return 0.0;
+    }
+    let count = (a.len() / 4) as f64;
+    let luma = |px: &[u8; 4]| {
+        0.2126 * f64::from(px[0]) + 0.7152 * f64::from(px[1]) + 0.0722 * f64::from(px[2])
+    };
+    let mut sum_a = 0.0;
+    let mut sum_b = 0.0;
+    for (pa, pb) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()) {
+        sum_a += luma(pa);
+        sum_b += luma(pb);
+    }
+    let mu_a = sum_a / count;
+    let mu_b = sum_b / count;
+    let mut var_a = 0.0;
+    let mut var_b = 0.0;
+    let mut cov = 0.0;
+    for (pa, pb) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()) {
+        let da = luma(pa) - mu_a;
+        let db = luma(pb) - mu_b;
+        var_a += da * da;
+        var_b += db * db;
+        cov += da * db;
+    }
+    var_a /= count;
+    var_b /= count;
+    cov /= count;
+    let c1 = (0.01_f64 * 255.0).powi(2);
+    let c2 = (0.03_f64 * 255.0).powi(2);
+    let num = (2.0 * mu_a * mu_b + c1) * (2.0 * cov + c2);
+    let den = (mu_a * mu_a + mu_b * mu_b + c1) * (var_a + var_b + c2);
+    if den <= 0.0 {
+        1.0
+    } else {
+        (num / den).clamp(0.0, 1.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1435,6 +1629,7 @@ mod tests {
         FrameRenderParams {
             padding: 36.0,
             content_size: None,
+            cover_fill: false,
             browser_bar: false,
             radius: 16.0,
             shadow: 0.6,
@@ -1471,6 +1666,7 @@ mod tests {
             hud: None,
             caption: None,
             caption_style: None,
+            masks: &[],
         }
     }
 
@@ -2132,6 +2328,83 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_golden_frame_ssim_detects_determinism_and_divergence() -> Result<()> {
+        let _guard = gpu_lock();
+        let mut comp = GpuCompositor::new(320, 180)?;
+        let src = vec![96u8, 148, 224, 255];
+        let p = params();
+        let f1 = comp.render_frame_rgba(&src, 1, 1, &p)?;
+        let f2 = comp.render_frame_rgba(&src, 1, 1, &p)?;
+        let same_ssim = compute_ssim_rgba8(&f1, &f2);
+        assert!(
+            same_ssim >= 0.9999,
+            "identical GPU render frames should score SSIM >= 0.9999, got {same_ssim}"
+        );
+        let mut alt_p = params();
+        alt_p.scale = 2.2;
+        alt_p.center_x = 0.2;
+        let alt_src = vec![240u8, 40, 40, 255];
+        let f3 = comp.render_frame_rgba(&alt_src, 1, 1, &alt_p)?;
+        let diff_ssim = compute_ssim_rgba8(&f1, &f3);
+        assert!(
+            diff_ssim < 0.95,
+            "divergent frame should score SSIM < 0.95, got {diff_ssim}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_video_masks_redact_solid_and_dim_outside_highlight() -> Result<()> {
+        let _guard = gpu_lock();
+        let mut comp = GpuCompositor::new(320, 180)?;
+        let src = vec![220u8; 320 * 180 * 4];
+        let mut p = plain();
+        p.padding = 0.0;
+        p.radius = 0.0;
+        let masks = [GpuMaskSpec {
+            x: 0.25,
+            y: 0.25,
+            w: 0.5,
+            h: 0.5,
+            kind: 0,
+            style: 2,
+            opacity: 1.0,
+        }];
+        p.masks = &masks;
+        let out = comp.render_frame_rgba(&src, 320, 180, &p)?;
+        let center = (90 * 320 + 160) * 4;
+        let corner = (10 * 320 + 10) * 4;
+        assert!(
+            out[center] < 30,
+            "solid mask should redact center: {}",
+            out[center]
+        );
+        assert!(
+            out[corner] > 200,
+            "outside mask should remain bright: {}",
+            out[corner]
+        );
+
+        let spot = [GpuMaskSpec {
+            x: 0.25,
+            y: 0.25,
+            w: 0.5,
+            h: 0.5,
+            kind: 1,
+            style: 0,
+            opacity: 1.0,
+        }];
+        p.masks = &spot;
+        let out_spot = comp.render_frame_rgba(&src, 320, 180, &p)?;
+        assert!(
+            out_spot[center] > 200,
+            "inside spotlight should stay bright"
+        );
+        assert!(out_spot[corner] < 90, "outside spotlight should dim");
         Ok(())
     }
 }

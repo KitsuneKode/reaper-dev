@@ -56,7 +56,7 @@ export interface CaptionCue {
 }
 
 export type CaptionPosition = "bottom" | "center" | "top";
-export type CaptionPreset = "pill" | "karaoke" | "outline" | "minimal";
+export type CaptionPreset = "pill" | "karaoke" | "outline" | "minimal" | "bold";
 
 export interface CaptionStyle {
   position: CaptionPosition;
@@ -132,17 +132,20 @@ export interface CropFrame {
   y: number;
 }
 
+export type FrameFit = "fit" | "fill";
+
 export interface FrameStyle {
   padding: number;
   radius: number;
   shadow: number;
   inset: number;
   aspect: FrameAspect;
+  fit?: FrameFit;
   browser_bar: boolean;
   tilt?: number;
 }
 
-export type FrameAspect = "auto" | "16:9" | "1:1" | "4:5" | "9:16";
+export type FrameAspect = "auto" | "16:9" | "21:9" | "4:3" | "1:1" | "4:5" | "9:16";
 
 export interface WebcamConfig {
   enabled: boolean;
@@ -198,8 +201,11 @@ export interface MonitorTrack {
   y: number;
   width: number;
   height: number;
+  logical_width?: number;
+  logical_height?: number;
   video_path: string;
   proxy_path?: string | null;
+  first_frame_offset_ms?: number | null;
 }
 
 export interface MonitorSwitch {
@@ -222,6 +228,44 @@ export interface ZoomKeyframe {
   scale: number;
   easing: EasingStyle;
   auto?: boolean;
+  follow_cursor?: boolean;
+  instant?: boolean;
+}
+
+export type VideoMaskKind = "mask" | "highlight";
+export type VideoMaskStyle = "blur" | "pixelate" | "solid";
+
+export interface VideoMask {
+  id: string;
+  start_ms: number;
+  end_ms: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  kind: VideoMaskKind;
+  style: VideoMaskStyle;
+  opacity?: number;
+}
+
+export interface AudioLoudnessMetrics {
+  integrated_lufs: number;
+  true_peak_dbtp: number;
+}
+
+export interface StudioPreset {
+  id: string;
+  name: string;
+  backdrop: BackdropConfig;
+  frame: FrameStyle;
+  smooth_cursor: boolean;
+  click_ripples: boolean;
+  show_keystrokes: boolean;
+  cursor_scale: number;
+  cursor_style?: CursorStyle;
+  caption_style?: CaptionStyle;
+  webcam?: WebcamConfig;
+  audio_mix?: AudioMixConfig;
 }
 
 export interface TelemetrySidecar {
@@ -270,6 +314,10 @@ export interface AudioMixConfig {
   music_path?: string | null;
   music_gain: number;
   auto_duck_music: boolean;
+  auto_duck_system?: boolean;
+  duck_depth_db?: number;
+  duck_attack_ms?: number;
+  duck_release_ms?: number;
 }
 
 export const DEFAULT_AUDIO_MIX: AudioMixConfig = {
@@ -282,6 +330,10 @@ export const DEFAULT_AUDIO_MIX: AudioMixConfig = {
   music_path: null,
   music_gain: 0.25,
   auto_duck_music: true,
+  auto_duck_system: true,
+  duck_depth_db: -10,
+  duck_attack_ms: 45,
+  duck_release_ms: 380,
 };
 
 export interface VideoProject {
@@ -295,6 +347,7 @@ export interface VideoProject {
   peaks_path?: string | null;
   poster_path?: string | null;
   webcam_path?: string | null;
+  webcam_offset_ms?: number | null;
   telemetry_path?: string | null;
   cursor_baked_in?: boolean;
   audio_tracks?: string[];
@@ -307,6 +360,7 @@ export interface VideoProject {
   frame: FrameStyle;
   trim: VideoTrimRange;
   zooms: ZoomKeyframe[];
+  masks?: VideoMask[];
   chapters?: ChapterMarker[];
   transition?: TransitionStyle;
   smooth_cursor: boolean;

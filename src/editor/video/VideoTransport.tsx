@@ -39,7 +39,15 @@ function VolumeSlider({ player, className }: { player: VideoPlayer; className: s
   );
 }
 
-function FrameStep({ player, dir }: { player: VideoPlayer; dir: 1 | -1 }) {
+function FrameStep({
+  player,
+  dir,
+  disabled,
+}: {
+  player: VideoPlayer;
+  dir: 1 | -1;
+  disabled?: boolean;
+}) {
   const label = dir > 0 ? "Next frame" : "Previous frame";
   return (
     <Hint label={label} keys={[dir > 0 ? "→" : "←"]}>
@@ -47,6 +55,7 @@ function FrameStep({ player, dir }: { player: VideoPlayer; dir: 1 | -1 }) {
         variant="ghost"
         size="icon-sm"
         aria-label={label}
+        disabled={disabled}
         onClick={() => {
           player.stepFrames(dir);
           player.flashOsd(`${dir > 0 ? "+" : "−"}1 frame`);
@@ -62,6 +71,7 @@ interface VideoTransportProps {
   player: VideoPlayer;
   project: VideoProject;
   initialPlayhead: number;
+  disabled?: boolean;
   onSpeedChange: (speed: number) => void;
 }
 
@@ -69,6 +79,7 @@ export function VideoTransport({
   player,
   project,
   initialPlayhead,
+  disabled = false,
   onSpeedChange,
 }: VideoTransportProps) {
   const { playing, holdFast, muted } = player;
@@ -86,12 +97,13 @@ export function VideoTransport({
         <span ref={player.chapterElRef} className="ve-transport-chapter" />
       </div>
       <div className="ve-transport-c">
-        <FrameStep player={player} dir={-1} />
-        <Hint label={playing ? "Pause" : "Play"} keys={["Space"]}>
+        <FrameStep player={player} dir={-1} disabled={disabled} />
+        <Hint label={disabled ? "Preparing preview…" : playing ? "Pause" : "Play"} keys={["Space"]}>
           <button
             type="button"
-            className="ve-play pressable"
-            aria-label={playing ? "Pause" : "Play"}
+            className="ve-play pressable disabled:pointer-events-none disabled:opacity-45"
+            aria-label={disabled ? "Preparing preview" : playing ? "Pause" : "Play"}
+            disabled={disabled}
             onClick={player.togglePlay}
           >
             {playing ? (
@@ -101,7 +113,7 @@ export function VideoTransport({
             )}
           </button>
         </Hint>
-        <FrameStep player={player} dir={1} />
+        <FrameStep player={player} dir={1} disabled={disabled} />
       </div>
       <div className="ve-transport-ctrls">
         <Hint label="Playback speed · hold Space for 2×">

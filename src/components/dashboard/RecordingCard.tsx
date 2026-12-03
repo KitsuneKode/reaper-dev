@@ -1,9 +1,11 @@
 import { SquarePen, Trash2, Upload } from "lucide-react";
 import { type PointerEvent, useEffect, useRef, useState } from "react";
+import { useMediaPrep } from "../../hooks/useMediaPrep";
 import { revealPathOf } from "../../lib/files";
 import { isSampleProject } from "../../lib/presets";
 import { formatDuration } from "../../lib/spring";
 import type { VideoProject } from "../../lib/types";
+import { DitherPrepOverlay } from "../DitherPrepOverlay";
 import { Hint } from "../hint";
 import { ProjectThumb } from "../ProjectThumb";
 import { IconAction, RevealAction } from "./LibraryParts";
@@ -56,6 +58,8 @@ export function RecordingCard({
   onToast,
 }: RecordingCardProps) {
   const { scrub, onPointerMove, onPointerLeave } = usePosterScrub();
+  const prep = useMediaPrep(project.id);
+  const preparing = Boolean(prep && !prep.done);
   const sample = isSampleProject(project);
   const revealPath = canReveal ? revealPathOf(project) : null;
   const title = project.title || "Untitled";
@@ -70,7 +74,8 @@ export function RecordingCard({
         onPointerMove={onPointerMove}
         onPointerLeave={onPointerLeave}
       >
-        <ProjectThumb project={project} scrub={scrub} />
+        <ProjectThumb project={project} scrub={preparing ? null : scrub} />
+        {preparing && prep && <DitherPrepOverlay progress={prep} variant="card" />}
         <span className="poster-pill tnum">{formatDuration(project.duration_ms)}</span>
         <span className="poster-pill is-right mono tnum">
           {project.width}×{project.height}

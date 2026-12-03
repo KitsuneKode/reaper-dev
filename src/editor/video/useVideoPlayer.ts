@@ -10,6 +10,11 @@ import {
 import type { VideoProject } from "../../lib/types";
 import { drawVideoComposite, onBackdropImageReady } from "../composite";
 import { SHUTTLE_MAX } from "./constants";
+import {
+  flushCoalescedSeek,
+  scheduledMonitorsForProject,
+  seekVideoCoalesced,
+} from "./decoderScheduler";
 import { shouldForgetPlayhead } from "./projectEdits";
 import { frameStepTarget, nextShuttle, reverseTarget } from "./timeline";
 
@@ -39,8 +44,18 @@ export interface ShuttleState {
 
 const IDLE_SHUTTLE: ShuttleState = { dir: 0, rate: 1 };
 
-function eachMonitor(videos: MonitorVideos, fn: (v: HTMLVideoElement) => void) {
-  for (const v of Object.values(videos)) if (v) fn(v);
+function eachMonitor(videos: MonitorVideos, fn: (v: HTMLVideoElement, name: string) => void) {
+  for (const [name, v] of Object.entries(videos)) if (v) fn(v, name);
+}
+
+function monitorTrackMs(project: VideoProject, name: string, sourceMs: number): number {
+  const offset = project.monitor_tracks?.find((t) => t.name === name)?.first_frame_offset_ms ?? 0;
+  return Math.max(0, sourceMs - offset);
+}
+
+function webcamTrackMs(project: VideoProject, sourceMs: number): number {
+  const offset = project.webcam_offset_ms ?? 0;
+  return Math.max(0, sourceMs - offset);
 }
 
 function playQuietly(el: HTMLMediaElement) {
@@ -181,6 +196,7 @@ export function useVideoPlayer({
   const webcamVideoRef = useRef<HTMLVideoElement>(null);
   const pipVideoRef = useRef<HTMLVideoElement>(null);
   const monitorVideosRef = useRef<MonitorVideos>({});
+  const pendingSeeksRef = useRef(new WeakMap<HTMLVideoElement, number>());
   const tlScrollRef = useRef<HTMLDivElement>(null);
   const playheadElRef = useRef<HTMLDivElement>(null);
   const timecodeElRef = useRef<HTMLSpanElement>(null);
@@ -242,17 +258,29 @@ export function useVideoPlayer({
     setShuttleState(next);
   }, []);
 
+  const flushPendingSeek = useCallback((el: HTMLVideoElement | null) => {
+    return flushCoalescedSeek(el, pendingSeeksRef.current);
+  }, []);
+
   const seekTo = useCallback(
     (ms: number) => {
-      const { trim } = projectRef.current;
+      const curProj = projectRef.current;
+      const { trim } = curProj;
       const clamped = skipCutAt(Math.max(trim.start_ms, Math.min(trim.end_ms, ms)), trim.cuts);
       playheadRef.current = clamped;
       const vid = videoRef.current;
-      if (vid && vid.readyState >= 1) vid.currentTime = clamped / 1000;
-      eachMonitor(monitorVideosRef.current, (mv) => {
-        if (mv.readyState >= 1) mv.currentTime = clamped / 1000;
+      seekVideoCoalesced(vid, clamped / 1000, pendingSeeksRef.current);
+      const { active, prewarm } = scheduledMonitorsForProject(curProj, clamped);
+      eachMonitor(monitorVideosRef.current, (mv, name) => {
+        if (mv === vid) return;
+        if (name !== active && name !== prewarm) return;
+        seekVideoCoalesced(
+          mv,
+          monitorTrackMs(curProj, name, clamped) / 1000,
+          pendingSeeksRef.current,
+        );
       });
-      alignWebcam(webcamVideoRef.current, clamped, 0.001);
+      alignWebcam(webcamVideoRef.current, webcamTrackMs(curProj, clamped), 0.001);
       syncMixAudio(clamped, true);
       renderAt(clamped);
       syncUi(clamped);
@@ -525,11 +553,12 @@ export function useVideoPlayer({
   const syncWebcam = useCallback(() => {
     applyMediaRate();
     const ms = playheadRef.current;
+    const camMs = webcamTrackMs(projectRef.current, ms);
     if (playingRef.current) {
-      followWebcam(webcamVideoRef.current, ms);
+      followWebcam(webcamVideoRef.current, camMs);
       return;
     }
-    alignWebcam(webcamVideoRef.current, ms, 0.001);
+    alignWebcam(webcamVideoRef.current, camMs, 0.001);
     renderAt(ms);
   }, [applyMediaRate, renderAt]);
 
@@ -550,14 +579,21 @@ export function useVideoPlayer({
       alignMedia(vid, at, 120);
       playQuietly(vid);
     }
-    followWebcam(webcamVideoRef.current, at);
+    const curProj = projectRef.current;
+    followWebcam(webcamVideoRef.current, webcamTrackMs(curProj, at));
     if (mix) {
       syncMixAudio(at);
       playQuietly(mix);
     }
-    eachMonitor(monitors, (mv) => {
-      alignMedia(mv, at, 120);
-      playQuietly(mv);
+    const { active, prewarm } = scheduledMonitorsForProject(curProj, at);
+    eachMonitor(monitors, (mv, name) => {
+      if (mv === vid) return;
+      if (name === active || name === prewarm) {
+        alignMedia(mv, monitorTrackMs(curProj, name, at), 120);
+        playQuietly(mv);
+      } else {
+        mv.pause();
+      }
     });
   }, [playing, mixAudioSrc, applyMediaRate, syncMixAudio]);
 
@@ -583,10 +619,13 @@ export function useVideoPlayer({
       }
       playheadRef.current = next;
       syncMixAudio(next);
-      eachMonitor(monitorVideosRef.current, (mv) => {
-        if (mv.readyState >= 1) alignMedia(mv, next, 150);
+      eachMonitor(monitorVideosRef.current, (mv, name) => {
+        if (mv.readyState >= 1) {
+          alignMedia(mv, monitorTrackMs(p, name, next), 150);
+          if (mv.paused && mv.readyState >= 2) playQuietly(mv);
+        }
       });
-      followWebcam(webcamVideoRef.current, next);
+      followWebcam(webcamVideoRef.current, webcamTrackMs(p, next));
       renderAt(next);
       syncUi(next);
       schedule();
@@ -706,6 +745,7 @@ export function useVideoPlayer({
       syncUi,
       syncMixAudio,
       syncWebcam,
+      flushPendingSeek,
       setPlayingBoth,
       seekTo,
       togglePlay,
@@ -737,6 +777,7 @@ export function useVideoPlayer({
       syncUi,
       syncMixAudio,
       syncWebcam,
+      flushPendingSeek,
       setPlayingBoth,
       seekTo,
       togglePlay,

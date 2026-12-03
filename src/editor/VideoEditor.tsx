@@ -1,6 +1,7 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useEditorNote } from "../hooks/useEditorNote";
-import type { ExportPreset, VideoProject } from "../lib/types";
+import { useMediaPrep } from "../hooks/useMediaPrep";
+import type { ExportPreset, VideoMask, VideoMaskKind, VideoProject } from "../lib/types";
 import {
   activeSocialPreset,
   DEFAULT_EXPORT_PRESET,
@@ -8,6 +9,8 @@ import {
   type SocialPresetId,
 } from "./video/constants";
 import { initialPlayheadFrom } from "./video/projectEdits";
+import type { SafeAreaPlatform } from "./video/SafeAreaOverlay";
+import { defaultMaskAt } from "./video/timelineOverview";
 import { useInspectorLayout } from "./video/useInspectorLayout";
 import { useLiveCamera } from "./video/useLiveCamera";
 import { useVideoAssets, useVideoSources } from "./video/useVideoAssets";
@@ -60,12 +63,17 @@ export function VideoEditor({
   const { setTab } = layout;
   const focusMotion = useCallback(() => setTab("motion"), [setTab]);
   const selection = useZoomSelection(project.zooms);
+  const [rawAudioBypass, setRawAudioBypass] = useState(false);
+  const [selectedMaskId, setSelectedMaskId] = useState<string | null>(null);
+  const [safeArea, setSafeArea] = useState<SafeAreaPlatform>("off");
+  const [uiPlayheadMs, setUiPlayheadMs] = useState(initialPlayhead);
   const sources = useVideoSources(project);
+  const effectiveMixAudioSrc = rawAudioBypass ? null : sources.mixAudioSrc;
   const player = useVideoPlayer({
     project,
     initialPlayhead,
     storageKey,
-    mixAudioSrc: sources.mixAudioSrc,
+    mixAudioSrc: effectiveMixAudioSrc,
     aimActive: selection.aimActive,
   });
   const showNote = useEditorNote(canReveal);
@@ -85,8 +93,50 @@ export function VideoEditor({
     showNote,
     bumpMix: sources.bumpMix,
   });
-  const assets = useVideoAssets(project, sources.videoSrc);
+  const prep = useMediaPrep(project.id);
+  const preparingPreview = Boolean(
+    prep && !prep.done && !prep.ready_proxy && !project.proxy_path && !demo,
+  );
+  const preparingPeaks = Boolean(
+    prep && !prep.done && !prep.ready_peaks && !project.peaks_path && !demo,
+  );
+  const assets = useVideoAssets(project, sources.videoSrc, preparingPeaks);
   const { projectRef, playheadRef, renderAt } = player;
+  const { updateProject } = history;
+  useEffect(() => {
+    const sync = () => {
+      const cur = Math.round(playheadRef.current);
+      setUiPlayheadMs((prev) => (Math.abs(prev - cur) >= 40 ? cur : prev));
+    };
+    const interval = window.setInterval(sync, player.playing ? 100 : 250);
+    return () => window.clearInterval(interval);
+  }, [playheadRef, player.playing]);
+  const addMask = useCallback(
+    (kind: VideoMaskKind) => {
+      const p = projectRef.current;
+      const created = defaultMaskAt(playheadRef.current, p.duration_ms, kind);
+      updateProject({ masks: [...(p.masks ?? []), created] });
+      setSelectedMaskId(created.id);
+    },
+    [playheadRef, projectRef, updateProject],
+  );
+  const changeMask = useCallback(
+    (id: string, patch: Partial<VideoMask>) => {
+      const p = projectRef.current;
+      updateProject({
+        masks: (p.masks ?? []).map((m) => (m.id === id ? Object.assign({}, m, patch) : m)),
+      });
+    },
+    [projectRef, updateProject],
+  );
+  const deleteMask = useCallback(
+    (id: string) => {
+      const p = projectRef.current;
+      updateProject({ masks: (p.masks ?? []).filter((m) => m.id !== id) });
+      setSelectedMaskId((cur) => (cur === id ? null : cur));
+    },
+    [projectRef, updateProject],
+  );
   const { updateWebcam, updateFrame } = edits;
   const onCameraConnected = useCallback(() => {
     if (!projectRef.current.webcam?.enabled) updateWebcam({ enabled: true });
@@ -123,11 +173,40 @@ export function VideoEditor({
       frames,
       social,
       onSocialPreset,
+      playheadMs: uiPlayheadMs,
+      rawAudioBypass,
+      onToggleRawAudioBypass: setRawAudioBypass,
+      selectedMaskId,
+      onSelectMask: setSelectedMaskId,
+      onAddMask: addMask,
+      onChangeMask: changeMask,
+      onDeleteMask: deleteMask,
+      safeArea,
+      onChangeSafeArea: setSafeArea,
     }),
-    [project, view, edits, selection, player, camera, tasks, frames, social, onSocialPreset],
+    [
+      project,
+      view,
+      edits,
+      selection,
+      player,
+      camera,
+      tasks,
+      frames,
+      social,
+      onSocialPreset,
+      uiPlayheadMs,
+      rawAudioBypass,
+      selectedMaskId,
+      addMask,
+      changeMask,
+      deleteMask,
+      safeArea,
+    ],
   );
 
   useVideoKeyboard({
+    playbackDisabled: preparingPreview,
     undo: history.undo,
     redo: history.redo,
     togglePlay: player.togglePlay,
@@ -159,7 +238,7 @@ export function VideoEditor({
     <div className="ve" data-inspector={layout.visible ? "open" : "closed"}>
       <VideoMedia
         player={player}
-        sources={sources}
+        sources={rawAudioBypass ? { ...sources, mixAudioSrc: null } : sources}
         liveCamActive={camera.active}
         monitorTracks={view.monitorTracks}
         demo={demo}
@@ -185,11 +264,20 @@ export function VideoEditor({
             edits={edits}
             geo={view.geo}
             aimZoom={selection.aimActive ? selection.selectedZoom : null}
+            prep={preparingPreview ? prep : null}
+            masks={project.masks}
+            playheadMs={uiPlayheadMs}
+            selectedMaskId={selectedMaskId}
+            onSelectMask={setSelectedMaskId}
+            onChangeMask={changeMask}
+            onDeleteMask={deleteMask}
+            safeArea={safeArea}
           />
           <VideoTransport
             player={player}
             project={project}
             initialPlayhead={initialPlayhead}
+            disabled={preparingPreview}
             onSpeedChange={(speed) => history.updateProject({ trim: { ...project.trim, speed } })}
           />
         </section>
@@ -209,6 +297,7 @@ export function VideoEditor({
           peaks={peaks}
           frames={frames}
           videoSrc={sources.videoSrc}
+          playheadMs={uiPlayheadMs}
         />
       </div>
     </div>

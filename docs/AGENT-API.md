@@ -5,6 +5,7 @@ Reaper is **agent-native**: every editing action (silence analysis, keeping spec
 ## Authentication
 
 `reaper-bridge` generates a random 48-hex-char bearer token on startup and writes it with `0600` permissions to:
+
 - `$XDG_RUNTIME_DIR/reaper/bridge.token` (fallback `~/.local/share/reaper/bridge.token`)
 
 Pass it via `X-Reaper-Token: <token>` and `Content-Type: application/json` on all `POST` calls.
@@ -76,22 +77,35 @@ Returns `{ "project": { ... }, "export": { "output_path": "...", "size_bytes": .
 
 All endpoints require `X-Reaper-Token: <token>` (or `?token=<token>` for `/api/events` and `/api/media`).
 
-| Method | Path | Purpose |
-| --- | --- | --- |
-| `GET` | `/api/status` | Active recording state, elapsed ms, pause state, project id |
-| `GET` | `/api/audio/level` | Current mic/system volume, mute state, and live PipeWire VU (`?live=1` or while recording) |
-| `GET` | `/api/events` | Server-Sent Events stream (`event: status`, `event: export`, `event: catalog`) |
-| `GET` | `/api/wallpaper` | Imports the active Hyprland wallpaper (`awww`/`swww`) into media (deduplicated) |
-| `POST` | `/api/dialog/pick-image` | Opens native image picker and imports into media |
-| `POST` | `/api/screenshot/scroll-stitch` | Stitches 2–32 confined PNG/JPEG/WebP scroll frames into a screenshot project |
-| `POST` | `/api/clipboard/copy-file` | Copies a confined file as `text/uri-list` (`file://...`) to Wayland clipboard |
-| `GET` | `/api/projects/:id/peaks` | Returns 600-bucket normalized audio waveform peaks (generates on demand if missing) |
-| `POST` | `/api/projects/:id/transcribe` | Runs local speech-to-text (`voxtype` / `whisper-cli`) and saves word-timed captions via CAS |
-| `GET` | `/api/projects/:id/captions.srt` | Downloads EDL-synced SubRip (`.srt`) captions honoring trims, cuts, and speed ramps |
-| `GET` | `/api/projects/:id/captions.vtt` | Downloads EDL-synced WebVTT (`.vtt`) captions |
-| `POST` | `/api/projects/:id/export` | Starts GPU 10-bit/8-bit export (`409` if another export is already active) |
-| `POST` | `/api/export/cancel` | Cancels the active export job (`{ cancelled, job }`) |
+| Method | Path                             | Purpose                                                                                                         |
+| ------ | -------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `GET`  | `/api/status`                    | Active recording state, elapsed ms, pause state, project id                                                     |
+| `GET`  | `/api/audio/level`               | Current mic/system volume, mute state, and live PipeWire VU (`?live=1` or while recording)                      |
+| `GET`  | `/api/events`                    | Server-Sent Events stream (`event: status`, `event: export`, `event: catalog`)                                  |
+| `GET`  | `/api/wallpaper`                 | Imports the active Hyprland wallpaper (`awww`/`swww`) into media (deduplicated)                                 |
+| `POST` | `/api/dialog/pick-image`         | Opens native image picker and imports into media                                                                |
+| `POST` | `/api/screenshot/scroll-stitch`  | Stitches 2–32 confined PNG/JPEG/WebP scroll frames into a screenshot project                                    |
+| `POST` | `/api/clipboard/copy-file`       | Copies a confined file as `text/uri-list` (`file://...`) to Wayland clipboard                                   |
+| `GET`  | `/api/projects/:id/peaks`        | Returns 600-bucket normalized audio waveform peaks (generates on demand if missing)                             |
+| `POST` | `/api/projects/:id/transcribe`   | Runs local speech-to-text (`voxtype` / `whisper-cli`) and saves word-timed captions via CAS                     |
+| `POST` | `/api/projects/:id/auto-zoom`    | Regenerates non-overlapping auto-zoom keyframes from recorded click telemetry                                   |
+| `POST` | `/api/projects/:id/render-frame` | Extracts a frame PNG at `t_ms` for visual inspection                                                            |
+| `POST` | `/api/projects/:id/demo-script`  | Writes scripted cursor/keystroke telemetry and regenerates auto-zooms                                           |
+| `GET`  | `/api/projects/:id/captions.srt` | Downloads EDL-synced SubRip (`.srt`) captions honoring trims, cuts, and speed ramps                             |
+| `GET`  | `/api/projects/:id/captions.vtt` | Downloads EDL-synced WebVTT (`.vtt`) captions                                                                   |
+| `POST` | `/api/export/video`              | Runs synchronous GPU/hardware export (`{ project_id, options, expected_revision }`, `409` if busy or recording) |
+| `POST` | `/api/export/video/start`        | Starts an asynchronous background export (`202 Accepted`, returns `{ job, active, project_id }`)                |
+| `GET`  | `/api/export/status`             | Returns active/last export job progress, outcome, error, and `output_path`                                      |
+| `POST` | `/api/export/cancel`             | Cancels the active export job (`{ cancelled, job }`)                                                            |
 
 ### Patchable Fields (`POST /api/projects/:id/patch`)
 
-Supports `title`, `keep_pause_near_ms`, `transition` (`"cut"` | `"fade"` | `"dissolve"` | `"zoom-punch"`), `speed`, `speed_ramps`, `zooms`, `chapters`, `backdrop` (including `kind: "image"`, `image_path`, `image_blur`), `frame` (including `tilt`), `webcam` (including `bg_blur` and `keyframes`), `cursor_style` (`"default"` | `"pointer"` | `"ibeam"` | `"dot"`), `captions`, `show_captions`, and `caption_style` (`position`, `preset`, `font_scale`).
+Supports `title`, `keep_pause_near_ms`, `transition` (`"cut"` | `"fade"` | `"dissolve"` | `"zoom-punch"`), `speed`, `speed_ramps`, `zooms`, `chapters`, `backdrop` (including `kind: "image"`, `image_path`, `image_blur`), `frame` (including `aspect`, `fit: "fit" | "fill"`, `tilt`), `webcam` (including `bg_blur` and `keyframes`), `cursor_style` (`"default"` | `"pointer"` | `"ibeam"` | `"dot"`), `captions`, `show_captions`, `caption_style` (`position`, `preset`: `"pill" | "karaoke" | "bold" | "outline" | "minimal"`, `font_scale`), and `audio_mix`.
+
+## MCP Server (`reaper mcp`)
+
+`reaper-mcp` speaks JSON-RPC 2.0 over stdio and delegates mutations and exports through `reaper-bridge` when running (with offline fallback to `reaper-core`).
+
+- **Tools (14)**: `reaper_list_projects`, `reaper_get_project`, `reaper_patch_project`, `reaper_analyze_silences`, `reaper_transcribe`, `reaper_auto_zoom`, `reaper_render_contact_sheet`, `reaper_render_frame`, `reaper_scan_secrets`, `reaper_write_demo_script`, `reaper_export_video` (supports `async: true`), `reaper_export_status`, `reaper_export_cancel`, `reaper_record_status`.
+- **Resources**: `reaper://projects`, `reaper://capabilities`, `reaper://projects/{id}/brief`, `reaper://projects/{id}/edl`.
+- **Prompts**: `polish-product-demo`, `cut-for-vertical-short`.

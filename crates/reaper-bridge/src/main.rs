@@ -1,29 +1,31 @@
 use base64::Engine;
 use reaper_core::ai_cut::{
-    analyze_video_project, apply_agent_patch, transcribe_video_project, AgentVideoPatch,
-    AnalyzeOptions,
+    analyze_video_project, apply_agent_patch, download_whisper_model, list_stt_capabilities,
+    transcribe_video_project, AgentVideoPatch, AnalyzeOptions,
 };
 use reaper_core::cameras::list_cameras;
 use reaper_core::capture::{
-    copy_png_bytes_to_clipboard, RecordStartOptions, RecorderController, RecordingStatus,
-    ReplayOptions, ScreenshotOptions,
+    copy_png_bytes_to_clipboard, ensure_missing_monitor_proxies, MediaPrepProgress,
+    RecordStartOptions, RecorderController, RecordingStatus, ReplayOptions, ScreenshotOptions,
 };
 use reaper_core::export::{
-    export_video, export_video_with_progress, ExportOptions, ExportPreset, ExportProgress,
-    EXPORT_CANCELLED,
+    export_video_with_progress, ExportOptions, ExportPreset, ExportProgress, EXPORT_CANCELLED,
 };
 use reaper_core::project::{
-    data_dir, delete_project, export_captions_srt, export_captions_vtt, exports_dir,
-    list_projects_full, load_project, load_project_telemetry, media_dir, new_id, now_iso,
-    projects_dir, sanitize_filename, save_project_cas, screenshots_dir, validate_project_id,
-    BackdropConfig, CaptionStyle, ChapterMarker, FrameStyle, ReaperProject, SaveError,
-    ScreenshotProject, VideoProject, VideoTrimRange, WebcamConfig,
+    data_dir, delete_preset, delete_project, export_captions_srt, export_captions_vtt, exports_dir,
+    list_presets, list_projects_full, load_project, load_project_telemetry, media_dir, new_id,
+    now_iso, presets_dir, projects_dir, proxy_cache_dir, sanitize_filename, save_preset,
+    save_project_cas, screenshots_dir, validate_project_id, write_file_durable, BackdropConfig,
+    CaptionStyle, ChapterMarker, FrameStyle, ReaperProject, SaveError, ScreenshotProject,
+    StudioPreset, VideoProject, VideoTrimRange, WebcamConfig,
 };
 use reaper_core::scroll::stitch_png_files;
-use reaper_core::telemetry::ZoomKeyframe;
+use reaper_core::telemetry::{
+    generate_auto_zooms, CursorSample, KeystrokeEvent, TelemetrySidecar, ZoomKeyframe,
+};
 use rustix::{fs as unix_fs, net};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -122,7 +124,10 @@ struct AgentComposePayload {
 
 #[derive(Deserialize)]
 struct OcrPayload {
-    image_path: String,
+    #[serde(default)]
+    image_path: Option<String>,
+    #[serde(default)]
+    data_url: Option<String>,
     #[serde(default)]
     copy: Option<bool>,
 }
@@ -563,8 +568,35 @@ fn file_uri(path: &Path) -> String {
 fn copy_file_uri_to_clipboard(path: &Path, roots: &[PathBuf]) -> Result<(), String> {
     let canon = reaper_core::project::confine_user_file(path, roots)?;
     let uri = format!("{}\r\n", file_uri(&canon));
-    let mut child = reaper_core::capture::pdeathsig_command("wl-copy")
-        .args(["--type", "text/uri-list"])
+    let mut cmd = if Command::new("systemctl")
+        .args(["--user", "is-system-running"])
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|o| {
+            matches!(
+                String::from_utf8_lossy(&o.stdout).trim(),
+                "running" | "degraded"
+            )
+        }) {
+        let mut scoped = Command::new("systemd-run");
+        scoped.args([
+            "--user",
+            "--scope",
+            "--collect",
+            "--quiet",
+            "--description=Reaper Clipboard",
+            "--",
+            "wl-copy",
+            "--type",
+            "text/uri-list",
+        ]);
+        scoped
+    } else {
+        let mut plain = Command::new("wl-copy");
+        plain.args(["--type", "text/uri-list"]);
+        plain
+    };
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -941,11 +973,18 @@ fn request_lane(method: &Method, url: &str) -> RequestLane {
     let path = url.split('?').next().unwrap_or(url);
     match method {
         Method::Get if path == "/api/events" => RequestLane::Events,
-        Method::Get if path.starts_with("/api/media/") => RequestLane::Media,
-        Method::Post if path == "/api/export/cancel" => RequestLane::Control,
+        Method::Get
+            if path.starts_with("/api/media/") || path.starts_with("/api/exports/file/") =>
+        {
+            RequestLane::Media
+        }
+        Method::Post if path == "/api/export/cancel" || path == "/api/export/video/start" => {
+            RequestLane::Control
+        }
         Method::Post
             if path.starts_with("/api/export/")
                 || path == "/api/audio/mix"
+                || path == "/api/stt/models/download"
                 || path == "/api/dialog/pick-audio"
                 || path == "/api/dialog/pick-image"
                 || path == "/api/screenshot/scroll-stitch"
@@ -953,7 +992,9 @@ fn request_lane(method: &Method, url: &str) -> RequestLane {
                 || (path.starts_with("/api/projects/")
                     && (path.ends_with("/analyze")
                         || path.ends_with("/audio-mix")
-                        || path.ends_with("/transcribe"))) =>
+                        || path.ends_with("/transcribe")
+                        || path.ends_with("/render-frame")
+                        || path.ends_with("/contact-sheet"))) =>
         {
             RequestLane::Heavy
         }
@@ -1069,6 +1110,41 @@ impl ExportTracker {
     }
 }
 
+#[derive(Default)]
+struct PrepTracker {
+    seq: u64,
+    jobs: HashMap<String, (MediaPrepProgress, Instant)>,
+}
+
+impl PrepTracker {
+    fn update(&mut self, progress: MediaPrepProgress) {
+        self.seq = self.seq.saturating_add(1);
+        let now = Instant::now();
+        self.jobs
+            .retain(|_, (p, at)| !p.done || now.duration_since(*at) < Duration::from_secs(12));
+        self.jobs
+            .insert(progress.project_id.clone(), (progress, now));
+    }
+
+    fn has_active(&self) -> bool {
+        self.jobs.values().any(|(p, _)| !p.done)
+    }
+
+    fn event(&self) -> serde_json::Value {
+        let now = Instant::now();
+        let active_jobs: HashMap<&String, &MediaPrepProgress> = self
+            .jobs
+            .iter()
+            .filter(|(_, (p, at))| !p.done || now.duration_since(*at) < Duration::from_secs(12))
+            .map(|(k, (p, _))| (k, p))
+            .collect();
+        serde_json::json!({
+            "seq": self.seq,
+            "jobs": active_jobs,
+        })
+    }
+}
+
 struct BridgeState {
     ctrl: RecorderController,
     overlay: Arc<OverlayCapture>,
@@ -1082,11 +1158,100 @@ struct BridgeState {
     open_state: Mutex<OpenState>,
     status_events: Mutex<StatusEvents>,
     export_tracker: Mutex<ExportTracker>,
+    prep_tracker: Mutex<PrepTracker>,
     mic_meter: MicMeter,
+    proxy_backfill_started: Mutex<HashSet<String>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ExportedFileEntry {
+    name: String,
+    path: String,
+    size_bytes: u64,
+    modified_ms: u64,
+    ext: String,
+}
+
+fn list_exported_files() -> (String, Vec<ExportedFileEntry>) {
+    let dir = exports_dir();
+    let dir_str = dir.to_string_lossy().into_owned();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return (dir_str, Vec::new());
+    };
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if !matches!(
+            ext.as_str(),
+            "mp4" | "mov" | "webm" | "gif" | "mkv" | "png" | "jpg" | "jpeg" | "srt" | "vtt"
+        ) {
+            continue;
+        }
+        let modified_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis() as u64);
+        files.push(ExportedFileEntry {
+            name: name.to_string(),
+            path: path.to_string_lossy().into_owned(),
+            size_bytes: meta.len(),
+            modified_ms,
+            ext,
+        });
+    }
+    files.sort_by(|a, b| {
+        b.modified_ms
+            .cmp(&a.modified_ms)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    (dir_str, files)
+}
+
+fn delete_exported_file(raw_name: &str) -> Result<(), (u16, String)> {
+    let clean = sanitize_filename(raw_name).map_err(|e| (400, e))?;
+    let dir = exports_dir();
+    let Ok(canon_dir) = dir.canonicalize() else {
+        return Err((404, "exports directory not found".into()));
+    };
+    let candidate = dir.join(&clean);
+    let Ok(canon) = candidate.canonicalize() else {
+        return Err((404, "export file not found".into()));
+    };
+    if !canon.starts_with(&canon_dir) || !canon.is_file() {
+        return Err((403, "path outside exports directory".into()));
+    }
+    fs::remove_file(&canon).map_err(|e| (500, format!("failed to delete export: {e}")))
 }
 
 impl BridgeState {
     fn start_recording(&self, opts: RecordStartOptions) -> Result<RecordingStatus, String> {
+        {
+            let tracker = self
+                .export_tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if tracker.active {
+                return Err("cannot start recording while an export is active".into());
+            }
+        }
         let overlay = (!opts.overlay_managed).then(|| self.overlay.hide());
         let status = self.ctrl.start_recording(opts)?;
         if status.recording {
@@ -1242,6 +1407,25 @@ fn acquire_single_instance_lock(port: u16) -> Result<File, String> {
     Ok(file)
 }
 
+fn load_or_create_session_secret() -> Result<String, String> {
+    let dir = runtime_dir();
+    let path = dir.join("session.secret");
+    if let Ok(existing) = fs::read_to_string(&path) {
+        let trimmed = existing.trim();
+        if trimmed.len() >= 32 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            return Ok(trimmed.to_string());
+        }
+    }
+    let secret = random_hex(24)?;
+    let tmp = dir.join(format!(".session.secret.{}.tmp", std::process::id()));
+    if fs::write(&tmp, format!("{secret}\n")).is_ok() {
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        let _ = fs::rename(&tmp, &path);
+    }
+    Ok(secret)
+}
+
 fn write_token_file(token: &str) -> Option<PathBuf> {
     let dir = runtime_dir();
     let path = dir.join("bridge.token");
@@ -1292,10 +1476,9 @@ fn is_valid_host(host: &str, port: u16) -> bool {
 }
 
 fn allow_dev_origin() -> bool {
-    cfg!(debug_assertions)
-        || std::env::var("REAPER_ALLOW_DEV_ORIGIN")
-            .ok()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    std::env::var("REAPER_ALLOW_DEV_ORIGIN")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
 fn is_dev_origin(origin: &str) -> bool {
@@ -1495,6 +1678,14 @@ fn serve_static(req: Request, path: &str, origin: Option<&str>, head_only: bool)
     };
     add_header_str(&mut resp, b"Content-Type", mime.as_bytes());
     add_header_str(&mut resp, b"X-Content-Type-Options", b"nosniff");
+    if mime.starts_with("text/html") {
+        add_header_str(
+            &mut resp,
+            b"Content-Security-Policy",
+            b"default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; font-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'",
+        );
+        add_header_str(&mut resp, b"Referrer-Policy", b"no-referrer");
+    }
     let _ = req.respond(resp);
 }
 
@@ -1553,6 +1744,16 @@ fn parse_if_match(req: &Request) -> Option<u64> {
 }
 
 fn serve_media(req: Request, raw_name: &str, origin: Option<&str>) {
+    if let Ok(clean) = sanitize_filename(raw_name) {
+        if !media_dir().join(&clean).is_file() && proxy_cache_dir().join(&clean).is_file() {
+            serve_file_from_dir(req, raw_name, &proxy_cache_dir(), origin);
+            return;
+        }
+    }
+    serve_file_from_dir(req, raw_name, &media_dir(), origin);
+}
+
+fn serve_file_from_dir(req: Request, raw_name: &str, base_dir: &Path, origin: Option<&str>) {
     let clean = match sanitize_filename(raw_name) {
         Ok(n) => n,
         Err(e) => {
@@ -1564,7 +1765,7 @@ fn serve_media(req: Request, raw_name: &str, origin: Option<&str>) {
             return;
         }
     };
-    let path = media_dir().join(&clean);
+    let path = base_dir.join(&clean);
     let Ok(mut file) = File::open(&path) else {
         let _ = req.respond(json_response(
             404,
@@ -1596,26 +1797,51 @@ fn serve_media(req: Request, raw_name: &str, origin: Option<&str>) {
 
     if let Some(range_val) = range_hdr.and_then(|v| v.strip_prefix("bytes=").map(str::to_string)) {
         if let Some((start_s, end_s)) = range_val.split_once('-') {
-            let start = start_s.trim().parse::<u64>().unwrap_or(0);
-            let end = end_s
-                .trim()
-                .parse::<u64>()
-                .unwrap_or_else(|_| total_len.saturating_sub(1))
-                .min(total_len.saturating_sub(1));
-            if start <= end && total_len > 0 {
-                let chunk_len = (end - start + 1).min(4 * 1024 * 1024);
-                let actual_end = start + chunk_len - 1;
-                let mut buf = vec![0u8; chunk_len as usize];
-                if file.seek(SeekFrom::Start(start)).is_ok() && file.read_exact(&mut buf).is_ok() {
-                    let mut resp = Response::from_data(buf).with_status_code(206);
-                    add_header_str(&mut resp, b"Content-Type", mime.as_bytes());
-                    add_header_str(&mut resp, b"Accept-Ranges", b"bytes");
-                    let cr = format!("bytes {start}-{actual_end}/{total_len}");
-                    add_header_str(&mut resp, b"Content-Range", cr.as_bytes());
-                    add_cors_headers(&mut resp, origin);
-                    let _ = req.respond(resp);
-                    return;
-                }
+            let start_trim = start_s.trim();
+            let end_trim = end_s.trim();
+            let parsed_range: Option<(u64, u64)> = if total_len == 0 {
+                None
+            } else if start_trim.is_empty() {
+                // Suffix range: `bytes=-N` means last N bytes of the file.
+                end_trim
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .map(|n| (total_len.saturating_sub(n), total_len - 1))
+            } else {
+                start_trim.parse::<u64>().ok().and_then(|s| {
+                    if s >= total_len {
+                        None
+                    } else {
+                        let e = if end_trim.is_empty() {
+                            total_len - 1
+                        } else {
+                            end_trim.parse::<u64>().ok()?.min(total_len - 1)
+                        };
+                        (s <= e).then_some((s, e))
+                    }
+                })
+            };
+            let Some((start, end)) = parsed_range else {
+                let mut resp = Response::from_string(String::new()).with_status_code(416);
+                let cr = format!("bytes */{total_len}");
+                add_header_str(&mut resp, b"Content-Range", cr.as_bytes());
+                add_cors_headers(&mut resp, origin);
+                let _ = req.respond(resp);
+                return;
+            };
+            let chunk_len = (end - start + 1).min(4 * 1024 * 1024);
+            let actual_end = start + chunk_len - 1;
+            let mut buf = vec![0u8; chunk_len as usize];
+            if file.seek(SeekFrom::Start(start)).is_ok() && file.read_exact(&mut buf).is_ok() {
+                let mut resp = Response::from_data(buf).with_status_code(206);
+                add_header_str(&mut resp, b"Content-Type", mime.as_bytes());
+                add_header_str(&mut resp, b"Accept-Ranges", b"bytes");
+                let cr = format!("bytes {start}-{actual_end}/{total_len}");
+                add_header_str(&mut resp, b"Content-Range", cr.as_bytes());
+                add_cors_headers(&mut resp, origin);
+                let _ = req.respond(resp);
+                return;
             }
         }
     }
@@ -1640,9 +1866,11 @@ fn stream_events(req: Request, state: &BridgeState, origin: Option<&str>) -> io:
         )?;
     }
     write!(writer, "\r\n")?;
-    let (mut last_status, mut last_catalog, mut last_export) = (None, None, None);
+    let (mut last_status, mut last_catalog, mut last_export, mut last_prep) =
+        (None, None, None, None);
     loop {
         let mut events = String::new();
+        let mut fast_tick = false;
         {
             use std::fmt::Write as _;
             let mut snapshot = state
@@ -1671,10 +1899,26 @@ fn stream_events(req: Request, state: &BridgeState, origin: Option<&str>) -> io:
                 .export_tracker
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if tracker.active {
+                fast_tick = true;
+            }
             if last_export != Some(tracker.seq) && tracker.seq > 0 {
                 let data = tracker.event();
                 let _ = write!(events, "event: export\ndata: {data}\n\n");
                 last_export = Some(tracker.seq);
+            }
+            drop(tracker);
+            let prep = state
+                .prep_tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if prep.has_active() {
+                fast_tick = true;
+            }
+            if last_prep != Some(prep.seq) && prep.seq > 0 {
+                let data = prep.event();
+                let _ = write!(events, "event: media_prep\ndata: {data}\n\n");
+                last_prep = Some(prep.seq);
             }
         }
         if events.is_empty() {
@@ -1683,7 +1927,11 @@ fn stream_events(req: Request, state: &BridgeState, origin: Option<&str>) -> io:
         write!(writer, "{:x}\r\n{events}\r\n", events.len())?;
         writer.flush()?;
         state.touch();
-        std::thread::sleep(EVENT_INTERVAL);
+        std::thread::sleep(if fast_tick {
+            Duration::from_millis(120)
+        } else {
+            EVENT_INTERVAL
+        });
     }
 }
 
@@ -1762,16 +2010,48 @@ fn save_project_from_client(
     project: &ReaperProject,
     expected: Option<u64>,
 ) -> Result<ReaperProject, SaveError> {
+    let existing = match load_project(dir, project.id()) {
+        Ok(p) => Some(p),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
     let expected = if expected.is_none() && project.revision() == 0 {
-        match load_project(dir, project.id()) {
-            Ok(_) => Some(0),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
-        }
+        existing.as_ref().map(|_| 0)
     } else {
         expected.or(Some(project.revision()))
     };
-    save_project_cas(dir, project, expected)
+    let mut merged = project.clone();
+    if let (ReaperProject::Video(ref mut vp), Some(ReaperProject::Video(ref prev))) =
+        (&mut merged, existing.as_ref())
+    {
+        // Preserve server-owned background derivatives so an older client snapshot never erases them.
+        if vp.proxy_path.is_none() {
+            vp.proxy_path = prev.proxy_path.clone();
+        }
+        if vp.peaks_path.is_none() {
+            vp.peaks_path = prev.peaks_path.clone();
+        }
+        if vp.poster_path.is_none() {
+            vp.poster_path = prev.poster_path.clone();
+        }
+        if vp.preview_audio_path.is_none() {
+            vp.preview_audio_path = prev.preview_audio_path.clone();
+        }
+        if vp.telemetry_path.is_none() {
+            vp.telemetry_path = prev.telemetry_path.clone();
+        }
+        if vp.webcam_offset_ms.is_none() {
+            vp.webcam_offset_ms = prev.webcam_offset_ms;
+        }
+        for tr in &mut vp.monitor_tracks {
+            if tr.proxy_path.is_none() {
+                if let Some(old_tr) = prev.monitor_tracks.iter().find(|o| o.name == tr.name) {
+                    tr.proxy_path = old_tr.proxy_path.clone();
+                }
+            }
+        }
+    }
+    save_project_cas(dir, &merged, expected)
 }
 
 fn project_save_error(err: SaveError, origin: Option<&str>) -> Response<io::Cursor<Vec<u8>>> {
@@ -1825,14 +2105,14 @@ fn audio_mix(
     let name = format!("{}.opus", new_id("preview-mix"));
     let temp = media.join(format!(".{name}"));
     let output = media.join(name);
-    let lufs = match reaper_audio::render_studio_mix_with_tracks(
+    let metrics = match reaper_audio::render_studio_mix_with_metrics(
         Path::new(&video.video_path),
         &edl,
         cfg,
         &video.audio_tracks,
         &temp,
     ) {
-        Ok(lufs) => lufs,
+        Ok(m) => m,
         Err(e) => {
             let _ = fs::remove_file(&temp);
             return json_response(
@@ -1862,7 +2142,11 @@ fn audio_mix(
         &serde_json::json!({
             "preview_audio_path": output,
             "revision": revision,
-            "lufs": lufs.is_finite().then_some(lufs),
+            "lufs": metrics.integrated_lufs.is_finite().then_some(metrics.integrated_lufs),
+            "loudness": {
+                "integrated_lufs": metrics.integrated_lufs,
+                "true_peak_dbtp": metrics.true_peak_dbtp,
+            },
         }),
         origin,
     )
@@ -1871,15 +2155,21 @@ fn audio_mix(
 fn handle_request(mut req: Request, state: Arc<BridgeState>) {
     state.touch();
 
-    if let Some(host) = header_value(&req, "Host") {
-        if !is_valid_host(host, state.port) {
-            let _ = req.respond(json_response(
-                403,
-                serde_json::json!({"error": "disallowed Host header"}).to_string(),
-                None,
-            ));
-            return;
-        }
+    let Some(host) = header_value(&req, "Host") else {
+        let _ = req.respond(json_response(
+            403,
+            serde_json::json!({"error": "missing Host header"}).to_string(),
+            None,
+        ));
+        return;
+    };
+    if !is_valid_host(host, state.port) {
+        let _ = req.respond(json_response(
+            403,
+            serde_json::json!({"error": "disallowed Host header"}).to_string(),
+            None,
+        ));
+        return;
     }
 
     let raw_origin = header_value(&req, "Origin").map(str::to_string);
@@ -2015,8 +2305,13 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
     }
 
     let is_media_get = method == Method::Get && path_str.starts_with("/api/media/");
+    let is_export_file_get = method == Method::Get && path_str.starts_with("/api/exports/file/");
     let is_events_get = method == Method::Get && path_str == "/api/events";
-    if !is_authorized(&req, &state, is_media_get || is_events_get) {
+    if !is_authorized(
+        &req,
+        &state,
+        is_media_get || is_export_file_get || is_events_get,
+    ) {
         let _ = req.respond(json_response(
             401,
             serde_json::json!({"error": "missing or invalid authentication"}).to_string(),
@@ -2036,6 +2331,12 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
         return;
     }
 
+    if is_export_file_get {
+        let name = path_str.trim_start_matches("/api/exports/file/");
+        serve_file_from_dir(req, name, &exports_dir(), origin_ref);
+        return;
+    }
+
     if (method == Method::Post || method == Method::Put) && !has_json_content_type(&req) {
         let _ = req.respond(json_response(
             415,
@@ -2045,7 +2346,10 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
         return;
     }
 
-    let max_body: u64 = if path_str == "/api/media/webcam" || path_str == "/api/export/png" {
+    let max_body: u64 = if path_str == "/api/media/webcam"
+        || path_str == "/api/export/png"
+        || path_str == "/api/ocr"
+    {
         32 * 1024 * 1024
     } else {
         2 * 1024 * 1024
@@ -2202,6 +2506,85 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                 Err(e) => json_response(404, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),
             }
         }
+        (Method::Get, "/api/export/status") => {
+            let ev = state
+                .export_tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .event();
+            json_ok(&ev, origin_ref)
+        }
+        (Method::Post, "/api/export/video/start") => match serde_json::from_str::<ExportPayload>(&body) {
+            Ok(payload) => match load_project(&projects_dir(), &payload.project_id) {
+                Ok(ReaperProject::Video(v)) => {
+                    if let Some(exp_rev) = payload.expected_revision {
+                        if v.revision != exp_rev {
+                            let _ = req.respond(json_response(
+                                409,
+                                serde_json::json!({
+                                    "error": "stale project revision before export",
+                                    "current_revision": v.revision
+                                })
+                                .to_string(),
+                                origin_ref,
+                            ));
+                            return;
+                        }
+                    }
+                    if state.ctrl.status().recording {
+                        let _ = req.respond(json_response(
+                            409,
+                            serde_json::json!({"error": "cannot run export while a recording is active"}).to_string(),
+                            origin_ref,
+                        ));
+                        return;
+                    }
+                    let Some((job, cancel)) = state
+                        .export_tracker
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .begin(&v.id)
+                    else {
+                        let _ = req.respond(json_response(
+                            409,
+                            serde_json::json!({"error": "Another export is still running; wait for it or cancel it first"})
+                                .to_string(),
+                            origin_ref,
+                        ));
+                        return;
+                    };
+                    let st_bg = Arc::clone(&state);
+                    let opts_bg = payload.options;
+                    let project_id = v.id.clone();
+                    std::thread::spawn(move || {
+                        let export_res = export_video_with_progress(&v, &opts_bg, &cancel, |progress| {
+                            st_bg
+                                .export_tracker
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .update(job, progress);
+                        });
+                        st_bg
+                            .export_tracker
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .finish(job, &export_res);
+                    });
+                    json_response(
+                        202,
+                        serde_json::json!({
+                            "job": job,
+                            "active": true,
+                            "project_id": project_id,
+                        })
+                        .to_string(),
+                        origin_ref,
+                    )
+                }
+                _ => json_response(404, serde_json::json!({"error": "video project not found"}).to_string(), origin_ref),
+            },
+            Err(e) => json_response(400, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),
+        },
         (Method::Post, "/api/export/cancel") => {
             let job = state
                 .export_tracker
@@ -2211,7 +2594,128 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
             json_ok(&serde_json::json!({"cancelled": job.is_some(), "job": job}), origin_ref)
         }
         (Method::Get, "/api/status") => json_ok(&state.ctrl.status(), origin_ref),
-        (Method::Get, "/api/projects") => json_ok(&list_projects_full(&projects_dir()), origin_ref),
+        (Method::Get, "/api/stt/models") => json_ok(&list_stt_capabilities(), origin_ref),
+        (Method::Post, "/api/stt/models/download") => {
+            #[derive(Deserialize)]
+            struct DownloadModelPayload {
+                model_id: String,
+            }
+            match serde_json::from_str::<DownloadModelPayload>(&body) {
+                Ok(p) => match download_whisper_model(&p.model_id) {
+                    Ok(model) => json_ok(
+                        &serde_json::json!({
+                            "model": model,
+                            "capabilities": list_stt_capabilities(),
+                        }),
+                        origin_ref,
+                    ),
+                    Err(e) => json_response(400, serde_json::json!({"error": e}).to_string(), origin_ref),
+                },
+                Err(e) => json_response(400, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),
+            }
+        }
+        (Method::Get, "/api/presets") => {
+            let list = list_presets(&presets_dir());
+            json_ok(&list, origin_ref)
+        }
+        (Method::Post, "/api/presets") => match serde_json::from_str::<StudioPreset>(&body) {
+            Ok(mut preset) => {
+                if preset.id.trim().is_empty() {
+                    preset.id = new_id("preset");
+                }
+                match save_preset(&presets_dir(), &preset) {
+                    Ok(()) => json_ok(&preset, origin_ref),
+                    Err(e) => json_response(
+                        400,
+                        serde_json::json!({ "error": e }).to_string(),
+                        origin_ref,
+                    ),
+                }
+            }
+            Err(e) => json_response(
+                400,
+                serde_json::json!({ "error": e.to_string() }).to_string(),
+                origin_ref,
+            ),
+        },
+        (Method::Delete, p) if p.starts_with("/api/presets/") => {
+            let id = p.trim_start_matches("/api/presets/");
+            match delete_preset(&presets_dir(), id) {
+                Ok(deleted) => json_ok(&serde_json::json!({ "deleted": deleted }), origin_ref),
+                Err(e) => json_response(
+                    400,
+                    serde_json::json!({ "error": e }).to_string(),
+                    origin_ref,
+                ),
+            }
+        }
+        (Method::Get, "/api/prep") => {
+            let payload = state
+                .prep_tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .event();
+            json_ok(&payload, origin_ref)
+        }
+        (Method::Get, "/api/exports") => {
+            let (dir, files) = list_exported_files();
+            json_ok(&serde_json::json!({ "dir": dir, "files": files }), origin_ref)
+        }
+        (Method::Delete, p) if p.starts_with("/api/exports/") => {
+            let name = p.trim_start_matches("/api/exports/");
+            match delete_exported_file(name) {
+                Ok(()) => {
+                    state.bump_catalog();
+                    json_ok(&serde_json::json!({ "deleted": true }), origin_ref)
+                }
+                Err((code, msg)) => {
+                    json_response(code, serde_json::json!({ "error": msg }).to_string(), origin_ref)
+                }
+            }
+        }
+        (Method::Get, "/api/projects") => {
+            let projects = list_projects_full(&projects_dir());
+            for proj in &projects {
+                if let ReaperProject::Video(vp) = proj {
+                    if vp.monitor_tracks.len() > 1 {
+                        let missing: Vec<(String, PathBuf)> = vp
+                            .monitor_tracks
+                            .iter()
+                            .filter(|tr| {
+                                tr.proxy_path.is_none()
+                                    && tr.video_path != vp.video_path
+                                    && Path::new(&tr.video_path).is_file()
+                            })
+                            .map(|tr| (tr.name.clone(), PathBuf::from(&tr.video_path)))
+                            .collect();
+                        if !missing.is_empty() {
+                            let should_start = state
+                                .proxy_backfill_started
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .insert(vp.id.clone());
+                            if should_start {
+                                let st_cb = Arc::clone(&state);
+                                let st_prep = Arc::clone(&state);
+                                ensure_missing_monitor_proxies(
+                                    vp.id.clone(),
+                                    missing,
+                                    Some(Arc::new(move || st_cb.bump_catalog())),
+                                    Some(Arc::new(move |progress| {
+                                        st_prep
+                                            .prep_tracker
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                            .update(progress);
+                                    })),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            json_ok(&projects, origin_ref)
+        }
         (Method::Get, p)
             if p.starts_with("/api/projects/")
                 && (p.ends_with("/captions.srt") || p.ends_with("/captions.vtt")) =>
@@ -2444,13 +2948,31 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
         },
         (Method::Post, "/api/ocr") => match serde_json::from_str::<OcrPayload>(&body) {
             Ok(payload) => {
-                let path = std::path::Path::new(&payload.image_path);
-                let canon_media = media_dir().canonicalize().unwrap_or_else(|_| media_dir());
-                let valid = path
-                    .canonicalize()
-                    .ok()
-                    .filter(|p| p.starts_with(&canon_media));
-                match valid {
+                let mut temp_ocr_file: Option<PathBuf> = None;
+                let target_path: Option<PathBuf> = if let Some(ref durl) = payload.data_url {
+                    match decode_data_url(durl) {
+                        Ok(bytes) if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => {
+                            let tmp = runtime_dir().join(format!("ocr-{}.png", new_id("tmp")));
+                            if fs::write(&tmp, &bytes).is_ok() {
+                                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+                                temp_ocr_file = Some(tmp.clone());
+                                Some(tmp)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                } else if let Some(ref raw_path) = payload.image_path {
+                    let path = std::path::Path::new(raw_path);
+                    let canon_media = media_dir().canonicalize().unwrap_or_else(|_| media_dir());
+                    path.canonicalize()
+                        .ok()
+                        .filter(|p| p.starts_with(&canon_media))
+                } else {
+                    None
+                };
+                let resp = match target_path {
                     Some(safe_path) => {
                         let out = std::process::Command::new("tesseract")
                             .arg(&safe_path)
@@ -2463,7 +2985,22 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                                 let text = String::from_utf8_lossy(&o.stdout).trim().to_string();
                                 let mut copied = false;
                                 if payload.copy.unwrap_or(true) && !text.is_empty() {
-                                    if let Ok(mut child) = std::process::Command::new("wl-copy")
+                                    let mut cmd = if Command::new("systemctl")
+                                        .args(["--user", "is-system-running"])
+                                        .stderr(Stdio::null())
+                                        .output()
+                                        .is_ok_and(|o| matches!(String::from_utf8_lossy(&o.stdout).trim(), "running" | "degraded"))
+                                    {
+                                        let mut scoped = Command::new("systemd-run");
+                                        scoped.args([
+                                            "--user", "--scope", "--collect", "--quiet",
+                                            "--description=Reaper Clipboard", "--", "wl-copy",
+                                        ]);
+                                        scoped
+                                    } else {
+                                        Command::new("wl-copy")
+                                    };
+                                    if let Ok(mut child) = cmd
                                         .stdin(std::process::Stdio::piped())
                                         .stdout(std::process::Stdio::null())
                                         .stderr(std::process::Stdio::null())
@@ -2501,7 +3038,11 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                         serde_json::json!({"error": "invalid media path"}).to_string(),
                         origin_ref,
                     ),
+                };
+                if let Some(tmp) = temp_ocr_file {
+                    let _ = fs::remove_file(tmp);
                 }
+                resp
             }
             Err(e) => json_response(400, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref),
         },
@@ -2667,6 +3208,173 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                 },
             }
         }
+        (Method::Post, p) if p.starts_with("/api/projects/") && p.ends_with("/auto-zoom") => {
+            let id = p
+                .trim_start_matches("/api/projects/")
+                .trim_end_matches("/auto-zoom");
+            let parsed = serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
+            let scale = parsed["scale"].as_f64().unwrap_or(1.65).clamp(1.2, 4.0);
+            match load_project(&projects_dir(), id) {
+                Ok(ReaperProject::Video(v)) if if_match.is_some_and(|rev| rev != v.revision) => {
+                    project_save_error(SaveError::Conflict { current: v.revision }, origin_ref)
+                }
+                Ok(ReaperProject::Video(mut v)) => {
+                    let expected = v.revision;
+                    let samples = load_project_telemetry(&projects_dir(), &v.id)
+                        .ok()
+                        .flatten()
+                        .map(|t| t.samples)
+                        .unwrap_or_default();
+                    v.zooms = generate_auto_zooms(&samples, v.duration_ms, scale);
+                    match save_project_cas(&projects_dir(), &ReaperProject::Video(v), Some(expected)) {
+                        Ok(saved) => {
+                            state.bump_catalog();
+                            json_ok(&saved, origin_ref)
+                        }
+                        Err(e) => project_save_error(e, origin_ref),
+                    }
+                }
+                _ => json_response(404, serde_json::json!({"error": "video project not found"}).to_string(), origin_ref),
+            }
+        }
+        (Method::Post, p) if p.starts_with("/api/projects/") && p.ends_with("/demo-script") => {
+            let id = p
+                .trim_start_matches("/api/projects/")
+                .trim_end_matches("/demo-script");
+            let parsed = match serde_json::from_str::<serde_json::Value>(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = req.respond(json_response(400, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref));
+                    return;
+                }
+            };
+            let mut samples: Vec<CursorSample> = match serde_json::from_value(parsed["samples"].clone()) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = req.respond(json_response(400, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref));
+                    return;
+                }
+            };
+            let mut keystrokes: Vec<KeystrokeEvent> = if parsed["keystrokes"].is_array() {
+                serde_json::from_value(parsed["keystrokes"].clone()).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let zoom_scale = parsed["zoom_scale"].as_f64().unwrap_or(2.0);
+            match load_project(&projects_dir(), id) {
+                Ok(ReaperProject::Video(v)) if if_match.is_some_and(|rev| rev != v.revision) => {
+                    project_save_error(SaveError::Conflict { current: v.revision }, origin_ref)
+                }
+                Ok(ReaperProject::Video(mut vp)) => {
+                    let expected = vp.revision;
+                    for s in &mut samples {
+                        s.x = s.x.clamp(0.0, 1.0);
+                        s.y = s.y.clamp(0.0, 1.0);
+                        s.t_ms = s.t_ms.min(vp.duration_ms);
+                    }
+                    samples.sort_by_key(|s| s.t_ms);
+                    for k in &mut keystrokes {
+                        k.t_ms = k.t_ms.min(vp.duration_ms);
+                    }
+                    keystrokes.sort_by_key(|k| k.t_ms);
+                    let tel_path = media_dir().join(format!("{}-{}.kcap.json", vp.id, new_id("demo")));
+                    let sidecar = TelemetrySidecar {
+                        version: 1,
+                        width: vp.width,
+                        height: vp.height,
+                        fps: vp.fps,
+                        duration_ms: vp.duration_ms,
+                        samples: samples.clone(),
+                        keystrokes: keystrokes.clone(),
+                    };
+                    let Ok(json_str) = serde_json::to_string_pretty(&sidecar) else {
+                        let _ = req.respond(json_response(500, r#"{"error":"serialize telemetry failed"}"#.into(), origin_ref));
+                        return;
+                    };
+                    if let Err(e) = write_file_durable(&tel_path, json_str.as_bytes()) {
+                        let _ = req.respond(json_response(500, serde_json::json!({"error": e.to_string()}).to_string(), origin_ref));
+                        return;
+                    }
+                    vp.telemetry_path = Some(tel_path.to_string_lossy().into_owned());
+                    vp.zooms = generate_auto_zooms(&samples, vp.duration_ms, zoom_scale);
+                    if !keystrokes.is_empty() {
+                        vp.show_keystrokes = true;
+                    }
+                    let zoom_count = vp.zooms.len();
+                    match save_project_cas(&projects_dir(), &ReaperProject::Video(vp), Some(expected)) {
+                        Ok(saved) => {
+                            state.bump_catalog();
+                            json_ok(
+                                &serde_json::json!({
+                                    "ok": true,
+                                    "revision": saved.revision(),
+                                    "telemetry_path": tel_path,
+                                    "zoom_count": zoom_count,
+                                    "keystroke_count": keystrokes.len(),
+                                }),
+                                origin_ref,
+                            )
+                        }
+                        Err(e) => {
+                            let _ = fs::remove_file(&tel_path);
+                            project_save_error(e, origin_ref)
+                        }
+                    }
+                }
+                _ => json_response(404, serde_json::json!({"error": "video project not found"}).to_string(), origin_ref),
+            }
+        }
+        (Method::Post, p) if p.starts_with("/api/projects/") && p.ends_with("/render-frame") => {
+            let id = p
+                .trim_start_matches("/api/projects/")
+                .trim_end_matches("/render-frame");
+            let parsed = serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
+            match load_project(&projects_dir(), id) {
+                Ok(ReaperProject::Video(vp)) => {
+                    let t_ms = parsed["t_ms"]
+                        .as_u64()
+                        .unwrap_or(vp.duration_ms / 2)
+                        .min(vp.duration_ms);
+                    let safe_id = match validate_project_id(&vp.id) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = req.respond(json_response(400, serde_json::json!({"error": e}).to_string(), origin_ref));
+                            return;
+                        }
+                    };
+                    let out_path = media_dir().join(format!("{safe_id}.frame-{t_ms}.png"));
+                    let ok = reaper_core::capture::pdeathsig_command("ffmpeg")
+                        .args([
+                            "-y",
+                            "-loglevel",
+                            "error",
+                            "-ss",
+                            &format!("{:.3}", t_ms as f64 / 1000.0),
+                            "-i",
+                        ])
+                        .arg(&vp.video_path)
+                        .args(["-frames:v", "1"])
+                        .arg(&out_path)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .is_ok_and(|s| s.success());
+                    if !ok || !out_path.exists() {
+                        json_response(500, r#"{"error":"failed to extract frame"}"#.into(), origin_ref)
+                    } else {
+                        json_ok(
+                            &serde_json::json!({
+                                "frame_path": out_path.to_string_lossy(),
+                                "t_ms": t_ms,
+                            }),
+                            origin_ref,
+                        )
+                    }
+                }
+                _ => json_response(404, serde_json::json!({"error": "video project not found"}).to_string(), origin_ref),
+            }
+        }
         (Method::Post, p) if p.starts_with("/api/projects/") && p.ends_with("/patch") => {
             let id = p
                 .trim_start_matches("/api/projects/")
@@ -2708,6 +3416,7 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                         peaks_path: None,
                         poster_path: None,
                         webcam_path: None,
+                        webcam_offset_ms: None,
                         telemetry_path: None,
                         cursor_baked_in: false,
                         audio_tracks: vec![],
@@ -2726,6 +3435,7 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                             speed_ramps: Vec::new(),
                         },
                         zooms: spec.zooms,
+                        masks: Vec::new(),
                         chapters: spec.chapters,
                         transition: spec.transition.unwrap_or_else(|| "fade".into()),
                         smooth_cursor: true,
@@ -2765,7 +3475,28 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                     };
                     state.bump_catalog();
                     let rendered = if let Some(preset) = spec.export_preset {
-                        match export_video(
+                        if state.ctrl.status().recording {
+                            let _ = req.respond(json_response(
+                                409,
+                                serde_json::json!({"error": "cannot run export while a recording is active", "project": proj}).to_string(),
+                                origin_ref,
+                            ));
+                            return;
+                        }
+                        let Some((job, cancel)) = state
+                            .export_tracker
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .begin(&proj.id)
+                        else {
+                            let _ = req.respond(json_response(
+                                409,
+                                serde_json::json!({"error": "Another export is still running; wait for it or cancel it first", "project": proj}).to_string(),
+                                origin_ref,
+                            ));
+                            return;
+                        };
+                        let export_res = export_video_with_progress(
                             &proj,
                             &ExportOptions {
                                 preset,
@@ -2774,7 +3505,21 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                                 max_size_mb: None,
                                 output_name: spec.output_name,
                             },
-                        ) {
+                            &cancel,
+                            |progress| {
+                                state
+                                    .export_tracker
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .update(job, progress);
+                            },
+                        );
+                        state
+                            .export_tracker
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .finish(job, &export_res);
+                        match export_res {
                             Ok(r) => Some(r),
                             Err(e) => {
                                 let _ = req.respond(json_response(
@@ -2885,7 +3630,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr = format!("127.0.0.1:{port}");
     let server = Arc::new(Server::http(&addr).map_err(|e| format!("bind {addr}: {e}"))?);
     let api_token = generate_token()?;
-    let session_secret = random_hex(24)?;
+    let session_secret = load_or_create_session_secret()?;
     let token_path = write_token_file(&api_token);
     eprintln!(
         "reaper-bridge {} listening on http://{addr} (token: {})",
@@ -2908,7 +3653,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         open_state: Mutex::new(OpenState::default()),
         status_events: Mutex::new(StatusEvents::default()),
         export_tracker: Mutex::new(ExportTracker::default()),
+        prep_tracker: Mutex::new(PrepTracker::default()),
         mic_meter: MicMeter::new(),
+        proxy_backfill_started: Mutex::new(HashSet::new()),
     });
 
     {
@@ -2916,6 +3663,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         state
             .ctrl
             .set_on_catalog_change(Arc::new(move || st_cb.bump_catalog()));
+        let st_prep = Arc::clone(&state);
+        state.ctrl.set_on_media_prep(Arc::new(move |progress| {
+            st_prep
+                .prep_tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .update(progress);
+        }));
     }
 
     let recovered = state.ctrl.recover_orphaned_recordings();
@@ -2931,6 +3686,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     if swept > 0 {
         eprintln!("reaper-bridge: swept {swept} stale temp export artifact(s)");
+    }
+    let (proxy_max_bytes, proxy_ttl) = reaper_core::storage::configured_proxy_cache_limits();
+    let cache_report =
+        reaper_core::storage::sweep_proxy_cache(&proxy_cache_dir(), proxy_max_bytes, proxy_ttl);
+    if cache_report.removed_files > 0 {
+        eprintln!(
+            "reaper-bridge: swept {} cached proxy file(s), freed {} MiB",
+            cache_report.removed_files,
+            cache_report.freed_bytes / (1024 * 1024)
+        );
     }
 
     if let Ok(mut signals) = signal_hook::iterator::Signals::new([
@@ -3074,7 +3839,9 @@ mod tests {
             open_state: Mutex::new(OpenState::default()),
             status_events: Mutex::new(StatusEvents::default()),
             export_tracker: Mutex::new(ExportTracker::default()),
+            prep_tracker: Mutex::new(PrepTracker::default()),
             mic_meter: MicMeter::new(),
+            proxy_backfill_started: Mutex::new(HashSet::new()),
         }
     }
 
@@ -3322,9 +4089,11 @@ mod tests {
             open_state: Mutex::new(OpenState::default()),
             status_events: Mutex::new(StatusEvents::default()),
             export_tracker: Mutex::new(ExportTracker::default()),
+            prep_tracker: Mutex::new(PrepTracker::default()),
             mic_meter: MicMeter::new(),
             overlay: Arc::new(OverlayCapture::default()),
             recording_overlay: Mutex::new(None),
+            proxy_backfill_started: Mutex::new(HashSet::new()),
         };
         let code = state.mint_one_time_code().unwrap();
         assert!(state.consume_one_time_code(&code));

@@ -7,7 +7,7 @@ struct Uniforms {
     cursor_fx: vec4<f32>,       // click_scale, opacity, ripple progress (-1 if none), cursor_shape (0..3)
     cursor_vel: vec4<f32>,      // cursor_vel_x_uv, cursor_vel_y_uv, high_bit_depth (0/1), backdrop_blur (0..1)
     backdrop_params: vec4<f32>, // kind (0 gradient, 1 solid, 2 transparent, 3 image), halftone, angle_rad, frame_index
-    shadow_params: vec4<f32>,   // alpha, sigma_px, offset_y_px, unused
+    shadow_params: vec4<f32>,   // alpha, sigma_px, offset_y_px, cover_fill (0 or 1)
     color_a: vec4<f32>,
     color_b: vec4<f32>,
     color_c: vec4<f32>,
@@ -21,6 +21,9 @@ struct Uniforms {
     scene_alpha: f32,
     browser_bar_height: f32,
     caption_alpha: f32,
+    mask_count: vec4<f32>,           // count, has_highlight (0/1), unused, unused
+    mask_rects: array<vec4<f32>, 8>, // x, y, w, h in source screen UV (0..1)
+    mask_styles: array<vec4<f32>, 8>, // kind (0=mask, 1=highlight), style (0=blur, 1=pixelate, 2=solid), opacity, unused
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -155,24 +158,46 @@ struct Camera {
     focus: vec2<f32>,
 };
 
+fn screen_cover_factor() -> vec2<f32> {
+    if (u.shadow_params.w < 0.5) {
+        return vec2<f32>(1.0, 1.0);
+    }
+    let tex_dims = max(vec2<f32>(textureDimensions(frame_tex)), vec2<f32>(1.0));
+    let tex_aspect = tex_dims.x / tex_dims.y;
+    let box_aspect = u.frame_rect.z / max(u.frame_rect.w, 1.0);
+    var cover = vec2<f32>(1.0, 1.0);
+    if (tex_aspect > box_aspect) {
+        cover.x = box_aspect / tex_aspect;
+    } else {
+        cover.y = tex_aspect / box_aspect;
+    }
+    return cover;
+}
+
 // Camera at shutter offset f (-0.5..0.5 of a frame), with the same focus clamp as the preview.
 fn camera_at(f: f32) -> Camera {
     var cam: Camera;
     cam.scale = max(1.0, u.cam_params.x + u.vel_params.z * f);
-    let half_extent = vec2<f32>(0.5 / cam.scale);
+    let cover = screen_cover_factor();
+    let half_extent = (vec2<f32>(0.5) * cover) / cam.scale;
     let center = u.cam_params.yz + u.vel_params.xy * f;
     cam.focus = clamp(center, half_extent, vec2<f32>(1.0) - half_extent);
     return cam;
 }
 
 fn source_uv(local_uv: vec2<f32>, cam: Camera) -> vec2<f32> {
-    return clamp((local_uv - vec2<f32>(0.5)) / cam.scale + cam.focus, vec2<f32>(0.0), vec2<f32>(1.0));
+    let cover = screen_cover_factor();
+    return clamp((local_uv - vec2<f32>(0.5)) * cover / cam.scale + cam.focus, vec2<f32>(0.0), vec2<f32>(1.0));
 }
 
-// 9-tap bilinear-optimized Catmull-Rom bicubic filter for razor-sharp zoomed UI & code text.
+// 9-tap bilinear-optimized Catmull-Rom bicubic filter for razor-sharp zoomed/scaled UI & code text.
 fn sample_screen_bicubic(uv: vec2<f32>) -> vec3<f32> {
     let tex_size = vec2<f32>(textureDimensions(frame_tex));
-    if (tex_size.x <= 4.0 || tex_size.y <= 4.0 || u.cam_params.x <= 1.01) {
+    let unscaled = u.cam_params.x <= 1.01
+        && u.shadow_params.w < 0.5
+        && abs(u.frame_rect.z - tex_size.x) < 1.0
+        && abs(u.frame_rect.w - tex_size.y) < 1.0;
+    if (tex_size.x <= 4.0 || tex_size.y <= 4.0 || unscaled) {
         return textureSampleLevel(frame_tex, frame_samp, uv, 0.0).rgb;
     }
     let inv_size = vec2<f32>(1.0) / tex_size;
@@ -227,6 +252,59 @@ fn sample_screen_zoomed(local_uv: vec2<f32>, px: vec2<f32>) -> vec3<f32> {
         acc = acc + textureSampleLevel(frame_tex, frame_samp, source_uv(local_uv, camera_at(f)), 0.0).rgb;
     }
     return acc / f32(samples);
+}
+
+fn apply_video_masks(src_uv: vec2<f32>, base_col: vec3<f32>) -> vec3<f32> {
+    let count = i32(u.mask_count.x + 0.5);
+    if (count <= 0) {
+        return base_col;
+    }
+    var col = base_col;
+    let has_highlight = u.mask_count.y > 0.5;
+    var inside_highlight = false;
+    let dims = max(vec2<f32>(textureDimensions(frame_tex)), vec2<f32>(1.0));
+    let inv_dims = vec2<f32>(1.0) / dims;
+    let limit = min(count, 8);
+    for (var i = 0; i < limit; i = i + 1) {
+        let r = u.mask_rects[i];
+        let st = u.mask_styles[i];
+        let in_box = src_uv.x >= r.x && src_uv.x <= r.x + r.z && src_uv.y >= r.y && src_uv.y <= r.y + r.w;
+        if (st.x > 0.5) {
+            if (in_box) {
+                inside_highlight = true;
+            }
+            continue;
+        }
+        if (!in_box) {
+            continue;
+        }
+        let op = clamp(st.z, 0.0, 1.0);
+        if (st.y > 1.5) {
+            // Solid redaction fill
+            col = mix(col, vec3<f32>(0.06, 0.06, 0.08), op);
+        } else if (st.y > 0.5) {
+            // Crisp mosaic pixelation (~20px blocks)
+            let cell = max(dims / 20.0, vec2<f32>(4.0));
+            let snapped = (floor(src_uv * cell) + vec2<f32>(0.5)) / cell;
+            let pix = textureSampleLevel(frame_tex, frame_samp, clamp(snapped, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
+            col = mix(col, pix, op);
+        } else {
+            // Multi-ring privacy blur
+            var acc = vec3<f32>(0.0);
+            let step_uv = inv_dims * 10.0;
+            for (var oy = -1; oy <= 1; oy = oy + 1) {
+                for (var ox = -1; ox <= 1; ox = ox + 1) {
+                    let tap = clamp(src_uv + vec2<f32>(f32(ox), f32(oy)) * step_uv, vec2<f32>(0.0), vec2<f32>(1.0));
+                    acc = acc + textureSampleLevel(frame_tex, frame_samp, tap, 0.0).rgb;
+                }
+            }
+            col = mix(col, acc / 9.0, op);
+        }
+    }
+    if (has_highlight && !inside_highlight) {
+        col = col * 0.28;
+    }
+    return col;
 }
 
 const ARROW_POLY = array<vec2<f32>, 7>(
@@ -397,12 +475,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let local_uv = (eval_px - u.frame_rect.xy) / u.frame_rect.zw;
         var screen_col = sample_screen_zoomed(local_uv, eval_px);
 
-        // Cursor position and size in zoomed frame space; the preview draws both under the camera transform.
+        // Cursor position and size in zoomed/cover-cropped frame space.
         let cam = camera_at(0.0);
-        let cur_local = (u.cursor_params.xy - cam.focus) * cam.scale + vec2<f32>(0.5, 0.5);
+        let src_uv_now = source_uv(local_uv, cam);
+        screen_col = apply_video_masks(src_uv_now, screen_col);
+        let cover = screen_cover_factor();
+        let cur_local = (u.cursor_params.xy - cam.focus) * (vec2<f32>(cam.scale) / max(cover, vec2<f32>(1e-4))) + vec2<f32>(0.5, 0.5);
         let cur_px = u.frame_rect.xy + cur_local * u.frame_rect.zw;
-        let cur_vel_px = u.cursor_vel.xy * cam.scale * u.frame_rect.zw;
-        let unit = u.frame_rect.w / 1080.0 * cam.scale;
+        let cur_vel_px = u.cursor_vel.xy * (vec2<f32>(cam.scale) / max(cover, vec2<f32>(1e-4))) * u.frame_rect.zw;
+        let unit = min(u.frame_rect.z, u.frame_rect.w) / 1080.0 * cam.scale;
 
         // Expanding click ripple
         let rp = u.cursor_fx.z;

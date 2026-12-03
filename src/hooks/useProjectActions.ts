@@ -99,6 +99,12 @@ export function useProjectActions({ library, showToast, dismissToast }: ActionDe
 
   const updateProject = useCallback(
     (next: ReaperProject) => {
+      if (typeof next.revision === "number") {
+        const curRev = queue.revision(next.id);
+        if (curRev === undefined || next.revision > curRev) {
+          queue.setRevision(next.id, next.revision);
+        }
+      }
       setProjects((prev) => prev.map((p) => (p.id === next.id ? next : p)));
       if (!isSampleProject(next)) queue.schedule(next);
     },

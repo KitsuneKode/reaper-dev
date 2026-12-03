@@ -95,43 +95,13 @@ window.reaper-window.theme-light.background {
   color: rgba(10, 12, 16, 0.85);
 }
 
-/* Hover-only micro dismiss × tucked on the top-left of the grip ear */
+/* Progressive-disclosure grip ear: clean drag handle at rest; long-press or right-click opens pill menu */
 .pill-ear-wrap {
   min-height: 44px;
 }
 
-.reaper-window button.pill-ear-close {
-  min-width: 16px;
-  min-height: 16px;
-  border-radius: 999px;
-  background-color: rgba(28, 28, 34, 0.92);
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  color: rgba(255, 255, 255, 0.92);
-  opacity: 0.45;
-  transition: opacity 120ms ease-out, background-color 120ms ease-out;
-}
-
-.pill-ear-wrap:hover button.pill-ear-close,
-.reaper-window button.pill-ear-close:focus-visible {
-  opacity: 1;
-}
-
-.reaper-window button.pill-ear-close:hover {
-  background-color: @reaper_dark_danger;
-  border-color: rgba(255, 255, 255, 0.30);
-  color: #ffffff;
-}
-
-.theme-light button.pill-ear-close {
-  background-color: rgba(250, 251, 253, 0.96);
-  border: 1px solid rgba(0, 0, 0, 0.14);
-  color: rgba(10, 12, 16, 0.86);
-}
-
-.theme-light button.pill-ear-close:hover {
-  background-color: @reaper_light_danger;
-  border-color: transparent;
-  color: #ffffff;
+window.reaper-window.is-crossing .pill-capsule {
+  opacity: 0.78;
 }
 
 .pill-divider {

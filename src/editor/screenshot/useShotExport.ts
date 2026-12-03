@@ -63,7 +63,21 @@ export function useShotExport({ projectRef, img, onChange, onBack, notify }: Exp
     busyRef.current = true;
     setBusy("ocr");
     try {
-      const res = await ocrImageRemote(p.image_path, true);
+      const hasRedactions = p.annotations.some((a) => a.kind === "blur");
+      const hasCrop = (p.crop?.zoom ?? 1) > 1.001;
+      let dataUrl: string | undefined;
+      if ((hasRedactions || hasCrop) && img?.complete && img.naturalWidth > 0) {
+        const c = document.createElement("canvas");
+        renderShotComposite(
+          c,
+          { ...p, frame: { ...p.frame, padding: 0, radius: 0, shadow: 0 } },
+          img,
+          undefined,
+          { annotations: "redactions" },
+        );
+        dataUrl = c.toDataURL("image/png");
+      }
+      const res = await ocrImageRemote(p.image_path, true, dataUrl);
       if (!res.text) {
         flash({ text: "No text detected" });
         return;
@@ -77,7 +91,7 @@ export function useShotExport({ projectRef, img, onChange, onBack, notify }: Exp
       busyRef.current = false;
       setBusy(null);
     }
-  }, [flash, onChange, projectRef]);
+  }, [flash, img, onChange, projectRef]);
 
   return { busy, flash, exportImage, recognizeText };
 }
