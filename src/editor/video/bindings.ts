@@ -28,7 +28,9 @@ export interface VideoKeyActions {
   toggleVoiceOver: () => void;
   jumpMarker: (dir: -1 | 1) => void;
   deleteSelected: () => boolean;
-  escape: () => void;
+  duplicateSelected: () => boolean;
+  /** Esc's first step; false when there was nothing to step out of. */
+  escape: () => boolean;
   compare: (on: boolean) => void;
   toggleStats: () => void;
 }
@@ -137,9 +139,19 @@ export const VIDEO_BINDINGS: VideoBinding[] = [
     },
   },
   { section: "Editing", keys: ["Delete"], label: "Delete the selected zoom or hidden region" },
+  {
+    section: "Editing",
+    keys: [MOD, "D"],
+    label: "Duplicate the selected zoom or hidden region",
+  },
+  { section: "Editing", keys: ["Shift", "F10"], label: "Open the menu for what has focus" },
   { section: "Editing", keys: [MOD, "Z"], label: "Undo" },
   { section: "Editing", keys: [MOD, "Shift", "Z"], label: "Redo" },
-  { section: "Editing", keys: ["Esc"], label: "Deselect, or cancel a voice-over" },
+  {
+    section: "Editing",
+    keys: ["Esc"],
+    label: "Cancel a voice-over, deselect, then step out one panel at a time",
+  },
 ];
 
 export const COMMANDS: Partial<Record<string, VideoCommand>> = Object.assign(

@@ -33,6 +33,7 @@ export const VideoInspector = memo(function VideoInspector({
       id="ve-inspector"
       data-tour="inspector"
       aria-label="Inspector"
+      data-key-scope="inspector"
       inert={!visible}
     >
       <Tabs

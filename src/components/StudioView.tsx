@@ -98,6 +98,9 @@ export function StudioView({
       onToggleAutoZoom={settings.toggleAutoZoom}
       onOpenProject={library.setActiveId}
       onDeleteProject={actions.deleteProject}
+      onDeleteProjects={actions.deleteProjects}
+      onRenameProject={actions.renameProject}
+      onDuplicateProject={actions.duplicateProject}
       onUpdateProject={actions.updateProject}
       onExportProject={(id) => void actions.exportProject(id)}
       onToast={showToast}

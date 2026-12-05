@@ -346,9 +346,9 @@ export function useVideoEdits({
   );
 
   const selectZoom = useCallback(
-    (z: ZoomKeyframe) => {
+    (z: ZoomKeyframe, opts: { keep?: boolean } = {}) => {
       setAimMode(false);
-      if (z.id === selectedIdRef.current) {
+      if (z.id === selectedIdRef.current && !opts.keep) {
         setSelectedId(null);
         return;
       }
@@ -434,10 +434,16 @@ export function useVideoEdits({
     [projectRef, updateProject],
   );
 
-  const escape = useCallback(() => {
-    if (aimRef.current) setAimMode(false);
-    else clearSelection();
-  }, [aimRef, clearSelection, setAimMode]);
+  /** Esc's first step: out of aiming, else out of the selection. False when there was neither. */
+  const escape = useCallback((): boolean => {
+    if (aimRef.current) {
+      setAimMode(false);
+      return true;
+    }
+    if (selectedIdRef.current === null && selection.markIdRef.current === null) return false;
+    clearSelection();
+    return true;
+  }, [aimRef, clearSelection, selectedIdRef, selection.markIdRef, setAimMode]);
 
   return useMemo(
     () => ({

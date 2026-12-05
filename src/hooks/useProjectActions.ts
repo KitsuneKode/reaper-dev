@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
-import { BridgeHttpError, deleteProjectRemote } from "../lib/bridge";
+import { BridgeHttpError, deleteProjectRemote, saveProjectRemote } from "../lib/bridge";
+import { duplicateOf, newProjectId } from "../lib/projectCopy";
+import { plural } from "../lib/time";
 import { activeFormat, DEFAULT_EXPORT_PRESET, exportOptionsFor } from "../editor/video/constants";
 import { effectiveWatermark } from "../lib/watermark";
 import { errorText } from "../lib/dom";
@@ -11,7 +13,7 @@ import { readRawPref, writeRawPref } from "../lib/prefs";
 import type { FlushOptions } from "../lib/saveQueue";
 import { isSampleProject } from "../lib/presets";
 import type { ExportPreset, ReaperProject } from "../lib/types";
-import type { StudioLibrary } from "./useStudioLibrary";
+import type { PendingDelete, StudioLibrary } from "./useStudioLibrary";
 import type { ShowToast } from "./useToast";
 
 const UNDO_MS = 5000;
@@ -28,6 +30,24 @@ export function restoreAt<T extends { id: string }>(list: T[], item: T, index: n
   const copy = list.filter((p) => p.id !== item.id);
   copy.splice(Math.max(0, Math.min(index, copy.length)), 0, item);
   return copy;
+}
+
+/** Puts every removed item back where it was, lowest index first so the indices hold. */
+export function restoreAll<T extends { id: string }>(
+  list: T[],
+  items: readonly { project: T; index: number }[],
+): T[] {
+  return items
+    .toSorted((a, b) => a.index - b.index)
+    .reduce((acc, { project, index }) => restoreAt(acc, project, index), list);
+}
+
+function deletedText(items: readonly { project: ReaperProject }[]): string {
+  const [only] = items;
+  if (items.length === 1 && only) return `Deleted “${only.project.title || "Untitled"}”`;
+  const videos = items.filter((i) => i.project.kind === "video").length;
+  const noun = videos === items.length ? "recording" : videos === 0 ? "screenshot" : "item";
+  return `Deleted ${plural(items.length, noun)}`;
 }
 
 export function useProjectActions({ library, showToast, dismissToast }: ActionDeps) {
@@ -72,14 +92,16 @@ export function useProjectActions({ library, showToast, dismissToast }: ActionDe
       if (!pd) return;
       window.clearTimeout(pd.timer);
       pendingDeleteRef.current = null;
-      if (isSampleProject(pd.project)) return;
-      queue.cancel(pd.project.id);
-      const remove = () => deleteProjectRemote(pd.project.id, { keepalive });
-      const run = keepalive ? remove() : queue.settle(pd.project.id).then(remove);
-      void run.catch((err) => {
-        if (!keepalive)
-          showToast(errorText(err, "Couldn’t delete it. Try again."), { error: true });
-      });
+      for (const { project } of pd.items) {
+        if (isSampleProject(project)) continue;
+        queue.cancel(project.id);
+        const remove = () => deleteProjectRemote(project.id, { keepalive });
+        const run = keepalive ? remove() : queue.settle(project.id).then(remove);
+        void run.catch((err) => {
+          if (!keepalive)
+            showToast(errorText(err, "Couldn’t delete it. Try again."), { error: true });
+        });
+      }
     },
     [pendingDeleteRef, queue, showToast],
   );
@@ -137,28 +159,67 @@ export function useProjectActions({ library, showToast, dismissToast }: ActionDe
     }
   };
 
-  const undoDelete = (id: string) => {
+  const undoDelete = (pending: PendingDelete) => {
     const pd = pendingDeleteRef.current;
-    if (!pd || pd.project.id !== id) return;
+    if (pd !== pending) return;
     window.clearTimeout(pd.timer);
     pendingDeleteRef.current = null;
-    setProjects((prev) => restoreAt(prev, pd.project, pd.index));
+    setProjects((prev) => restoreAll(prev, pd.items));
     dismissToast();
   };
 
-  const deleteProject = (id: string) => {
+  /** Removes the projects at once and deletes them from disk after the Undo window. */
+  const deleteProjects = (ids: readonly string[]) => {
     commitPendingDelete();
-    const index = projects.findIndex((p) => p.id === id);
-    const project = projects[index];
-    if (!project) return;
-    setProjects((prev) => prev.filter((p) => p.id !== id));
-    setActiveId((cur) => (cur === id ? null : cur));
+    const wanted = new Set(ids);
+    const items = projects.flatMap((project, index) =>
+      wanted.has(project.id) ? [{ project, index }] : [],
+    );
+    if (items.length === 0) return;
+    setProjects((prev) => prev.filter((p) => !wanted.has(p.id)));
+    setActiveId((cur) => (cur && wanted.has(cur) ? null : cur));
     const timer = window.setTimeout(() => commitPendingDelete(), UNDO_MS);
-    pendingDeleteRef.current = { project, index, timer };
-    showToast(`Deleted “${project.title || "Untitled"}”`, {
+    const pending: PendingDelete = { items, timer };
+    pendingDeleteRef.current = pending;
+    showToast(deletedText(items), {
       ms: UNDO_MS,
-      action: { label: "Undo", run: () => undoDelete(id) },
+      action: { label: "Undo", run: () => undoDelete(pending) },
     });
+  };
+
+  const deleteProject = (id: string) => deleteProjects([id]);
+
+  const renameProject = (id: string, title: string) => {
+    const p = projects.find((item) => item.id === id);
+    const next = title.trim();
+    if (!p || !next || next === p.title) return;
+    updateProject({ ...p, title: next });
+  };
+
+  const duplicateProject = async (id: string) => {
+    const p = projects.find((item) => item.id === id);
+    if (!p) return;
+    if (isSampleProject(p)) {
+      showToast("Samples can’t be duplicated. Record or capture one first.");
+      return;
+    }
+    const copy = duplicateOf(p, newProjectId(), projects);
+    try {
+      await queue.settle(p.id);
+      const saved = await saveProjectRemote(copy);
+      if (typeof saved.revision === "number") queue.setRevision(saved.id, saved.revision);
+      setProjects((prev) => {
+        const at = prev.findIndex((item) => item.id === id);
+        const next = prev.filter((item) => item.id !== saved.id);
+        next.splice(at < 0 ? 0 : at + 1, 0, saved);
+        return next;
+      });
+      showToast(`Duplicated as “${saved.title}”`, {
+        action: { label: "Open", run: () => setActiveId(saved.id) },
+      });
+    } catch (err) {
+      showToast(errorText(err, "Couldn’t duplicate it. Try again."), { error: true });
+    }
   };
 
   const addCapture = useCallback(
@@ -181,6 +242,9 @@ export function useProjectActions({ library, showToast, dismissToast }: ActionDe
     updateProject,
     exportProject,
     deleteProject,
+    deleteProjects,
+    renameProject,
+    duplicateProject: (id: string) => void duplicateProject(id),
     addCapture,
     openSample,
   };

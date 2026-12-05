@@ -30,6 +30,9 @@ import type { ZoomSelection } from "./useZoomSelection";
 import type { VideoView } from "./view";
 import type { FilmSprite } from "./media";
 import { redactionsOf } from "./redactions";
+import { ScopedContextMenu } from "../../components/ScopedContextMenu";
+import { type TimelineMenuActions, timelineMenu, timelineTargetOf } from "./timelineMenu";
+import type { TimelineEdits } from "./useTimelineEdits";
 
 const FOCUS_TRIES = 8;
 
@@ -55,6 +58,7 @@ interface VideoTimelineProps {
   /** Set to the voice-over's start/stop, for the V key. */
   voiceToggle?: RefObject<(() => void) | null>;
   onUndo: () => void;
+  spans: TimelineEdits;
 }
 
 const NO_CHAPTERS: ChapterMarker[] = [];
@@ -81,6 +85,7 @@ export const VideoTimeline = memo(function VideoTimeline({
   onFlushSave,
   voiceToggle,
   onUndo,
+  spans,
 }: VideoTimelineProps) {
   const layout = useTrackLayout(player);
   const mics = useMicDevices();
@@ -202,8 +207,67 @@ export const VideoTimeline = memo(function VideoTimeline({
     ],
   );
 
+  const menuActions: TimelineMenuActions = {
+    seek: player.seekTo,
+    cutAt: (ms) => {
+      player.seekTo(ms);
+      edits.cutAtPlayhead();
+    },
+    trimAt: (side, ms) => {
+      player.seekTo(ms);
+      edits.setTrimPoint(side);
+    },
+    addZoomAt: edits.addZoomAt,
+    addRampAt: (ms) => {
+      player.seekTo(ms);
+      edits.addSpeedRampAtPlayhead();
+    },
+    addCaptionAt: (ms) => {
+      player.seekTo(ms);
+      edits.addCaptionAtPlayhead();
+    },
+    addMarkAt: marks.addMarkAt,
+    toggleMute: player.toggleMute,
+    toggleVoiceMute: () => edits.updateAudioMix({ voiceover_mute: !track.voiceover_mute }),
+    openZoom: (id) => {
+      const z = projectRef.current.zooms.find((x) => x.id === id);
+      if (z) edits.selectZoom(z, { keep: true });
+    },
+    selectMark: marks.selectMark,
+    duplicate: spans.duplicate,
+    remove: spans.remove,
+    setZoomScale: spans.setZoomScale,
+    setRampSpeed: (id, speed) => edits.updateSpeedRamp(id, { speed }),
+    setCameraMode: edits.setWebcamKeyframeMode,
+    setMarkStyle: spans.setMarkStyle,
+    restoreCut: edits.restoreCut,
+    cutSpan: edits.cutSpan,
+  };
+  const resolveMenu = (el: Element, clientX: number) => {
+    const target = timelineTargetOf(el, Math.round(msAtClientX(clientX)));
+    if (!target) return null;
+    if (target.kind === "zoom") selection.setSelectedId(target.id);
+    if (target.kind === "mark") selection.setMarkId(target.id);
+    return timelineMenu(
+      target,
+      {
+        project: projectRef.current,
+        muted: player.muted,
+        voiceMuted: Boolean(track.voiceover_mute),
+        hasTakes: takes.length > 0,
+      },
+      menuActions,
+    );
+  };
+
   return (
-    <section ref={hover.panelRef} className="ve-timeline" aria-label="Timeline" data-space-plays>
+    <section
+      ref={hover.panelRef}
+      className="ve-timeline"
+      aria-label="Timeline"
+      data-space-plays
+      data-key-scope="timeline"
+    >
       <div ref={hover.cardRef} className="tl-hover" style={{ width: HOVER_W }} aria-hidden="true">
         <canvas ref={hover.canvasRef} />
         <div className="tl-hover-meta">
@@ -241,113 +305,115 @@ export const VideoTimeline = memo(function VideoTimeline({
 
       <div className="ve-tl-body">
         <div ref={player.tlScrollRef} className="ve-tl-scroll">
-          <div
-            ref={layout.tracksRef}
-            className="ve-tl-content"
-            style={{ width: `${layout.tlZoom * 100}%` }}
-            onPointerDown={scrub.onPointerDown}
-            onPointerMove={scrub.onPointerMove}
-            onPointerUp={scrub.onPointerUp}
-            onPointerCancel={scrub.onPointerUp}
-            onPointerLeave={hover.hide}
-          >
-            {edits.lastCut?.trim === project.trim && (
-              <div
-                className="ve-cut-notice"
-                role="status"
-                style={{ left: pctOf(edits.lastCut.atMs, totalDur) }}
-                onPointerDown={(e) => e.stopPropagation()}
-              >
-                <span className="tnum">Removed {formatSeconds(edits.lastCut.removedMs)}</span>
-                <button type="button" onClick={onUndo}>
-                  Undo
-                </button>
-              </div>
-            )}
-            <TimelineRuler
-              totalDur={totalDur}
-              trackWidth={trackWidth}
-              chapters={project.chapters ?? NO_CHAPTERS}
-              switches={view.monitorSwitches}
-              transitionMs={view.monitorTransitionMs}
-            />
-            <VideoTrackRow
-              width={project.width}
-              height={project.height}
-              trim={trim}
-              geo={geo}
-              filmstrip={filmstrip}
-              redactions={redactions}
-              switches={view.monitorSwitches}
-              handlers={trimHandlers}
-              dragConfig={dragConfig}
-              onRestoreCut={edits.restoreCut}
-              onUpdateRamp={edits.updateSpeedRamp}
-            />
-            <AudioTrackRow
-              label={audioLabelOf(project)}
-              geo={geo}
-              wave={wave}
-              muted={player.muted}
-              cuts={trim.cuts}
-              quietSpans={quietSpans}
-              onCutQuiet={edits.cutSpan}
-            />
-            {showVoiceTrack && (
-              <VoiceOverTrackRow
-                clips={takes}
+          <ScopedContextMenu scope="timeline" className="contents" resolve={resolveMenu}>
+            <div
+              ref={layout.tracksRef}
+              className="ve-tl-content"
+              style={{ width: `${layout.tlZoom * 100}%` }}
+              onPointerDown={scrub.onPointerDown}
+              onPointerMove={scrub.onPointerMove}
+              onPointerUp={scrub.onPointerUp}
+              onPointerCancel={scrub.onPointerUp}
+              onPointerLeave={hover.hide}
+            >
+              {edits.lastCut?.trim === project.trim && (
+                <div
+                  className="ve-cut-notice"
+                  role="status"
+                  style={{ left: pctOf(edits.lastCut.atMs, totalDur) }}
+                  onPointerDown={(e) => e.stopPropagation()}
+                >
+                  <span className="tnum">Removed {formatSeconds(edits.lastCut.removedMs)}</span>
+                  <button type="button" onClick={onUndo}>
+                    Undo
+                  </button>
+                </div>
+              )}
+              <TimelineRuler
+                totalDur={totalDur}
+                trackWidth={trackWidth}
+                chapters={project.chapters ?? NO_CHAPTERS}
+                switches={view.monitorSwitches}
+                transitionMs={view.monitorTransitionMs}
+              />
+              <VideoTrackRow
+                width={project.width}
+                height={project.height}
                 trim={trim}
                 geo={geo}
-                live={liveTake}
-                analyser={voice.analyser}
-                muted={Boolean(track.voiceover_mute)}
+                filmstrip={filmstrip}
+                redactions={redactions}
+                switches={view.monitorSwitches}
+                handlers={trimHandlers}
                 dragConfig={dragConfig}
-                actions={takeActions}
+                onRestoreCut={edits.restoreCut}
+                onUpdateRamp={edits.updateSpeedRamp}
               />
-            )}
-            <ZoomTrackRow
-              zooms={project.zooms}
-              geo={geo}
-              musicName={fileName(view.audioMix.music_path)}
-              ducked={view.audioMix.auto_duck_music}
-              selectedId={selection.selectedId}
-              dragConfig={dragConfig}
-              tlZoom={layout.tlZoom}
-              onSelect={edits.selectZoom}
-              onClear={selection.clearSelection}
-              onUpdateRange={edits.updateZoomRange}
-              onAddAt={edits.addZoomAt}
-              onZoomToRanges={zoomToRanges}
-            />
-            <OverlayTrackRow
-              captions={project.captions ?? []}
-              webcamKeyframes={project.webcam?.keyframes ?? []}
-              geo={geo}
-              dragConfig={dragConfig}
-              onSeek={player.seekTo}
-              onUpdateCaptionRange={edits.updateCaptionRange}
-              onUpdateWebcamRange={edits.updateWebcamKeyframeRange}
-              onSetWebcamMode={edits.setWebcamKeyframeMode}
-            />
-            <MarksTrackRow
-              marks={project.annotations ?? NO_MARKS}
-              trim={trim}
-              geo={geo}
-              selectedId={selection.markId}
-              dragConfig={dragConfig}
-              onSelect={marks.selectMark}
-              onUpdateRange={marks.updateMarkRange}
-              onAddAt={marks.addMarkAt}
-            />
-            {snapMs !== null && (
-              <div
-                className="ve-snap-line"
-                style={{ left: pctOf(snapMs, totalDur) }}
-                aria-hidden="true"
+              <AudioTrackRow
+                label={audioLabelOf(project)}
+                geo={geo}
+                wave={wave}
+                muted={player.muted}
+                cuts={trim.cuts}
+                quietSpans={quietSpans}
+                onCutQuiet={edits.cutSpan}
               />
-            )}
-            <div ref={player.playheadElRef} className="ve-playhead" />
-          </div>
+              {showVoiceTrack && (
+                <VoiceOverTrackRow
+                  clips={takes}
+                  trim={trim}
+                  geo={geo}
+                  live={liveTake}
+                  analyser={voice.analyser}
+                  muted={Boolean(track.voiceover_mute)}
+                  dragConfig={dragConfig}
+                  actions={takeActions}
+                />
+              )}
+              <ZoomTrackRow
+                zooms={project.zooms}
+                geo={geo}
+                musicName={fileName(view.audioMix.music_path)}
+                ducked={view.audioMix.auto_duck_music}
+                selectedId={selection.selectedId}
+                dragConfig={dragConfig}
+                tlZoom={layout.tlZoom}
+                onSelect={edits.selectZoom}
+                onClear={selection.clearSelection}
+                onUpdateRange={edits.updateZoomRange}
+                onAddAt={edits.addZoomAt}
+                onZoomToRanges={zoomToRanges}
+              />
+              <OverlayTrackRow
+                captions={project.captions ?? []}
+                webcamKeyframes={project.webcam?.keyframes ?? []}
+                geo={geo}
+                dragConfig={dragConfig}
+                onSeek={player.seekTo}
+                onUpdateCaptionRange={edits.updateCaptionRange}
+                onUpdateWebcamRange={edits.updateWebcamKeyframeRange}
+                onSetWebcamMode={edits.setWebcamKeyframeMode}
+              />
+              <MarksTrackRow
+                marks={project.annotations ?? NO_MARKS}
+                trim={trim}
+                geo={geo}
+                selectedId={selection.markId}
+                dragConfig={dragConfig}
+                onSelect={marks.selectMark}
+                onUpdateRange={marks.updateMarkRange}
+                onAddAt={marks.addMarkAt}
+              />
+              {snapMs !== null && (
+                <div
+                  className="ve-snap-line"
+                  style={{ left: pctOf(snapMs, totalDur) }}
+                  aria-hidden="true"
+                />
+              )}
+              <div ref={player.playheadElRef} className="ve-playhead" />
+            </div>
+          </ScopedContextMenu>
         </div>
       </div>
     </section>

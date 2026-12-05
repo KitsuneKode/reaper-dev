@@ -248,6 +248,7 @@ export function ShotInspector({
     <aside
       className="card scroll-y flex min-h-0 w-full flex-1 flex-col lg:w-70 lg:flex-none lg:shrink-0"
       aria-label="Inspector"
+      data-key-scope="inspector"
     >
       <MarksSection
         project={project}

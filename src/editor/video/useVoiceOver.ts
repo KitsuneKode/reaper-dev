@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { deleteVoiceOver, mediaUrl, uploadVoiceOver } from "../../lib/bridge";
+import { overlayOwnsKeys } from "../../lib/keyScope";
 import { asSentence, errorText } from "../../lib/dom";
 import { browserTakeStore, type PendingTake, type TakeStore } from "../../lib/pendingTakes";
 import type { FlushSave } from "../../lib/saveQueue";
@@ -411,7 +412,7 @@ export function useVoiceOver({
   useEffect(() => {
     if (phase.kind === "idle" || phase.kind === "saving") return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
+      if (e.key !== "Escape" || overlayOwnsKeys()) return;
       e.preventDefault();
       e.stopPropagation();
       cancel();

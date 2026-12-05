@@ -1,15 +1,14 @@
 import { Copy, ScanText, SquarePen, Trash2 } from "lucide-react";
 import { AnimatePresence, m } from "motion/react";
-import { type DragEvent, useState } from "react";
+import type { DragEvent, MouseEvent } from "react";
 import { Spinner } from "@/components/ui/spinner";
-import { useFlash } from "../../hooks/useFlash";
 import { SPRING_SNAPPY } from "../../lib/motionTokens";
 import { shotGeometry } from "../../editor/annotations";
 import { mediaUrl } from "../../lib/bridge";
-import { errorText } from "../../lib/dom";
 import { revealPathOf } from "../../lib/files";
 import { isSampleProject } from "../../lib/presets";
-import { copyScreenshot, ocrScreenshot, shotFilePath } from "../../lib/shotActions";
+import { shotFilePath } from "../../lib/shotActions";
+import { copyShotImage, copyShotText, type ShotTaskState, useShotTask } from "../../lib/shotTasks";
 import { relativeTime } from "../../lib/time";
 import type { ReaperProject, ScreenshotProject } from "../../lib/types";
 import { Hint } from "../hint";
@@ -18,12 +17,13 @@ import { IconAction, RevealAction } from "./LibraryParts";
 import { fileUrlFor } from "./model";
 import type { ToastFn } from "./types";
 
-type ShotBusy = "copy" | "ocr" | null;
-
 interface ScreenshotCardProps {
   project: ScreenshotProject;
   canReveal: boolean;
+  selected: boolean;
   onOpen: () => void;
+  /** Selects on a Ctrl or Shift click and says so; a plain click opens instead. */
+  onPick: (e: MouseEvent) => boolean;
   onDelete: () => void;
   onUpdate: (p: ReaperProject) => void;
   onToast: ToastFn;
@@ -52,56 +52,8 @@ function startFileDrag(e: DragEvent<HTMLButtonElement>, filePath: string | null)
     );
 }
 
-function useShotCardActions(
-  project: ScreenshotProject,
-  onUpdate: ScreenshotCardProps["onUpdate"],
-  onToast: ToastFn,
-) {
-  const [busy, setBusy] = useState<ShotBusy>(null);
-  const copied = useFlash<true>();
-
-  const copy = async () => {
-    if (busy) return;
-    setBusy("copy");
-    try {
-      const res = await copyScreenshot(project);
-      if (!res.copied) throw new Error("Clipboard unavailable");
-      copied.show(true, 1400);
-      onToast("Copied the image. Paste it anywhere.");
-    } catch (err) {
-      onToast(errorText(err, "Couldn’t copy the screenshot. Try again."), { error: true });
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const ocr = async () => {
-    if (busy) return;
-    if (!project.image_path) {
-      onToast("Text recognition runs on captured screenshots", { error: true });
-      return;
-    }
-    setBusy("ocr");
-    try {
-      const res = await ocrScreenshot(project);
-      if (!res.text) {
-        onToast("No text found in this shot");
-        return;
-      }
-      if (res.text !== project.ocr_text) onUpdate({ ...project, ocr_text: res.text });
-      onToast(`Copied ${res.text.length.toLocaleString()} characters of text`);
-    } catch (err) {
-      onToast(errorText(err, "Couldn’t copy the text. Try again."), { error: true });
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  return { busy, copied: copied.value === true, copy, ocr };
-}
-
-function ShotFlash({ busy, copied }: { busy: ShotBusy; copied: boolean }) {
-  const state = busy ?? (copied ? "done" : null);
+function ShotFlash({ state }: { state: ShotTaskState }) {
+  const busy = state === "copy" || state === "ocr";
   return (
     <AnimatePresence>
       {state && (
@@ -123,12 +75,20 @@ function ShotFlash({ busy, copied }: { busy: ShotBusy; copied: boolean }) {
 export function ScreenshotCard({
   project,
   canReveal,
+  selected,
   onOpen,
+  onPick,
   onDelete,
   onUpdate,
   onToast,
 }: ScreenshotCardProps) {
-  const { busy, copied, copy, ocr } = useShotCardActions(project, onUpdate, onToast);
+  const task = useShotTask(project.id);
+  const busy = task === "copy" || task === "ocr";
+  const copy = () => copyShotImage(project, onToast);
+  const ocr = () => copyShotText(project, onUpdate, onToast);
+  const activate = (e: MouseEvent) => {
+    if (!onPick(e)) onOpen();
+  };
   const geo = shotGeometry(project);
   const sample = isSampleProject(project);
   const filePath = shotFilePath(project);
@@ -136,25 +96,29 @@ export function ScreenshotCard({
   const title = project.title || "Untitled";
 
   return (
-    <li className="shot-card select-none">
+    <li
+      className="shot-card select-none"
+      data-project-id={project.id}
+      data-selected={selected ? "true" : undefined}
+    >
       <Hint label="Open screenshot">
         <button
           type="button"
           className="shot-frame"
           style={{ aspectRatio: `${geo.outW} / ${geo.outH}` }}
-          aria-label={`Open ${title}`}
-          aria-busy={busy !== null}
+          aria-label={`Open ${title}${selected ? ", selected" : ""}`}
+          aria-busy={busy}
           draggable={Boolean(filePath)}
           onDragStart={(e) => startFileDrag(e, filePath)}
-          onClick={onOpen}
+          onClick={activate}
         >
           <ProjectThumb project={project} />
-          <ShotFlash busy={busy} copied={copied} />
+          <ShotFlash state={task} />
         </button>
       </Hint>
       <div className="card-meta">
         <Hint label={title}>
-          <button type="button" className="card-title" onClick={onOpen}>
+          <button type="button" className="card-title" onClick={activate}>
             {title}
           </button>
         </Hint>
@@ -172,14 +136,10 @@ export function ScreenshotCard({
         <IconAction label="Open in editor" onClick={onOpen}>
           <SquarePen strokeWidth={1.75} />
         </IconAction>
-        <IconAction label="Copy image" onClick={() => void copy()} disabled={busy !== null}>
+        <IconAction label="Copy image" onClick={() => void copy()} disabled={busy}>
           <Copy strokeWidth={1.75} />
         </IconAction>
-        <IconAction
-          label="Copy text (OCR)"
-          onClick={() => void ocr()}
-          disabled={sample || busy !== null}
-        >
+        <IconAction label="Copy text (OCR)" onClick={() => void ocr()} disabled={sample || busy}>
           <ScanText strokeWidth={1.75} />
         </IconAction>
         {revealPath && <RevealAction path={revealPath} onToast={onToast} />}

@@ -1,4 +1,6 @@
-import { type ReactElement, useCallback, useRef } from "react";
+import { type KeyboardEvent, type MouseEvent, type ReactElement, useCallback, useRef } from "react";
+import type { MenuSpec } from "../../lib/menuModel";
+import { ScopedContextMenu } from "../ScopedContextMenu";
 import { rememberGridPlace, useGridWindow } from "@/hooks/useGridWindow";
 import { Button } from "@/components/ui/button";
 import { LIBRARY_FOLDERS } from "../../lib/files";
@@ -16,6 +18,13 @@ interface LibraryContentProps extends DashboardProps {
   recordings: VideoProject[];
   shots: ScreenshotProject[];
   totals: Record<Space, number>;
+  selectedIds: ReadonlySet<string>;
+  /** Handles a Ctrl or Shift click on a card as a pick; false lets the click open it. */
+  onPick: (id: string, e: MouseEvent) => boolean;
+  resolveMenu: (target: Element) => MenuSpec | null;
+  onLibraryKey: (e: KeyboardEvent<HTMLElement>) => void;
+  onClearSelection: () => void;
+  onDeleteSelection: () => void;
 }
 
 function NoMatches({ space, query, onClearQuery }: LibraryContentProps) {
@@ -89,7 +98,14 @@ function RecordingGrid(props: LibraryContentProps) {
   });
   return (
     <>
-      <SpaceHeading count={recordings.length} total={props.totals.video} noun="recording" />
+      <SpaceHeading
+        count={recordings.length}
+        total={props.totals.video}
+        noun="recording"
+        selected={props.selectedIds.size}
+        onClearSelection={props.onClearSelection}
+        onDeleteSelection={props.onDeleteSelection}
+      />
       <ul
         ref={listRef}
         className="rec-grid"
@@ -100,6 +116,8 @@ function RecordingGrid(props: LibraryContentProps) {
             key={p.id}
             project={p}
             canReveal={canReveal}
+            selected={props.selectedIds.has(p.id)}
+            onPick={(e) => props.onPick(p.id, e)}
             onOpen={() => {
               rememberGridPlace("video", listRef.current, p.id);
               props.onOpenProject(p.id);
@@ -123,6 +141,9 @@ function ShotSheet(props: LibraryContentProps) {
         total={props.totals.screenshot}
         noun="screenshot"
         hint="Click to open · drag out to share"
+        selected={props.selectedIds.size}
+        onClearSelection={props.onClearSelection}
+        onDeleteSelection={props.onDeleteSelection}
       />
       <ul className="shot-sheet">
         {props.shots.map((p) => (
@@ -130,6 +151,8 @@ function ShotSheet(props: LibraryContentProps) {
             key={p.id}
             project={p}
             canReveal={canReveal}
+            selected={props.selectedIds.has(p.id)}
+            onPick={(e) => props.onPick(p.id, e)}
             onOpen={() => props.onOpenProject(p.id)}
             onDelete={() => props.onDeleteProject(p.id)}
             onUpdate={props.onUpdateProject}
@@ -157,7 +180,14 @@ export function LibraryContent(props: LibraryContentProps) {
       {props.status.replay_active && (
         <ReplayStrip onSave={props.onSaveReplay} onStop={props.onStopReplay} />
       )}
-      <View {...props} />
+      <ScopedContextMenu
+        scope="library"
+        keyScope="library"
+        resolve={props.resolveMenu}
+        onKeyDown={props.onLibraryKey}
+      >
+        <View {...props} />
+      </ScopedContextMenu>
     </div>
   );
 }

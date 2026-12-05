@@ -17,6 +17,9 @@ import {
 import { useRevealInFiles } from "../../hooks/useRevealInFiles";
 import { folderRevealTarget, LIBRARY_FOLDERS } from "../../lib/files";
 import { BrandMark } from "../Brand";
+import { ScopedContextMenu } from "../ScopedContextMenu";
+import type { LibraryCommands } from "./libraryMenu";
+import { libraryMenu } from "./libraryMenu";
 import { recentProjects } from "./model";
 import type { DashboardProps, Space } from "./types";
 
@@ -30,6 +33,7 @@ interface LibrarySidebarProps extends DashboardProps {
   onSpaceChange: (space: Space) => void;
   counts: Record<Space, number>;
   onOpenSettings: () => void;
+  commands: LibraryCommands;
 }
 
 export function LibrarySidebar(props: LibrarySidebarProps) {
@@ -95,20 +99,29 @@ export function LibrarySidebar(props: LibrarySidebarProps) {
           <SidebarGroup className="group-data-[collapsible=icon]:hidden">
             <SidebarGroupLabel>Recent</SidebarGroupLabel>
             <SidebarGroupContent>
-              <SidebarMenu>
-                {recent.map((p) => (
-                  <SidebarMenuItem key={p.id}>
-                    <SidebarMenuButton size="sm" onClick={() => props.onOpenProject(p.id)}>
-                      {p.kind === "video" ? (
-                        <Film strokeWidth={1.75} />
-                      ) : (
-                        <Image strokeWidth={1.75} />
-                      )}
-                      <span>{p.title || "Untitled"}</span>
-                    </SidebarMenuButton>
-                  </SidebarMenuItem>
-                ))}
-              </SidebarMenu>
+              <ScopedContextMenu
+                scope="sidebar"
+                resolve={(el) => {
+                  const id = el.closest<HTMLElement>("[data-project-id]")?.dataset.projectId;
+                  const p = recent.find((r) => r.id === id);
+                  return p ? libraryMenu(p, [p], ready, props.commands) : null;
+                }}
+              >
+                <SidebarMenu data-key-scope="sidebar">
+                  {recent.map((p) => (
+                    <SidebarMenuItem key={p.id} data-project-id={p.id}>
+                      <SidebarMenuButton size="sm" onClick={() => props.onOpenProject(p.id)}>
+                        {p.kind === "video" ? (
+                          <Film strokeWidth={1.75} />
+                        ) : (
+                          <Image strokeWidth={1.75} />
+                        )}
+                        <span>{p.title || "Untitled"}</span>
+                      </SidebarMenuButton>
+                    </SidebarMenuItem>
+                  ))}
+                </SidebarMenu>
+              </ScopedContextMenu>
             </SidebarGroupContent>
           </SidebarGroup>
         )}

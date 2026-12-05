@@ -1,4 +1,4 @@
-import { FolderOpen, PlugZap } from "lucide-react";
+import { FolderOpen, PlugZap, Trash2 } from "lucide-react";
 import type { ReactNode } from "react";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -111,18 +111,37 @@ export function SpaceHeading({
   total,
   noun,
   hint,
+  selected = 0,
+  onClearSelection,
+  onDeleteSelection,
 }: {
   count: number;
   total: number;
   noun: string;
   hint?: string;
+  selected?: number;
+  onClearSelection?: () => void;
+  onDeleteSelection?: () => void;
 }) {
   const label =
     count === total ? `${total} ${noun}${total === 1 ? "" : "s"}` : `${count} of ${total} ${noun}s`;
   return (
     <div className="space-heading">
       <span className="tnum">{label}</span>
-      {hint && <span className="space-hint">{hint}</span>}
+      {selected > 0 ? (
+        <span className="ml-auto flex items-center gap-1" role="status">
+          <span className="tnum text-ink-2">{selected} selected</span>
+          <Button variant="ghost" size="sm" onClick={onClearSelection}>
+            Clear
+          </Button>
+          <Button variant="destructive" size="sm" onClick={onDeleteSelection}>
+            <Trash2 data-icon="inline-start" strokeWidth={1.75} />
+            Delete
+          </Button>
+        </span>
+      ) : (
+        hint && <span className="space-hint">{hint}</span>
+      )}
     </div>
   );
 }

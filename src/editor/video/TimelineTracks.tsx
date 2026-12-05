@@ -504,7 +504,12 @@ export const VideoTrackRow = memo(function VideoTrackRow({
     [trackWidth, tileW, totalDur, filmstrip],
   );
   return (
-    <div className="ve-track ve-track-video" role="group" aria-label="Video track">
+    <div
+      className="ve-track ve-track-video"
+      role="group"
+      aria-label="Video track"
+      data-menu-track="video"
+    >
       <FilmStrip
         tiles={tiles}
         sprite={filmstrip}
@@ -541,6 +546,8 @@ export const VideoTrackRow = memo(function VideoTrackRow({
           <button
             type="button"
             className="ve-cut"
+            data-menu-kind="cut"
+            data-menu-id={idx}
             style={{ left: pctOf(c0, totalDur), width: `max(8px, ${pctOf(c1 - c0, totalDur)})` }}
             aria-label={`Restore pause ${formatTimecode(c0)} to ${formatTimecode(c1)}`}
             onClick={() => onRestoreCut(idx)}
@@ -555,6 +562,8 @@ export const VideoTrackRow = memo(function VideoTrackRow({
           label={`Speed ramp ${r.speed}× (${formatTimecode(r.start_ms)}–${formatTimecode(r.end_ms)}) · drag to move/resize · click to cycle speed`}
         >
           <RangeBlock
+            data-menu-kind="ramp"
+            data-menu-id={r.id}
             className="ve-ramp-pill"
             startMs={r.start_ms}
             endMs={r.end_ms}
@@ -593,7 +602,12 @@ export const AudioTrackRow = memo(function AudioTrackRow({
   onCutQuiet: (startMs: number, endMs: number) => void;
 }) {
   return (
-    <div className="ve-track ve-track-audio" role="group" aria-label="Voice and system audio track">
+    <div
+      className="ve-track ve-track-audio"
+      role="group"
+      aria-label="Voice and system audio track"
+      data-menu-track="audio"
+    >
       <div
         className="ve-audio-pill"
         data-muted={muted ? "true" : "false"}
@@ -620,6 +634,8 @@ export const AudioTrackRow = memo(function AudioTrackRow({
         <span
           key={`q-${q0}-${q1}`}
           className="ve-quiet-span"
+          data-menu-kind="quiet"
+          data-menu-id={`${q0}-${q1}`}
           style={{
             left: pctOf(q0, geo.totalDur),
             width: `max(6px, ${pctOf(q1 - q0, geo.totalDur)})`,
@@ -692,6 +708,8 @@ export const ZoomTrackRow = memo(function ZoomTrackRow({
       <RangeBlock
         key={z.id}
         data-range-id={z.id}
+        data-menu-kind="zoom"
+        data-menu-id={z.id}
         className="ve-zoom-pill"
         startMs={z.start_ms}
         endMs={z.end_ms}
@@ -714,6 +732,7 @@ export const ZoomTrackRow = memo(function ZoomTrackRow({
       className="ve-track ve-track-zoom"
       data-tour="zooms"
       data-music={musicName ? "true" : "false"}
+      data-menu-track="zoom"
       role="group"
       aria-label="Zoom and music track"
       onPointerDown={(e) => {
@@ -829,6 +848,7 @@ export const OverlayTrackRow = memo(function OverlayTrackRow({
       )}
       role="group"
       aria-label="Captions and camera keyframes"
+      data-menu-track="overlay"
     >
       {webcamKeyframes.map((kf) => (
         <Hint
@@ -840,6 +860,8 @@ export const OverlayTrackRow = memo(function OverlayTrackRow({
               if (el) pillRefs.current.set(kf.id, el);
               else pillRefs.current.delete(kf.id);
             }}
+            data-menu-kind="camera"
+            data-menu-id={kf.id}
             className="ve-cam-pill"
             startMs={kf.start_ms}
             endMs={kf.end_ms}
@@ -906,6 +928,8 @@ export const OverlayTrackRow = memo(function OverlayTrackRow({
           label={`Caption: ${c.text || "(empty)"} (${formatTimecode(c.start_ms)}–${formatTimecode(c.end_ms)}) · drag to retime`}
         >
           <RangeBlock
+            data-menu-kind="caption"
+            data-menu-id={c.id}
             className="ve-cap-pill"
             startMs={c.start_ms}
             endMs={c.end_ms}
@@ -958,6 +982,7 @@ export const MarksTrackRow = memo(function MarksTrackRow({
       className="ve-track ve-track-marks"
       role="group"
       aria-label="Hidden regions"
+      data-menu-track="marks"
       onPointerDown={(e) => {
         if (e.target !== e.currentTarget) return;
         if (e.detail === 2) {
@@ -985,6 +1010,8 @@ export const MarksTrackRow = memo(function MarksTrackRow({
           >
             <RangeBlock
               data-range-id={m.id}
+              data-menu-kind="mark"
+              data-menu-id={m.id}
               data-cut={cut ? "true" : undefined}
               className="ve-mark-pill"
               startMs={m.start_ms}
@@ -1182,6 +1209,7 @@ export function VoiceOverTrackRow({
   return (
     <div
       className="ve-track ve-track-vo"
+      data-menu-track="voice"
       role="group"
       aria-label="Voice-over track"
       data-lanes={[...lanes.values()].includes(1) ? "2" : "1"}
