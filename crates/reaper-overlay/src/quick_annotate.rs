@@ -6469,6 +6469,100 @@ mod tests {
         assert!(h.undo.len() <= HISTORY_CAP);
     }
 
+    /// Headless pictures of the new marks for review (`REAPER_PROOF_DIR`).
+    mod proof {
+        use super::*;
+
+        fn page(
+            w: i32,
+            h: i32,
+            dark: bool,
+        ) -> std::result::Result<Image, Box<dyn std::error::Error>> {
+            let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h)?;
+            {
+                let cr = cairo::Context::new(&surface)?;
+                let (bg, ink) = if dark { (0.09, 0.78) } else { (0.97, 0.22) };
+                cr.set_source_rgb(bg, bg, bg + 0.01);
+                cr.paint()?;
+                cr.set_source_rgb(ink, ink, ink);
+                for row in 0..9 {
+                    let y = 36.0 + f64::from(row) * 34.0;
+                    let len = 260.0 + f64::from((row * 97) % 300);
+                    glass::rounded_rect(&cr, 40.0, y, len, 10.0, 5.0);
+                    cr.fill()?;
+                }
+            }
+            surface.flush();
+            Ok(Image::from_surface(&surface)?)
+        }
+
+        #[test]
+        fn new_marks_render_on_light_and_dark() -> Res {
+            let Some(dir) = std::env::var_os("REAPER_PROOF_DIR").map(PathBuf::from) else {
+                return Ok(());
+            };
+            fs::create_dir_all(&dir)?;
+            for dark in [false, true] {
+                let img = page(760, 360, dark)?;
+                let picture = Image::from_surface(&{
+                    let s = cairo::ImageSurface::create(cairo::Format::ARgb32, 160, 100)?;
+                    {
+                        let cr = cairo::Context::new(&s)?;
+                        let g = cairo::LinearGradient::new(0.0, 0.0, 160.0, 100.0);
+                        g.add_color_stop_rgb(0.0, 0.36, 0.42, 0.95);
+                        g.add_color_stop_rgb(1.0, 0.95, 0.45, 0.62);
+                        cr.set_source(&g)?;
+                        cr.paint()?;
+                    }
+                    s
+                })?;
+                let wobble: Vec<(f64, f64)> = (0..120)
+                    .map(|i| {
+                        let t = f64::from(i);
+                        (
+                            60.0 + t * 2.6,
+                            108.0 + (t * 0.37).sin() * 1.6 + (t * 2.1).cos() * 0.9,
+                        )
+                    })
+                    .collect();
+                let marks = vec![
+                    mark(Shape::Marker(smooth_stroke(&wobble, 0.5)), SWATCHES[0].1),
+                    mark(
+                        Shape::Line {
+                            from: (40.0, 300.0),
+                            to: constrain(Tool::Line, (40.0, 300.0), (330.0, 210.0)),
+                        },
+                        SWATCHES[1].1,
+                    ),
+                    mark(
+                        Shape::Arrow {
+                            from: (420.0, 300.0),
+                            to: (520.0, 200.0),
+                        },
+                        SWATCHES[3].1,
+                    ),
+                    mark(
+                        Shape::Image {
+                            area: placed_area(&picture, Area::full(760, 360)).inflate(-8.0),
+                            pixels: Inserted(Arc::new(picture.clone())),
+                        },
+                        SWATCHES[0].1,
+                    ),
+                ];
+                let snap = Snapshot { marks, crop: None };
+                let out = flatten(&img, &snap)?;
+                let name = if dark {
+                    "qa-new-marks-dark.png"
+                } else {
+                    "qa-new-marks-light.png"
+                };
+                let mut file = File::create(dir.join(name))?;
+                out.write_to_png(&mut file)?;
+            }
+            Ok(())
+        }
+    }
+
     #[test]
     fn canvas_keeps_aspect_inside_82_percent_and_the_caps() {
         let (w, h) = canvas_size((2560, 1440), (1920, 1200));
