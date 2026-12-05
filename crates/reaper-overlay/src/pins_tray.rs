@@ -310,14 +310,24 @@ pub fn uri_provider(paths: &[PathBuf]) -> gdk::ContentProvider {
     ])
 }
 
+/// How long `wl-copy` may take to read its input and go to the background.
+const CLIPBOARD_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Waits for `wl-copy` within [`CLIPBOARD_BUDGET`]; a stalled one is stopped.
+fn wl_copy_status(child: &mut std::process::Child) -> io::Result<std::process::ExitStatus> {
+    crate::freeze_shot::wait_within(child, CLIPBOARD_BUDGET)
+        .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, format!("{error:#}")))
+}
+
 /// `wl-copy` keeps serving the clipboard after the overlay exits.
 fn wl_copy(mime: &str, input: Stdio) -> io::Result<()> {
-    let status = Command::new("wl-copy")
+    let mut child = Command::new("wl-copy")
         .args(["--type", mime])
         .stdin(input)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()?;
+        .spawn()?;
+    let status = wl_copy_status(&mut child)?;
     if status.success() {
         Ok(())
     } else {
@@ -349,7 +359,7 @@ fn copy_bytes(mime: &str, bytes: &[u8]) -> io::Result<()> {
         .take()
         .ok_or_else(|| io::Error::other("wl-copy has no input"))
         .and_then(|mut stdin| stdin.write_all(bytes));
-    let status = child.wait()?;
+    let status = wl_copy_status(&mut child)?;
     written?;
     if status.success() {
         Ok(())

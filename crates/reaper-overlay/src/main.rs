@@ -246,6 +246,32 @@ enum PollTick {
     Idle,
 }
 
+/// Wakes the overlay's poll timer once it exists; set when the timer is built.
+type WakeSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+
+/// How often the overlay looks at the bridge and the pill while it is awake.
+const POLL_EVERY: Duration = Duration::from_millis(500);
+/// An idle overlay stays awake this long after a command, for the replies it may bring.
+const POLL_GRACE: Duration = Duration::from_secs(3);
+/// When an asleep overlay looks again whether it may exit, at the soonest.
+const IDLE_RECHECK: Duration = Duration::from_secs(5);
+
+/// Nothing records, the pill is hidden and no command came in lately: the overlay stops its
+/// timer and is woken by a command, the pill showing or a recording starting.
+fn should_sleep(pill_visible: bool, parked: bool, starting: bool, since_command: Duration) -> bool {
+    !pill_visible && !parked && !starting && since_command >= POLL_GRACE
+}
+
+/// How long an asleep overlay waits before it checks its idle exit again; `None` when it
+/// never exits on its own.
+fn idle_recheck(idle_exit_secs: u64, since_command: Duration) -> Option<Duration> {
+    (idle_exit_secs > 0).then(|| {
+        Duration::from_secs(idle_exit_secs)
+            .saturating_sub(since_command)
+            .max(IDLE_RECHECK)
+    })
+}
+
 fn poll_tick(recording: bool, lost: bool, tick: u32) -> PollTick {
     if recording || (lost && tick.is_multiple_of(LOST_POLL_EVERY)) {
         PollTick::Ask
@@ -4043,7 +4069,18 @@ fn build_ui(
     let bridge_hidden_pins: Rc<RefCell<Vec<glib::WeakRef<gtk4::Window>>>> =
         Rc::new(RefCell::new(Vec::new()));
     let bridge_hidden_pill: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+    let poll_wake: WakeSlot = Rc::new(RefCell::new(None));
+    let wake_poll = {
+        let slot = Rc::clone(&poll_wake);
+        move || {
+            let wake = slot.borrow().clone();
+            if let Some(wake) = wake {
+                wake();
+            }
+        }
+    };
     let run_command: Rc<dyn Fn(IpcCommand) -> Duration> = {
+        let wake_poll = wake_poll.clone();
         let win = window.clone();
         let pos = Rc::clone(&pos);
         let state = Rc::clone(&state);
@@ -4065,6 +4102,7 @@ fn build_ui(
         let path = pos_path.clone();
         let prefs = Rc::clone(&prefs);
         Rc::new(move |command: IpcCommand| {
+            wake_poll();
             state.borrow_mut().last_visible_at = Instant::now();
             let capture_hides_pill = bridge_pill.get()
                 || parked.borrow().as_ref().is_some_and(|saved| saved.hidden)
@@ -4249,7 +4287,10 @@ fn build_ui(
         let last_viewport = RefCell::new(None::<(glib::GString, PillViewport)>);
         let last_notice = Rc::new(RefCell::new(None));
         let prepare = Rc::clone(&prepare_executable);
-        glib::timeout_add_local(Duration::from_millis(500), move || {
+        let source: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+        let source_c = Rc::clone(&source);
+        let sleep_slot = Rc::clone(&poll_wake);
+        let body: Rc<dyn Fn() -> glib::ControlFlow> = Rc::new(move || {
             let (is_rec, lost, stop, last_vis) = {
                 let s = st_c.borrow();
                 (
@@ -4372,35 +4413,96 @@ fn build_ui(
                 && !busy()
                 && app_c.windows().iter().all(|win| !win.is_visible())
             {
+                source_c.borrow_mut().take();
                 app_c.quit();
+                return glib::ControlFlow::Break;
+            } else if plan == PollTick::Idle
+                && should_sleep(
+                    win_c.is_visible(),
+                    parked_c.borrow().is_some(),
+                    st_c.borrow().starting,
+                    last_vis.elapsed(),
+                )
+            {
+                source_c.borrow_mut().take();
+                if let Some(wait) = idle_recheck(idle_exit_secs, last_vis.elapsed()) {
+                    let slot = Rc::clone(&sleep_slot);
+                    glib::timeout_add_local_once(wait, move || {
+                        let wake = slot.borrow().clone();
+                        if let Some(wake) = wake {
+                            wake();
+                        }
+                    });
+                }
                 return glib::ControlFlow::Break;
             }
             glib::ControlFlow::Continue
         });
+        let wake: Rc<dyn Fn()> = Rc::new(move || {
+            if source.borrow().is_some() {
+                return;
+            }
+            let body = Rc::clone(&body);
+            *source.borrow_mut() = Some(glib::timeout_add_local(POLL_EVERY, move || body()));
+        });
+        *poll_wake.borrow_mut() = Some(Rc::clone(&wake));
+        wake();
     }
-
     {
-        let mut cli = client.borrow_mut();
-        cli.refresh_token();
-        if let Ok(st) = cli.status() {
-            let mut s = state.borrow_mut();
-            s.sync_recording_status(st);
+        let wake = wake_poll.clone();
+        window.connect_visible_notify(move |win| {
+            if win.is_visible() {
+                wake();
+            }
+        });
+        let runtime = gio::File::for_path(runtime_dir());
+        if let Ok(monitor) =
+            runtime.monitor_directory(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE)
+        {
+            let wake = wake_poll.clone();
+            monitor.connect_changed(move |_, file, _, _| {
+                if file
+                    .basename()
+                    .is_some_and(|name| name == Path::new("recording.active"))
+                {
+                    wake();
+                }
+            });
+            app.connect_shutdown(move |_| {
+                monitor.cancel();
+            });
         }
     }
+
     refresh_ui();
     notify_captures_changed();
-
+    let recording_file = || runtime_dir().join("recording.active").is_file();
+    let ran_command = initial.is_some();
     if let Some(command) = initial {
         run_command(command);
-        if !state.borrow().recording {
-            return;
-        }
     }
-    if !runtime_dir().join("recording.active").is_file()
-        && (start_visible || state.borrow().recording)
-    {
+    if !ran_command && start_visible && !recording_file() {
         window.present();
     }
+    let mut bridge = client.borrow().clone();
+    let state = Rc::clone(&state);
+    let window = window.clone();
+    glib::spawn_future_local(async move {
+        let status = gio::spawn_blocking(move || {
+            bridge.refresh_token();
+            bridge.status()
+        })
+        .await;
+        let Ok(Ok(status)) = status else {
+            return;
+        };
+        let recording = status.recording;
+        state.borrow_mut().sync_recording_status(status);
+        refresh_ui();
+        if recording && !window.is_visible() && !recording_file() {
+            window.present();
+        }
+    });
 }
 
 fn main() {
@@ -4582,6 +4684,42 @@ mod tests {
         assert!(bands
             .iter()
             .any(|&(x, y, w, h)| x <= 230 && x + w >= 231 && y <= 22 && y + h >= 23));
+    }
+
+    #[test]
+    fn an_idle_hidden_overlay_sleeps_until_its_exit_is_due() {
+        let long = Duration::from_secs(10);
+        assert!(should_sleep(false, false, false, long));
+        assert!(
+            !should_sleep(true, false, false, long),
+            "a visible pill tracks its monitor"
+        );
+        assert!(
+            !should_sleep(false, true, false, long),
+            "a parked pill waits for the stop"
+        );
+        assert!(
+            !should_sleep(false, false, true, long),
+            "a recording is starting"
+        );
+        assert!(
+            !should_sleep(false, false, false, Duration::from_secs(1)),
+            "stays awake right after a command"
+        );
+        assert_eq!(
+            idle_recheck(120, Duration::from_secs(3)),
+            Some(Duration::from_secs(117)),
+            "one wakeup at the exit deadline instead of 234 polls"
+        );
+        assert_eq!(
+            idle_recheck(120, Duration::from_secs(300)),
+            Some(IDLE_RECHECK)
+        );
+        assert_eq!(
+            idle_recheck(0, Duration::from_secs(3)),
+            None,
+            "never exits: no timer at all"
+        );
     }
 
     #[test]
@@ -4916,6 +5054,20 @@ mod tests {
             "a delay never applies to a non-capture"
         );
         assert_eq!(args_command(&args(&["x", "--shot-delay", "soon"])), None);
+        assert_eq!(
+            args_command(&args(&["x", "--window-shot", "--shot-delay", "5"])),
+            Some(IpcCommand::Shot(ShotRequest::Direct("window"), 5)),
+            "reaper shot delay 5 window"
+        );
+        assert_eq!(
+            args_command(&args(&["x", "--monitor-shot", "--shot-delay", "3"])),
+            Some(IpcCommand::Shot(ShotRequest::Direct("screen"), 3))
+        );
+        assert_eq!(
+            IpcCommand::parse("delay 4 window-shot"),
+            Some(IpcCommand::Shot(ShotRequest::Direct("window"), 4)),
+            "the line a running overlay gets"
+        );
         assert_eq!(args_command(&args(&["x"])), None);
     }
 }

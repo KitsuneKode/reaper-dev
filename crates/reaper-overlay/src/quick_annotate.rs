@@ -4488,7 +4488,8 @@ fn shortcut_sheet() -> GtkBox {
     .collect();
     let edit: Vec<(String, &str)> = [
         ("↵", "Copy"),
-        ("Ctrl S", "Save"),
+        ("Ctrl S", "Save over"),
+        ("Ctrl ⇧S", "Save as new"),
         ("Ctrl Z", "Undo"),
         ("Ctrl ⇧Z", "Redo"),
         ("Ctrl V", "Paste image"),
