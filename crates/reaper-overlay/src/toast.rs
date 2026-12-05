@@ -18,7 +18,6 @@ use gtk4::{
 use gtk4_layer_shell::{Edge, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -139,19 +138,7 @@ fn flash(label: &glib::WeakRef<Label>, text: &str) {
 }
 
 fn local_ocr(path: &Path) -> Result<Option<String>, String> {
-    let out = Command::new("tesseract")
-        .arg(path)
-        .args(["stdout", "--psm", "3"])
-        .stdin(Stdio::null())
-        .output();
-    match out {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.to_string()),
-        Ok(o) if o.status.success() => {
-            Ok(Some(String::from_utf8_lossy(&o.stdout).trim().to_owned()))
-        }
-        Ok(_) => Err("tesseract failed".into()),
-    }
+    crate::ocr::read_text(path, &crate::ocr::preferred_language()).map_err(|e| format!("{e:#}"))
 }
 
 /// The CleanShot-style corner thumbnail for a saved capture.

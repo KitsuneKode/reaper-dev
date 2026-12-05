@@ -31,7 +31,6 @@ use std::fs::{self, DirBuilder, File};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -2196,7 +2195,7 @@ fn commit_store(
     };
     let picture = match known(&source.picture) {
         Some(path) => path,
-        None => available_png(&folders.pictures, &format!("Reaper_{stamp}"))?,
+        None => available_png(&folders.pictures, &format!("Screenshot_{stamp}"))?,
     };
     let project_id = source
         .project_id
@@ -2264,7 +2263,10 @@ pub fn discard_draft(source: &Source, drafts: &Path) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Commit {
     Copy,
+    /// Saves the edit over the shot it opened on.
     Save,
+    /// Saves the edit as a new screenshot and leaves the one it opened on as it was.
+    SaveBeside,
     Pin,
     Studio,
 }
@@ -2338,6 +2340,13 @@ fn export(
         pins_tray::copy_image(&png)?;
         return Ok(Exported::Clipboard);
     }
+    let beside;
+    let (source, project) = if kind == Commit::SaveBeside {
+        beside = Source::draft(source.path.clone());
+        (&beside, None)
+    } else {
+        (source, project)
+    };
     let now = glib::DateTime::now_local()?;
     let stamp = now.format("%Y%m%d_%H%M%S")?;
     let id = format!("shot-{}{:06}", now.to_unix(), now.microsecond());
@@ -2405,22 +2414,9 @@ fn tesseract(png: &[u8]) -> Result<Option<String>> {
         },
         png,
     )?;
-    let output = Command::new("tesseract")
-        .arg(&path)
-        .args(["stdout", "--psm", "3"])
-        .stdin(Stdio::null())
-        .output();
+    let text = crate::ocr::read_text(&path, &crate::ocr::preferred_language());
     let _ = fs::remove_file(&path);
-    let output = match output {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        other => other.context("start tesseract")?,
-    };
-    if !output.status.success() {
-        bail!("tesseract failed");
-    }
-    Ok(Some(
-        String::from_utf8_lossy(&output.stdout).trim().to_owned(),
-    ))
+    text
 }
 
 /// Reads the words in the *flattened* shot — crop applied, redactions burned in — so no
@@ -3291,6 +3287,9 @@ impl Editor {
                     sfx::play(Sound::Copy);
                     crate::show_shot_status(&app, "Annotated shot copied");
                 }
+                (Commit::SaveBeside, Some(Exported::Saved(_))) => {
+                    crate::show_shot_status(&app, "Saved as a new screenshot");
+                }
                 (_, Some(Exported::Saved(_))) => {
                     crate::show_shot_status(&app, "Annotated shot saved");
                 }
@@ -4069,7 +4068,11 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
         top.append(b);
     }
     let save_btn = icon_chip(Icon::Save, "Save", "qa-save");
-    crate::attach_custom_tooltip(&save_btn, "Save", "Ctrl+S · keeps it in Recent captures");
+    crate::attach_custom_tooltip(
+        &save_btn,
+        "Save",
+        "Ctrl+S over the shot · Ctrl+Shift+S as a new one",
+    );
     let copy_btn = icon_chip(Icon::Copy, "Copy", "qa-copy");
     crate::attach_custom_tooltip(&copy_btn, "Copy", "Enter · Ctrl+C · full resolution");
     top.append(&save_btn);
@@ -4835,6 +4838,7 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
                 (true, 'z') => ed.step_history(false),
                 (true, 'y') => ed.step_history(true),
                 (true, 'c') => ed.finish(Commit::Copy),
+                (true, 's') if shift => ed.finish(Commit::SaveBeside),
                 (true, 's') => ed.finish(Commit::Save),
                 (true, '0') => ed.set_zoom(None, None),
                 (true, '1') => ed.set_zoom(Some(1.0), None),
@@ -5539,14 +5543,69 @@ mod tests {
             "files outside Reaper are left alone"
         );
         assert_eq!(
-            fs::read(folders.pictures.join("Reaper_20270101_000010.png"))?,
+            fs::read(folders.pictures.join("Screenshot_20270101_000010.png"))?,
             b"fresh"
         );
         assert_eq!(
-            mode(&folders.pictures.join("Reaper_20270101_000010.png"))?,
+            mode(&folders.pictures.join("Screenshot_20270101_000010.png"))?,
             0o644
         );
         assert_eq!(mode(&stored.media)?, 0o600);
+        Ok(())
+    }
+
+    #[test]
+    fn annotate_keeps_the_raw_shot_and_saves_the_edit_over_it_or_beside_it() -> Res {
+        let root = TempDir::new("raw-kept")?;
+        let shot = crate::freeze_shot::tests::shot_folders(&root.0);
+        let folders = Folders {
+            media: shot.media.clone(),
+            pictures: shot.pictures.clone(),
+            umask: 0o022,
+        };
+        let raw = encode_png(&cairo::ImageSurface::create(cairo::Format::ARgb32, 6, 4)?)?;
+        let now = glib::DateTime::from_local(2027, 3, 4, 5, 6, 7.0)?;
+        let source = crate::freeze_shot::store_in(
+            &shot,
+            &raw,
+            &now,
+            crate::freeze_shot::Keep { studio: true },
+        )?;
+        let picture = source.picture.clone().ok_or("picture")?;
+        let media = source.media.clone().ok_or("media")?;
+        assert!(!source.draft, "the raw shot is a real capture");
+        assert!(
+            !discard_draft(&source, &runtime_dir()),
+            "closing the editor keeps the raw shot"
+        );
+        assert_eq!(fs::read(&picture)?, raw);
+
+        let beside = commit_store(
+            b"edit beside",
+            &Source::draft(source.path.clone()),
+            &folders,
+            "20270304_050608",
+            "shot-beside",
+            None,
+        )?;
+        assert!(beside.fresh);
+        assert_ne!(beside.picture, picture);
+        assert_eq!(fs::read(&beside.picture)?, b"edit beside");
+        assert_eq!(fs::read(&picture)?, raw, "Ctrl+Shift+S leaves the raw shot");
+
+        let over = commit_store(
+            b"edit over",
+            &source,
+            &folders,
+            "20270304_050609",
+            "shot-over",
+            None,
+        )?;
+        assert!(!over.fresh);
+        assert_eq!(over.picture, picture, "Ctrl+S saves over the raw shot");
+        assert_eq!(over.media, media);
+        assert_eq!(fs::read(&picture)?, b"edit over");
+        assert_eq!(fs::read(&media)?, b"edit over");
         Ok(())
     }
 

@@ -43,6 +43,13 @@ pub struct Prefs {
     pub pill_display: Option<String>,
     /// Hide the pill while recording instead of parking it on another monitor.
     pub hide_during_recording: bool,
+    /// Annotate saves and copies the raw shot as soon as the editor opens, so closing it
+    /// still leaves a screenshot. Off, nothing exists until the edit is copied or saved.
+    pub annotate_keeps_raw: bool,
+    /// The `tesseract -l` languages for reading text, `eng` by default (`eng+deu` for two).
+    pub ocr_lang: String,
+    /// No corner thumbnail when kuwai hosts Reaper: its clipboard island already shows the copy.
+    pub kuwai_skips_thumbnail: bool,
 }
 
 impl Default for Prefs {
@@ -56,6 +63,9 @@ impl Default for Prefs {
             sfx_enabled: true,
             pill_display: None,
             hide_during_recording: false,
+            annotate_keeps_raw: true,
+            ocr_lang: crate::ocr::DEFAULT_LANGUAGE.to_owned(),
+            kuwai_skips_thumbnail: true,
         }
     }
 }
@@ -155,7 +165,7 @@ pub fn media_dir() -> PathBuf {
 }
 
 pub fn pictures_dir() -> PathBuf {
-    glib::home_dir().join("Pictures/Screenshots")
+    reaper_core::user_file::screenshots_dir()
 }
 
 fn regular_file(path: &Path) -> Option<(SystemTime, u64)> {
@@ -189,7 +199,7 @@ fn primary_video_stem(name: &str) -> Option<&str> {
 }
 
 /// Newest-first captures from Reaper's media folder and `~/Pictures/Screenshots`.
-/// A `Reaper_*.png` a media screenshot links as its twin is dropped; so is an unlinked
+/// A `Screenshot_*.png` (or older `Reaper_*.png`) a media screenshot links as its twin is dropped; so is an unlinked
 /// copy from before links existed (same size, saved within 3 s).
 pub fn scan_captures(media: &Path, pictures: &Path, limit: usize) -> Vec<Capture> {
     let mut found = Vec::new();
@@ -230,7 +240,7 @@ pub fn scan_captures(media: &Path, pictures: &Path, limit: usize) -> Vec<Capture
         }
     }
     for (name, path) in file_names(pictures) {
-        if !(name.starts_with("Reaper_") && name.ends_with(".png")) {
+        if !reaper_core::user_file::is_screenshot_name(&name) {
             continue;
         }
         let Some((modified, size)) = regular_file(&path) else {
@@ -1423,6 +1433,9 @@ mod tests {
             sfx_enabled: false,
             pill_display: Some("DP-2".into()),
             hide_during_recording: true,
+            annotate_keeps_raw: false,
+            ocr_lang: "eng+deu".into(),
+            kuwai_skips_thumbnail: false,
         };
         prefs.unpin(&[PathBuf::from("/a.png"), PathBuf::from("/a.png")]);
         prefs.save_to(&path)?;

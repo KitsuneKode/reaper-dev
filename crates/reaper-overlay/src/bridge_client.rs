@@ -273,11 +273,6 @@ impl BridgeClient {
         let _ = self.post_json("/api/studio/open", &serde_json::json!({}));
     }
 
-    pub fn register_screenshot(&mut self, project: &serde_json::Value) -> Result<(), String> {
-        self.refresh_token();
-        self.post_json("/api/projects", project).map(|_| ())
-    }
-
     pub fn take_screenshot(
         &self,
         source: &str,

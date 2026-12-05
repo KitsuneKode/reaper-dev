@@ -5,6 +5,7 @@ mod glass;
 mod hypr;
 mod icons;
 mod mark_spec;
+mod ocr;
 mod park;
 mod pill_drag;
 mod pins_tray;
@@ -1233,10 +1234,6 @@ fn reaper_program() -> PathBuf {
         }
     }
     PathBuf::from("reaper-studio")
-}
-
-pub(crate) fn reaper_command() -> Command {
-    Command::new(reaper_program())
 }
 
 pub(crate) fn open_studio_window() {
