@@ -818,12 +818,15 @@ pub fn remove_discarded_take(
 /// Removes the take files of projects that no longer exist and are not being recovered
 /// (no `<project>.active.json` journal). A take of a project that still exists is never
 /// swept, used or not: the Studio may hold it for a retry that has not reached the
-/// project yet, and deleting the project removes it. Returns how many went.
+/// project yet, and deleting the project removes it. Nor is a take another project uses
+/// (a duplicate keeps its original's takes after the original is deleted). Returns how
+/// many went.
 pub fn sweep_orphaned_takes(projects: &Path, mdir: &Path) -> usize {
     let Ok(entries) = fs::read_dir(mdir) else {
         return 0;
     };
     let mut gone: HashMap<String, bool> = HashMap::new();
+    let mut referenced: Option<std::collections::HashSet<PathBuf>> = None;
     let mut removed = 0;
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -838,6 +841,10 @@ pub fn sweep_orphaned_takes(projects: &Path, mdir: &Path) -> usize {
             continue;
         }
         if let Some(canon) = owned_media_path_in(mdir, &entry.path().to_string_lossy()) {
+            let used = referenced.get_or_insert_with(|| collect_referenced_media(projects, ""));
+            if used.contains(&canon) {
+                continue;
+            }
             if fs::remove_file(&canon).is_ok() {
                 removed += 1;
             }
@@ -1982,6 +1989,35 @@ mod tests {
             recovering.exists(),
             "a journalled take is still being recovered"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_take_another_project_uses_outlives_the_project_it_was_recorded_for() {
+        let root = std::env::temp_dir().join(format!("reaper-dup-takes-{}", Uuid::new_v4()));
+        let (pdir, mdir) = (root.join("projects"), root.join("media"));
+        fs::create_dir_all(&pdir).unwrap();
+        fs::create_dir_all(&mdir).unwrap();
+        let shared = mdir.join("rec-orig.vo-aaa111.webm");
+        let unused = mdir.join("rec-orig.vo-bbb222.webm");
+        fs::write(&shared, b"take").unwrap();
+        fs::write(&unused, b"take").unwrap();
+        let copy: VideoProject = serde_json::from_value(serde_json::json!({
+            "backdrop": serde_json::to_value(BackdropConfig::default()).unwrap(),
+            "frame": serde_json::to_value(FrameStyle::default()).unwrap(),
+            "id": "rec-copy", "title": "t copy", "created_at": "2026-12-05T00:00:00Z",
+            "video_path": "/nonexistent.mp4", "width": 320, "height": 180, "fps": 30,
+            "duration_ms": 1000, "trim": {"start_ms": 0, "end_ms": 1000, "cuts": [], "speed": 1.0},
+            "zooms": [],
+            "smooth_cursor": false, "click_ripples": false, "show_keystrokes": false,
+            "cursor_scale": 1.0, "cursor_baked_in": true, "watermark": false,
+            "audio_mix": {"voiceovers": [{"id": "vo-1", "path": shared.to_string_lossy(), "start_ms": 0}]}
+        }))
+        .unwrap();
+        save_project_cas(&pdir, &ReaperProject::Video(copy), None).unwrap();
+        assert_eq!(sweep_orphaned_takes(&pdir, &mdir), 1);
+        assert!(shared.exists(), "the duplicate still plays it");
+        assert!(!unused.exists(), "nothing uses it and its project is gone");
         let _ = fs::remove_dir_all(&root);
     }
 
