@@ -16,6 +16,7 @@ import type {
   VideoProject,
 } from "./types";
 import type { BridgeExportEvent } from "./exportJobs";
+import { createBridgeHealth } from "./bridgeHealth";
 
 function bridgeBase(): string {
   if (
@@ -103,31 +104,107 @@ async function tryDesktopReauth(): Promise<boolean> {
   return reauthInFlight;
 }
 
-async function httpJson<T>(path: string, init?: RequestInit, retried = false): Promise<T> {
+/** A bridge call that got no answer in time. */
+export class BridgeTimeoutError extends Error {
+  constructor(message = "The engine took too long to answer. Try again.") {
+    super(message);
+    this.name = "BridgeTimeoutError";
+  }
+}
+
+/** A bridge call that couldn't reach the engine at all. */
+export class BridgeOfflineError extends Error {
+  constructor(cause?: unknown) {
+    super("Can’t reach the engine. Reaper keeps trying to reconnect.", { cause });
+    this.name = "BridgeOfflineError";
+  }
+}
+
+/** How long a call may take before it gives up, by kind of work. */
+export const BRIDGE_TIMEOUT_MS = {
+  /** Reads, saves and small commands: the engine answers these in well under a second. */
+  control: 15_000,
+  /** Work the person waits on: a region pick, a portal dialog, a stop that finalizes files. */
+  interactive: 4 * 60_000,
+  /** Heavy jobs: silence analysis, the audio mix. */
+  heavy: 10 * 60_000,
+  /** Speech to text over a long take. */
+  transcribe: 20 * 60_000,
+  /** File pickers, which wait for the person. */
+  picker: 30 * 60_000,
+} as const;
+
+export interface CallOptions {
+  /** Cancels the call; the promise rejects with an AbortError. */
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+type HttpInit = RequestInit & { timeoutMs?: number };
+
+export const bridgeHealth = createBridgeHealth({
+  probe: () => httpJson<RecordingStatus>("/api/status", { timeoutMs: 4000 }),
+});
+
+function isAbort(err: unknown): boolean {
+  return err instanceof DOMException && (err.name === "AbortError" || err.name === "TimeoutError");
+}
+
+async function httpJson<T>(path: string, init: HttpInit = {}, retried = false): Promise<T> {
+  const { timeoutMs = BRIDGE_TIMEOUT_MS.control, signal: callerSignal, ...rest } = init;
   const tok = getBridgeToken();
-  const extraHeaders = init?.headers as Record<string, string> | undefined;
+  const extraHeaders = rest.headers as Record<string, string> | undefined;
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     ...(tok ? { "X-Reaper-Token": tok } : undefined),
     ...extraHeaders,
   };
-  const res = await fetch(`${bridgeBase()}${path}`, {
-    credentials: "include",
-    ...init,
-    headers,
-  });
+  const timer = AbortSignal.timeout(timeoutMs);
+  const signal = callerSignal ? AbortSignal.any([callerSignal, timer]) : timer;
+  const cheap = timeoutMs <= BRIDGE_TIMEOUT_MS.control;
+  let res: Response;
+  try {
+    res = await fetch(`${bridgeBase()}${path}`, {
+      credentials: "include",
+      ...rest,
+      headers,
+      signal,
+    });
+  } catch (err) {
+    if (callerSignal?.aborted) throw err;
+    if (timer.aborted || isAbort(err)) {
+      if (cheap) bridgeHealth.report("down");
+      throw new BridgeTimeoutError();
+    }
+    bridgeHealth.report("down");
+    throw new BridgeOfflineError(err);
+  }
+  if (res.headers.get("content-type")?.includes("json")) bridgeHealth.report("up");
   if (res.status === 401 && !retried && (await tryDesktopReauth())) {
     return httpJson<T>(path, init, true);
   }
-  if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as {
-      error?: string;
-      current_revision?: number;
-      fallback_gaps?: FallbackGap[];
-    };
-    throw new BridgeHttpError(err.error ?? "", res.status, err.current_revision, err.fallback_gaps);
+  try {
+    if (!res.ok) {
+      const err = (await res.json().catch((e: unknown) => {
+        if (isAbort(e)) throw e;
+        return {};
+      })) as {
+        error?: string;
+        current_revision?: number;
+        fallback_gaps?: FallbackGap[];
+      };
+      throw new BridgeHttpError(
+        err.error ?? "",
+        res.status,
+        err.current_revision,
+        err.fallback_gaps,
+      );
+    }
+    return (await res.json()) as T;
+  } catch (err) {
+    if (callerSignal?.aborted || !isAbort(err)) throw err;
+    throw new BridgeTimeoutError();
   }
-  return res.json() as Promise<T>;
 }
 
 export async function fetchCapabilities(): Promise<CaptureCapabilities> {
@@ -170,6 +247,21 @@ export async function fetchCameras(): Promise<CameraInventory> {
 }
 
 const FILMSTRIP_BUSY_RETRIES = 40;
+
+/** Waits `ms`, or less if `signal` aborts first; resolves to whether the wait ran out. */
+export function waitUnlessAborted(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const done = (ran: boolean) => {
+      window.clearTimeout(id);
+      signal.removeEventListener("abort", onAbort);
+      resolve(ran);
+    };
+    const onAbort = () => done(false);
+    const id = window.setTimeout(() => done(true), ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
 const FILMSTRIP_BUSY_WAIT_MS = 1500;
 
 /** The take's filmstrip grid; the bridge makes it on first ask, answering 503 while it works. */
@@ -181,11 +273,12 @@ export async function fetchProjectFilmstrip(
   try {
     return await httpJson<FilmstripGrid | null>(
       `/api/projects/${encodeURIComponent(projectId)}/filmstrip`,
+      { signal, timeoutMs: 30_000 },
     );
   } catch (err) {
     if (signal.aborted || retries <= 0) return null;
     if (!(err instanceof BridgeHttpError) || err.status !== 503) return null;
-    await new Promise((resolve) => window.setTimeout(resolve, FILMSTRIP_BUSY_WAIT_MS));
+    if (!(await waitUnlessAborted(FILMSTRIP_BUSY_WAIT_MS, signal))) return null;
     return fetchProjectFilmstrip(projectId, signal, retries - 1);
   }
 }
@@ -219,6 +312,7 @@ export async function fetchProjectTelemetry(projectId: string): Promise<Telemetr
 export async function renderAudioMixRemote(
   projectId: string,
   config: import("./types").AudioMixConfig,
+  opts: CallOptions = {},
 ): Promise<{
   preview_audio_path: string | null;
   lufs: number | null;
@@ -228,6 +322,8 @@ export async function renderAudioMixRemote(
   return httpJson(`/api/projects/${encodeURIComponent(projectId)}/audio-mix`, {
     method: "POST",
     body: JSON.stringify(config),
+    timeoutMs: BRIDGE_TIMEOUT_MS.heavy,
+    ...opts,
   });
 }
 
@@ -253,10 +349,16 @@ export async function requestPreviewVideo(projectId: string): Promise<{ started:
   return httpJson(`/api/projects/${encodeURIComponent(projectId)}/preview`, { method: "POST" });
 }
 
-export async function analyzeVideoRemote(projectId: string, apply = true): Promise<AnalysisReport> {
+export async function analyzeVideoRemote(
+  projectId: string,
+  apply = true,
+  opts: CallOptions = {},
+): Promise<AnalysisReport> {
   return httpJson<AnalysisReport>(`/api/projects/${encodeURIComponent(projectId)}/analyze`, {
     method: "POST",
     body: JSON.stringify({ apply }),
+    timeoutMs: BRIDGE_TIMEOUT_MS.heavy,
+    ...opts,
   });
 }
 
@@ -337,6 +439,7 @@ export async function takeScreenshot(
   return httpJson<ScreenshotProject>("/api/screenshot", {
     method: "POST",
     body: JSON.stringify(opts),
+    timeoutMs: BRIDGE_TIMEOUT_MS.interactive,
   });
 }
 
@@ -354,11 +457,16 @@ export async function startRecording(opts: {
   return httpJson<RecordingStatus>("/api/record/start", {
     method: "POST",
     body: JSON.stringify(opts),
+    timeoutMs: BRIDGE_TIMEOUT_MS.interactive,
   });
 }
 
 export async function stopRecording(): Promise<VideoProject> {
-  return httpJson<VideoProject>("/api/record/stop", { method: "POST", body: "{}" });
+  return httpJson<VideoProject>("/api/record/stop", {
+    method: "POST",
+    body: "{}",
+    timeoutMs: BRIDGE_TIMEOUT_MS.interactive,
+  });
 }
 
 export async function togglePauseRecording(): Promise<RecordingStatus> {
@@ -375,6 +483,7 @@ export async function startReplayBuffer(opts: {
   return httpJson<RecordingStatus>("/api/replay/start", {
     method: "POST",
     body: JSON.stringify(opts),
+    timeoutMs: BRIDGE_TIMEOUT_MS.interactive,
   });
 }
 
@@ -382,6 +491,7 @@ export async function saveReplayBuffer(): Promise<{ ok: boolean; dir: string }> 
   return httpJson<{ ok: boolean; dir: string }>("/api/replay/save", {
     method: "POST",
     body: "{}",
+    timeoutMs: BRIDGE_TIMEOUT_MS.interactive,
   });
 }
 
@@ -406,6 +516,7 @@ export async function saveProjectRemote(
     body,
     keepalive,
     headers,
+    timeoutMs: 30_000,
   });
 }
 
@@ -413,10 +524,13 @@ export async function ocrImageRemote(
   imagePath: string,
   copy = true,
   dataUrl?: string,
+  opts: CallOptions = {},
 ): Promise<{ text: string; copied: boolean }> {
   return httpJson("/api/ocr", {
     method: "POST",
     body: JSON.stringify(dataUrl ? { data_url: dataUrl, copy } : { image_path: imagePath, copy }),
+    timeoutMs: 2 * 60_000,
+    ...opts,
   });
 }
 
@@ -429,6 +543,7 @@ export async function exportPng(
     return await httpJson("/api/export/png", {
       method: "POST",
       body: JSON.stringify({ data_url: dataUrl, filename, copy }),
+      timeoutMs: 60_000,
     });
   } catch (err) {
     if (copy && navigator.clipboard && "ClipboardItem" in window) {
@@ -457,6 +572,7 @@ export async function exportPngBlob(
       method: "POST",
       body: png,
       headers: { "Content-Type": "image/png" },
+      timeoutMs: 60_000,
     });
   } catch (err) {
     if (copy && navigator.clipboard && "ClipboardItem" in window) {
@@ -486,6 +602,7 @@ export async function pickAudioFile(): Promise<PickedFile> {
     const res = await httpJson<Partial<PickedFile>>("/api/dialog/pick-audio", {
       method: "POST",
       body: "{}",
+      timeoutMs: BRIDGE_TIMEOUT_MS.picker,
     });
     return {
       supported: res.supported !== false,
@@ -512,6 +629,7 @@ export async function startVideoExport(
   acceptFallbackGaps: boolean,
 ): Promise<{ job: number }> {
   return httpJson("/api/export/video/start", {
+    timeoutMs: 60_000,
     method: "POST",
     body: JSON.stringify({
       project_id: projectId,
@@ -545,6 +663,7 @@ export async function pickImageFile(): Promise<PickedFile> {
   const res = await httpJson<Partial<PickedFile>>("/api/dialog/pick-image", {
     method: "POST",
     body: "{}",
+    timeoutMs: BRIDGE_TIMEOUT_MS.picker,
   });
   return {
     supported: res.supported !== false,
@@ -556,11 +675,14 @@ export async function pickImageFile(): Promise<PickedFile> {
 /** With `draft`, the bridge returns the captions without saving them over the current ones. */
 export async function transcribeVideoRemote(
   projectId: string,
-  opts: { draft?: boolean } = {},
+  opts: { draft?: boolean } & CallOptions = {},
 ): Promise<{ captions: CaptionCue[]; revision?: number; draft?: boolean }> {
+  const { draft, ...call } = opts;
   return httpJson(`/api/projects/${encodeURIComponent(projectId)}/transcribe`, {
     method: "POST",
-    body: JSON.stringify({ draft: Boolean(opts.draft) }),
+    body: JSON.stringify({ draft: Boolean(draft) }),
+    timeoutMs: BRIDGE_TIMEOUT_MS.transcribe,
+    ...call,
   });
 }
 
@@ -608,7 +730,7 @@ export async function uploadVoiceOver(projectId: string, take: Blob): Promise<st
       method: "POST",
       headers: { "Content-Type": type },
       body: take,
-      signal: AbortSignal.timeout(VOICEOVER_UPLOAD_TIMEOUT_MS),
+      timeoutMs: VOICEOVER_UPLOAD_TIMEOUT_MS,
     },
   );
   return res.path;

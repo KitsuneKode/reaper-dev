@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import { useTimeout } from "../../hooks/useTimeout";
-import { shortcutMayAct, spacePlays } from "../../lib/keyScope";
+import { scopeMayEdit, shortcutMayAct, spacePlays, stepOut } from "../../lib/keyScope";
 import { commandFor, type VideoKeyActions } from "./bindings";
 import { HOLD_MS, SKIP_MS } from "./constants";
 
@@ -9,8 +9,16 @@ export type { VideoKeyActions } from "./bindings";
 const ARROW_REPEAT_MS = 160;
 const SEEK_RUN_MS = 1000;
 
+/** Where the editor's selection lives: Delete and Duplicate act only from these panels. */
+export const EDIT_SCOPES = ["timeline", "stage"] as const;
+
 function handleHistoryKey(e: KeyboardEvent, a: VideoKeyActions): boolean {
   if (!(e.ctrlKey || e.metaKey) || e.altKey) return false;
+  if (e.code === "KeyD" && !e.shiftKey) {
+    if (scopeMayEdit(e.target, EDIT_SCOPES) && !e.repeat && a.duplicateSelected())
+      e.preventDefault();
+    return true;
+  }
   if (e.code === "KeyZ") {
     e.preventDefault();
     if (e.shiftKey) a.redo();
@@ -38,10 +46,10 @@ function handleCommandKey(e: KeyboardEvent, a: VideoKeyActions) {
     return;
   }
   if (e.code === "Delete" || e.code === "Backspace") {
-    if (a.deleteSelected()) e.preventDefault();
+    if (scopeMayEdit(e.target, EDIT_SCOPES) && a.deleteSelected()) e.preventDefault();
     return;
   }
-  if (e.code === "Escape" && !document.fullscreenElement) a.escape();
+  if (e.code === "Escape" && !document.fullscreenElement && !a.escape()) stepOut(e.target);
 }
 
 export function useVideoKeyboard(actions: VideoKeyActions) {

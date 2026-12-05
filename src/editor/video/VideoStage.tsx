@@ -13,6 +13,9 @@ import type { MarkEdits } from "./useMarkEdits";
 import type { VideoEdits } from "./useVideoEdits";
 import type { VideoPlayer } from "./useVideoPlayer";
 import { useStagePointer } from "./useStagePointer";
+import { ScopedContextMenu } from "../../components/ScopedContextMenu";
+import type { EditorNote } from "../../hooks/useEditorNote";
+import { exportFrame, frameFileName, stageMenu } from "./stageMenu";
 
 interface VideoStageProps {
   player: VideoPlayer;
@@ -26,6 +29,7 @@ interface VideoStageProps {
   safeArea?: boolean;
   quality?: PreviewQuality;
   statsOpen?: boolean;
+  onNote: (note: EditorNote) => void;
 }
 
 function stageInset(el: HTMLElement, width: number): number {
@@ -92,6 +96,7 @@ export function VideoStage({
   safeArea = false,
   quality = "auto",
   statsOpen = false,
+  onNote,
 }: VideoStageProps) {
   const { stageRef, canvasRef, playheadRef, renderAt } = player;
   const box = useFitBox(stageRef, geo.outW, geo.outH, stageInset);
@@ -106,41 +111,59 @@ export function VideoStage({
     renderAt(playheadRef.current);
   }, [box.w, geo.outW, geo.outH, quality, renderAt, canvasRef, playheadRef]);
 
+  const frame = (copy: boolean) => {
+    const name = frameFileName(project.title, project.id, playheadRef.current);
+    void exportFrame(canvasRef.current, name, copy, onNote);
+  };
+  const resolveMenu = () =>
+    stageMenu({
+      playing: player.playing,
+      atMs: playheadRef.current,
+      togglePlay: player.togglePlay,
+      copyFrame: () => frame(true),
+      saveFrame: () => frame(false),
+      toggleFullscreen: player.toggleFullscreen,
+      addZoom: edits.addZoomAtPlayhead,
+      addMark: marks.addMarkAtPlayhead,
+    });
+
   return (
-    <div ref={stageRef} className="stage ve-stage">
-      <div className="relative" style={{ width: box.w, height: box.h }}>
-        <canvas
-          ref={canvasRef}
-          aria-label="Preview. Space plays, hold for 2×."
-          className="ve-canvas"
-          style={{ cursor: aim ? "crosshair" : "default", touchAction: "none" }}
-          onPointerDown={pointer.onPointerDown}
-          onPointerMove={pointer.onPointerMove}
-          onPointerUp={pointer.onPointerUp}
-          onPointerCancel={pointer.onPointerCancel}
-          onLostPointerCapture={pointer.onPointerCancel}
-          onDoubleClick={player.toggleFullscreen}
-        />
-        {aim && <div className="ve-aim" style={aim} />}
-        <SafeAreaOverlay geo={geo} format={format} visible={safeArea && geo.safeActive} />
-        {!player.playing && !player.comparing && (project.annotations?.length ?? 0) > 0 && (
-          <RedactionOverlay
-            player={player}
-            project={project}
-            geo={geo}
-            selectedId={selectedMarkId}
-            marks={marks}
-            width={box.w}
+    <ScopedContextMenu scope="stage" className="contents" resolve={resolveMenu}>
+      <div ref={stageRef} className="stage ve-stage">
+        <div className="relative" style={{ width: box.w, height: box.h }}>
+          <canvas
+            ref={canvasRef}
+            aria-label="Preview. Space plays, hold for 2×."
+            className="ve-canvas"
+            style={{ cursor: aim ? "crosshair" : "default", touchAction: "none" }}
+            onPointerDown={pointer.onPointerDown}
+            onPointerMove={pointer.onPointerMove}
+            onPointerUp={pointer.onPointerUp}
+            onPointerCancel={pointer.onPointerCancel}
+            onLostPointerCapture={pointer.onPointerCancel}
+            onDoubleClick={player.toggleFullscreen}
           />
+          {aim && <div className="ve-aim" style={aim} />}
+          <SafeAreaOverlay geo={geo} format={format} visible={safeArea && geo.safeActive} />
+          {!player.playing && !player.comparing && (project.annotations?.length ?? 0) > 0 && (
+            <RedactionOverlay
+              player={player}
+              project={project}
+              geo={geo}
+              selectedId={selectedMarkId}
+              marks={marks}
+              width={box.w}
+            />
+          )}
+        </div>
+        <StageHints player={player} aiming={aim !== null} markSelected={selectedMarkId !== null} />
+        {statsOpen && <PreviewStats player={player} />}
+        {player.showSpinner && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-white">
+            <Spinner className="size-6" />
+          </div>
         )}
       </div>
-      <StageHints player={player} aiming={aim !== null} markSelected={selectedMarkId !== null} />
-      {statsOpen && <PreviewStats player={player} />}
-      {player.showSpinner && (
-        <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-white">
-          <Spinner className="size-6" />
-        </div>
-      )}
-    </div>
+    </ScopedContextMenu>
   );
 }

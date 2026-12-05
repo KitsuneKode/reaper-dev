@@ -68,10 +68,15 @@ function bucketPeaks(data: Float32Array, n: number): number[] {
   return max > 0 ? peaks.map((p) => Math.sqrt(p / max)) : peaks;
 }
 
+/** How long a waveform's audio or a filmstrip image may take to download. */
+const MEDIA_LOAD_TIMEOUT_MS = 60_000;
+
 async function decodePeaks(url: string, signal: AbortSignal, n = 600): Promise<number[] | null> {
   const AC = audioContextCtor();
   if (!AC) return null;
-  const res = await window.fetch(url, { signal });
+  const res = await window.fetch(url, {
+    signal: AbortSignal.any([signal, AbortSignal.timeout(MEDIA_LOAD_TIMEOUT_MS)]),
+  });
   if (!res.ok) return null;
   const buf = await res.arrayBuffer();
   const ctx = new AC();
@@ -221,7 +226,11 @@ export async function loadFilmstrip(
   const grid = await fetchProjectFilmstrip(project.id, signal);
   const remote = grid ? mediaUrl(grid.path) : null;
   if (!grid || !remote || signal.aborted) return null;
-  const res = await window.fetch(remote, { signal }).catch(() => null);
+  const res = await window
+    .fetch(remote, {
+      signal: AbortSignal.any([signal, AbortSignal.timeout(MEDIA_LOAD_TIMEOUT_MS)]),
+    })
+    .catch(() => null);
   if (!res?.ok || signal.aborted) return null;
   const blob = await res.blob();
   const image = await createImageBitmap(blob).catch(() => null);

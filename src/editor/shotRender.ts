@@ -395,10 +395,24 @@ export async function encodeShotPng(input: ShotInput): Promise<Blob> {
 }
 
 /** Decodes a screenshot off the main thread. Falls back to an <img> where fetch can't reach. */
+/** How long a screenshot's pixels may take to arrive before the editor says it failed. */
+export const SOURCE_LOAD_TIMEOUT_MS = 30_000;
+
+function decodeWithin(img: HTMLImageElement, ms: number): Promise<void> {
+  let timer = 0;
+  const late = new Promise<never>((_, reject) => {
+    timer = window.setTimeout(() => {
+      img.src = "";
+      reject(new Error("The screenshot took too long to load. Try again."));
+    }, ms);
+  });
+  return Promise.race([img.decode(), late]).finally(() => window.clearTimeout(timer));
+}
+
 export async function loadShotSource(url: string, maxWidth?: number): Promise<ShotSource> {
   if (typeof createImageBitmap === "function") {
     try {
-      const res = await fetch(url);
+      const res = await fetch(url, { signal: AbortSignal.timeout(SOURCE_LOAD_TIMEOUT_MS) });
       if (res.ok) {
         const blob = await res.blob();
         if (!maxWidth) return await createImageBitmap(blob);
@@ -420,6 +434,6 @@ export async function loadShotSource(url: string, maxWidth?: number): Promise<Sh
   img.crossOrigin = "anonymous";
   img.decoding = "async";
   img.src = url;
-  await img.decode();
+  await decodeWithin(img, SOURCE_LOAD_TIMEOUT_MS);
   return img;
 }

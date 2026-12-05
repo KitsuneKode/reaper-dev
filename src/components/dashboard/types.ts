@@ -41,6 +41,10 @@ export interface DashboardProps {
   onToggleAutoZoom: () => void;
   onOpenProject: (id: string) => void;
   onDeleteProject: (id: string) => void;
+  /** Deletes several at once, with one Undo. */
+  onDeleteProjects: (ids: readonly string[]) => void;
+  onRenameProject: (id: string, title: string) => void;
+  onDuplicateProject: (id: string) => void;
   onUpdateProject: (p: ReaperProject) => void;
   onExportProject: (id: string) => void;
   onToast: ToastFn;

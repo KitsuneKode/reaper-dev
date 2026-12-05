@@ -1544,6 +1544,23 @@
     box-shadow: inset 0 0 0 1px var(--frame-line-hover);
   }
 
+  .rec-card[data-selected] .rec-poster::after,
+  .shot-card[data-selected] .shot-frame::after {
+    box-shadow:
+      inset 0 0 0 2px var(--primary),
+      inset 0 0 0 3px var(--frame-line);
+  }
+
+  .rec-card[data-selected] .card-title,
+  .shot-card[data-selected] .card-title {
+    color: var(--primary-ink);
+  }
+
+  [data-key-scope]:focus-visible {
+    outline: 2px solid color-mix(in oklab, var(--ring) 45%, transparent);
+    outline-offset: -2px;
+  }
+
   @media (hover: hover) {
     .rec-card:hover .rec-poster::after,
     .shot-card:hover .shot-frame::after {

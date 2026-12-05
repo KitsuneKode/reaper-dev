@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  bridgeHealth,
   BridgeHttpError,
   fetchCapabilities,
   fetchProjectTelemetry,
@@ -29,9 +30,9 @@ export const OFFLINE_CAPABILITIES: CaptureCapabilities = {
   bridge_connected: false,
 };
 
+/** Projects removed from the list and waiting out their Undo before the engine deletes them. */
 export interface PendingDelete {
-  project: ReaperProject;
-  index: number;
+  items: { project: ReaperProject; index: number }[];
   timer: number;
 }
 
@@ -126,7 +127,7 @@ export function useStudioLibrary({ enabled, showToast, refreshStatus }: LibraryD
           queue.setRevision(p.id, p.revision);
       }
       const pending = pendingDeleteRef.current;
-      const hiddenIds = new Set(pending ? [pending.project.id] : []);
+      const hiddenIds = new Set(pending ? pending.items.map((i) => i.project.id) : []);
       setProjects((prev) =>
         mergeCatalog(prev, disk, { isDirty: queue.isDirty, isSample: isSampleProject, hiddenIds }),
       );
@@ -170,7 +171,12 @@ export function useStudioLibrary({ enabled, showToast, refreshStatus }: LibraryD
     const timer = window.setInterval(poll, SYNC_POLL_MS);
     window.addEventListener("focus", poll);
     document.addEventListener("visibilitychange", poll);
+    const stopReconnect = bridgeHealth.onReconnect(() => {
+      void fetchCapabilities().then(setCapabilities);
+      void refreshCatalog(null).catch(() => undefined);
+    });
     return () => {
+      stopReconnect();
       window.clearInterval(timer);
       window.removeEventListener("focus", poll);
       document.removeEventListener("visibilitychange", poll);

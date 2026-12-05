@@ -1,4 +1,4 @@
-import { type RefObject, useCallback, useMemo, useState } from "react";
+import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   analyzeVideoRemote,
   fetchCurrentWallpaper,
@@ -60,6 +60,42 @@ const DEMO_CAPTIONS: CaptionCue[] = [
 
 const isRecorded = (p: VideoProject) => !p.demo_mode && Boolean(p.video_path);
 
+export type TaskKind = "analyze" | "mix" | "transcribe";
+
+const TASK_STOPPED: Record<TaskKind, string> = {
+  analyze: "Stopped looking for pauses",
+  mix: "Stopped the mix",
+  transcribe: "Stopped making captions",
+};
+
+function wasCancelled(err: unknown, signal: AbortSignal): boolean {
+  return signal.aborted || (err instanceof DOMException && err.name === "AbortError");
+}
+
+/** One cancellable run per kind of task; starting one again cancels the run before it. */
+function useTaskRuns() {
+  const runs = useRef<Partial<Record<TaskKind, AbortController>>>({});
+  useEffect(() => {
+    const current = runs.current;
+    return () => {
+      for (const c of Object.values(current)) c?.abort();
+    };
+  }, []);
+  const begin = useCallback((kind: TaskKind) => {
+    runs.current[kind]?.abort();
+    const c = new AbortController();
+    runs.current[kind] = c;
+    return c.signal;
+  }, []);
+  const end = useCallback((kind: TaskKind, signal: AbortSignal) => {
+    if (runs.current[kind]?.signal === signal) delete runs.current[kind];
+  }, []);
+  const cancel = useCallback((kind: TaskKind) => {
+    runs.current[kind]?.abort();
+  }, []);
+  return { begin, end, cancel };
+}
+
 function subtitleFileName(p: VideoProject, format: SubtitleFormat): string {
   const stem = (p.title || p.id).replaceAll(/[^\w.-]+/g, "-").replaceAll(/^-+|-+$/g, "");
   return `${stem || "captions"}.${format}`;
@@ -93,6 +129,8 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
     cues: CaptionCue[];
   } | null>(null);
   const [backdropBusy, setBackdropBusy] = useState<"wallpaper" | "image" | null>(null);
+  const runs = useTaskRuns();
+  const cancelTask = runs.cancel;
 
   const applyWallpaper = useCallback(async () => {
     setBackdropBusy("wallpaper");
@@ -162,8 +200,10 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
       return;
     }
     setAnalyzing(true);
+    const signal = runs.begin("analyze");
     try {
-      const rep = await analyzeVideoRemote(p.id, false);
+      const rep = await analyzeVideoRemote(p.id, false, { signal });
+      if (projectRef.current.id !== p.id) return;
       const cur = projectRef.current;
       const cuts = uniqueCuts(rep.cuts.map((c): [number, number] => [c.start_ms, c.end_ms]));
       updateProject({
@@ -172,11 +212,14 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
       });
       if (cuts.length === 0) showNote({ text: "No pauses long enough to cut" });
     } catch (err) {
-      showNote({ text: errorText(err, "Couldn’t analyze the audio. Try again."), error: true });
+      if (wasCancelled(err, signal)) showNote({ text: TASK_STOPPED.analyze });
+      else
+        showNote({ text: errorText(err, "Couldn’t analyze the audio. Try again."), error: true });
     } finally {
+      runs.end("analyze", signal);
       setAnalyzing(false);
     }
-  }, [projectRef, showNote, updateProject]);
+  }, [projectRef, runs, showNote, updateProject]);
 
   const masterMix = useCallback(async () => {
     const p = projectRef.current;
@@ -185,8 +228,10 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
       return;
     }
     setMixing(true);
+    const signal = runs.begin("mix");
     try {
-      const res = await renderAudioMixRemote(p.id, p.audio_mix ?? DEFAULT_AUDIO_MIX);
+      const res = await renderAudioMixRemote(p.id, p.audio_mix ?? DEFAULT_AUDIO_MIX, { signal });
+      if (projectRef.current.id !== p.id) return;
       updateProject({
         preview_audio_path: res.preview_audio_path,
         ...(typeof res.revision === "number" ? { revision: res.revision } : {}),
@@ -196,11 +241,13 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
       const lufs = typeof res.lufs === "number" ? ` · ${res.lufs.toFixed(1)} LUFS` : "";
       showNote({ text: `Studio audio mix ready${lufs}` });
     } catch (err) {
-      showNote({ text: errorText(err, "Couldn’t mix the audio. Try again."), error: true });
+      if (wasCancelled(err, signal)) showNote({ text: TASK_STOPPED.mix });
+      else showNote({ text: errorText(err, "Couldn’t mix the audio. Try again."), error: true });
     } finally {
+      runs.end("mix", signal);
       setMixing(false);
     }
-  }, [bumpMix, projectRef, showNote, updateProject]);
+  }, [bumpMix, projectRef, runs, showNote, updateProject]);
 
   const generateCaptions = useCallback(async () => {
     const p = projectRef.current;
@@ -215,8 +262,9 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
       return;
     }
     setTranscribing(true);
+    const signal = runs.begin("transcribe");
     try {
-      const res = await transcribeVideoRemote(p.id, { draft: hasCaptions });
+      const res = await transcribeVideoRemote(p.id, { draft: hasCaptions, signal });
       if (projectRef.current.id !== p.id) return;
       if (hasCaptions) {
         setCaptionDraft({ projectId: p.id, cues: res.captions });
@@ -234,11 +282,13 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
             : "No speech detected in audio",
       });
     } catch (err) {
-      showNote({ text: errorText(err, "Couldn’t make captions. Try again."), error: true });
+      if (wasCancelled(err, signal)) showNote({ text: TASK_STOPPED.transcribe });
+      else showNote({ text: errorText(err, "Couldn’t make captions. Try again."), error: true });
     } finally {
+      runs.end("transcribe", signal);
       setTranscribing(false);
     }
-  }, [projectRef, showNote, updateProject]);
+  }, [projectRef, runs, showNote, updateProject]);
 
   const acceptCaptionDraft = useCallback(() => {
     if (!captionDraft || captionDraft.projectId !== projectRef.current.id) return;
@@ -292,8 +342,10 @@ export function useVideoTasks({ projectRef, updateProject, showNote, bumpMix }: 
       applyWallpaper,
       pickBackdropImage,
       exportSubtitles,
+      cancelTask,
     }),
     [
+      cancelTask,
       analyzing,
       mixing,
       mixLoudness,

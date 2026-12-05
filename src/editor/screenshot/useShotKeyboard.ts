@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import { isActivatable } from "../../lib/dom";
-import { shortcutMayAct } from "../../lib/keyScope";
+import { scopeMayEdit, shortcutMayAct } from "../../lib/keyScope";
 import type { AnnotationTool } from "../../lib/types";
 import { toolForKey } from "./constants";
 
@@ -27,6 +27,9 @@ function handleModifierKey(e: KeyboardEvent, a: ShotKeyActions): boolean {
   return true;
 }
 
+/** Where the screenshot editor's selected mark lives; Delete acts only from here. */
+const SHOT_EDIT_SCOPES = ["stage"] as const;
+
 function handlePlainKey(e: KeyboardEvent, a: ShotKeyActions) {
   if (e.key === "Enter") {
     if (e.repeat || isActivatable(e.target)) return;
@@ -35,7 +38,7 @@ function handlePlainKey(e: KeyboardEvent, a: ShotKeyActions) {
     return;
   }
   if (e.key === "Delete" || e.key === "Backspace") {
-    if (a.deleteSelected()) e.preventDefault();
+    if (scopeMayEdit(e.target, SHOT_EDIT_SCOPES) && a.deleteSelected()) e.preventDefault();
     return;
   }
   if (e.key === "Escape") {

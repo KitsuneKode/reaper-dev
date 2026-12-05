@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { fetchStatus } from "../lib/bridge";
 import type { RecordingStatus } from "../lib/types";
 
@@ -15,8 +15,15 @@ export const IDLE_STATUS: RecordingStatus = {
 
 export function useRecordingStatus() {
   const [status, setStatus] = useState<RecordingStatus>(IDLE_STATUS);
+  const inFlight = useRef(false);
   const refresh = useCallback(() => {
-    void fetchStatus().then(setStatus);
+    if (inFlight.current) return;
+    inFlight.current = true;
+    void fetchStatus()
+      .then(setStatus)
+      .finally(() => {
+        inFlight.current = false;
+      });
   }, []);
 
   useEffect(() => {

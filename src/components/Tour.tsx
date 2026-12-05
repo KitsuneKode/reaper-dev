@@ -11,6 +11,9 @@ const CARD_W = 300;
 const MODAL =
   '[data-slot="dialog-content"], [data-slot="sheet-content"], [data-slot="alert-dialog-content"]';
 
+/** A menu opened over the tour keeps Esc and the arrows for itself. */
+const OPEN_MENU = '[role="menu"][data-open]';
+
 const focusOnMount = (el: HTMLButtonElement | null) => el?.focus({ preventScroll: true });
 
 function findTarget(step: TourStep): HTMLElement | null {
@@ -103,6 +106,7 @@ export function Tour({ name, onClose }: { name: TourName; onClose: () => void })
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (document.querySelector(OPEN_MENU)) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();

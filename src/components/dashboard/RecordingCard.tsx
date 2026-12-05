@@ -1,5 +1,5 @@
 import { SquarePen, Trash2, Upload } from "lucide-react";
-import { type PointerEvent, useEffect, useRef, useState } from "react";
+import { type MouseEvent, type PointerEvent, useEffect, useRef, useState } from "react";
 import { revealPathOf } from "../../lib/files";
 import { isSampleProject } from "../../lib/presets";
 import { formatDuration } from "../../lib/spring";
@@ -13,7 +13,10 @@ import type { ToastFn } from "./types";
 interface RecordingCardProps {
   project: VideoProject;
   canReveal: boolean;
+  selected: boolean;
   onOpen: () => void;
+  /** Selects on a Ctrl or Shift click and says so; a plain click opens instead. */
+  onPick: (e: MouseEvent) => boolean;
   onExport: () => void;
   onDelete: () => void;
   onToast: ToastFn;
@@ -50,7 +53,9 @@ function usePosterScrub() {
 export function RecordingCard({
   project,
   canReveal,
+  selected,
   onOpen,
+  onPick,
   onExport,
   onDelete,
   onToast,
@@ -59,14 +64,21 @@ export function RecordingCard({
   const sample = isSampleProject(project);
   const revealPath = canReveal ? revealPathOf(project) : null;
   const title = project.title || "Untitled";
+  const activate = (e: MouseEvent) => {
+    if (!onPick(e)) onOpen();
+  };
 
   return (
-    <li className="rec-card select-none" data-project-id={project.id}>
+    <li
+      className="rec-card select-none"
+      data-project-id={project.id}
+      data-selected={selected ? "true" : undefined}
+    >
       <button
         type="button"
         className="rec-poster"
-        aria-label={`Open ${title}`}
-        onClick={onOpen}
+        aria-label={`Open ${title}${selected ? ", selected" : ""}`}
+        onClick={activate}
         onPointerMove={onPointerMove}
         onPointerLeave={onPointerLeave}
       >
@@ -83,7 +95,7 @@ export function RecordingCard({
       </button>
       <div className="card-meta">
         <Hint label={title}>
-          <button type="button" className="card-title" onClick={onOpen}>
+          <button type="button" className="card-title" onClick={activate}>
             {title}
           </button>
         </Hint>

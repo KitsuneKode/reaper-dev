@@ -21,6 +21,7 @@ import { useMarkEdits } from "./video/useMarkEdits";
 import { useVideoEdits } from "./video/useVideoEdits";
 import { useVideoHistory } from "./video/useVideoHistory";
 import { useVideoKeyboard } from "./video/useVideoKeyboard";
+import { useTimelineEdits } from "./video/useTimelineEdits";
 import { useVideoPlayer } from "./video/useVideoPlayer";
 import { useVideoTasks } from "./video/useVideoTasks";
 import { useZoomSelection } from "./video/useZoomSelection";
@@ -108,6 +109,7 @@ export function VideoEditor({
     updateProject: edits.updateProject,
     onFocus: focusCanvas,
   });
+  const timelineEdits = useTimelineEdits({ player, edits, marks, selection });
   const tasks = useVideoTasks({
     projectRef: player.projectRef,
     updateProject: history.updateProject,
@@ -186,7 +188,7 @@ export function VideoEditor({
     ],
   );
 
-  const voiceToggle = useRef<(() => void) | null>(null);
+  const voiceToggleRef = useRef<(() => void) | null>(null);
   useVideoKeyboard({
     undo: history.undo,
     redo: history.redo,
@@ -211,9 +213,10 @@ export function VideoEditor({
     addSpeedRampAtPlayhead: edits.addSpeedRampAtPlayhead,
     addCaptionAtPlayhead: edits.addCaptionAtPlayhead,
     addMarkAtPlayhead: marks.addMarkAtPlayhead,
-    toggleVoiceOver: () => voiceToggle.current?.(),
+    toggleVoiceOver: () => voiceToggleRef.current?.(),
     jumpMarker: edits.jumpMarker,
     deleteSelected: () => marks.deleteSelectedMark() || edits.deleteSelectedZoom(),
+    duplicateSelected: () => timelineEdits.duplicateSelected(),
     escape: edits.escape,
     compare: player.setCompare,
     toggleStats: () => setStatsOpen((open) => !open),
@@ -241,7 +244,7 @@ export function VideoEditor({
         onNote={showNote}
       />
       <div className="ve-body">
-        <section className="ve-player" aria-label="Player" data-space-plays>
+        <section className="ve-player" aria-label="Player" data-space-plays data-key-scope="stage">
           <VideoStage
             player={player}
             edits={edits}
@@ -254,6 +257,7 @@ export function VideoEditor({
             safeArea={safeArea}
             quality={quality}
             statsOpen={statsOpen}
+            onNote={showNote}
           />
           <VideoTransport
             player={player}
@@ -281,8 +285,9 @@ export function VideoEditor({
           peaks={peaks}
           filmstrip={filmstrip}
           onFlushSave={onFlushSave}
-          voiceToggle={voiceToggle}
+          voiceToggleRef={voiceToggleRef}
           onUndo={history.undo}
+          spans={timelineEdits}
         />
       </div>
     </div>

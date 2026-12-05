@@ -249,15 +249,15 @@ function StudioMixGroup({ project, tasks, monitor }: InspectorContext) {
       <Button
         variant="secondary"
         className="w-full"
-        disabled={tasks.mixing}
-        onClick={() => void tasks.masterMix()}
+        aria-busy={tasks.mixing}
+        onClick={() => (tasks.mixing ? tasks.cancelTask("mix") : void tasks.masterMix())}
       >
         {tasks.mixing ? (
           <Spinner data-icon="inline-start" />
         ) : (
           <Wand2 data-icon="inline-start" className="jiggle-icon" strokeWidth={1.75} />
         )}
-        {tasks.mixing ? "Mastering…" : "Master studio mix"}
+        {tasks.mixing ? "Mastering… Stop" : "Master studio mix"}
       </Button>
       <MixReadout loudness={loudness} monitor={monitor} />
     </InspectorGroup>
@@ -287,7 +287,7 @@ function captionLabel(n: number): string {
 }
 
 function generateLabel(transcribing: boolean, hasCaptions: boolean): string {
-  if (transcribing) return "Transcribing audio…";
+  if (transcribing) return "Transcribing… Stop";
   return hasCaptions ? "Regenerate captions" : "Generate local captions";
 }
 
@@ -302,8 +302,10 @@ function GenerateCaptionsButton({
     <Button
       variant="secondary"
       className="w-full"
-      disabled={tasks.transcribing}
-      onClick={() => void tasks.generateCaptions()}
+      aria-busy={tasks.transcribing}
+      onClick={() =>
+        tasks.transcribing ? tasks.cancelTask("transcribe") : void tasks.generateCaptions()
+      }
     >
       {tasks.transcribing ? (
         <Spinner data-icon="inline-start" />
