@@ -15,6 +15,7 @@
     "tokens:check": "bun run scripts/token-ratchet.ts",
     "doctor": "react-doctor . --verbose",
     "e2e:voiceover": "bun run scripts/e2e-voiceover.ts",
+    "e2e:menus": "bun run scripts/e2e-studio-menus.ts",
     "bridge": "cargo run --manifest-path Cargo.toml -p reaper-bridge",
     "site:dev": "bun run --cwd site dev",
     "site:build": "bun run --cwd site build",
