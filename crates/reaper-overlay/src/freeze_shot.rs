@@ -100,15 +100,37 @@ impl Rect {
         x >= self.left && x < self.right && y >= self.top && y < self.bottom
     }
 
+    /// Whether all of `self` lies on `bounds`.
+    fn inside(self, bounds: Self) -> bool {
+        self.left >= bounds.left - EDGE_SLACK
+            && self.top >= bounds.top - EDGE_SLACK
+            && self.right <= bounds.right + EDGE_SLACK
+            && self.bottom <= bounds.bottom + EDGE_SLACK
+    }
+
     fn pixel_crop(self, bounds: Self, (width, height): (i32, i32)) -> Option<[i32; 4]> {
         let rect = self.within(bounds)?;
         let sx = f64::from(width) / bounds.width();
         let sy = f64::from(height) / bounds.height();
-        let left = ((rect.left - bounds.left) * sx).floor() as i32;
-        let top = ((rect.top - bounds.top) * sy).floor() as i32;
-        let right = (((rect.right - bounds.left) * sx).ceil() as i32).min(width);
-        let bottom = (((rect.bottom - bounds.top) * sy).ceil() as i32).min(height);
+        let left = snap((rect.left - bounds.left) * sx).floor() as i32;
+        let top = snap((rect.top - bounds.top) * sy).floor() as i32;
+        let right = (snap((rect.right - bounds.left) * sx).ceil() as i32).min(width);
+        let bottom = (snap((rect.bottom - bounds.top) * sy).ceil() as i32).min(height);
         Some([left, top, right - left, bottom - top])
+    }
+}
+
+/// How far apart two layout edges may be and still be the same edge.
+const EDGE_SLACK: f64 = 1e-6;
+
+/// `value`, or the whole number it is within float noise of, so a point moved into layout
+/// coordinates and back floors and ceils as it did before the move.
+fn snap(value: f64) -> f64 {
+    let whole = value.round();
+    if (value - whole).abs() < EDGE_SLACK {
+        whole
+    } else {
+        value
     }
 }
 
@@ -123,10 +145,17 @@ struct Workspace {
 struct Monitor {
     id: i64,
     name: String,
-    x: i32,
-    y: i32,
     active_workspace: Workspace,
     special_workspace: Workspace,
+    /// The output this one mirrors, or `none`.
+    #[serde(default, rename = "mirrorOf")]
+    mirror_of: String,
+}
+
+impl Monitor {
+    fn mirrors(&self) -> bool {
+        !self.mirror_of.is_empty() && self.mirror_of != "none"
+    }
 }
 
 #[derive(Deserialize)]
@@ -166,6 +195,8 @@ struct SnapWindow {
     title: String,
     /// Hyprland's address for the window, as a number.
     address: Option<u64>,
+    /// The desk output the window belongs to.
+    home: usize,
 }
 
 impl SnapWindow {
@@ -189,8 +220,16 @@ impl SnapWindow {
     }
 }
 
-fn visible_windows(monitor: &Monitor, bounds: Rect, mut clients: Vec<Client>) -> Vec<SnapWindow> {
+/// The windows showing on `monitor`, frontmost first, in layout coordinates and clipped to
+/// `clip`. Each is tagged with `home`, the monitor's place on the desk.
+fn visible_windows(
+    monitor: &Monitor,
+    home: usize,
+    clip: Rect,
+    clients: &[Client],
+) -> Vec<SnapWindow> {
     let special = monitor.special_workspace.id;
+    let mut clients: Vec<&Client> = clients.iter().collect();
     clients.retain(|client| {
         client.monitor == monitor.id
             && client.mapped
@@ -220,26 +259,27 @@ fn visible_windows(monitor: &Monitor, bounds: Rect, mut clients: Vec<Client>) ->
     clients
         .into_iter()
         .filter_map(|client| {
-            let left = f64::from(client.at[0]) - f64::from(monitor.x);
-            let top = f64::from(client.at[1]) - f64::from(monitor.y);
+            let left = f64::from(client.at[0]);
+            let top = f64::from(client.at[1]);
             let full = Rect {
                 left,
                 top,
                 right: left + f64::from(client.size[0]),
                 bottom: top + f64::from(client.size[1]),
             };
-            let rect = full.within(bounds)?;
+            let rect = full.within(clip)?;
             let title = if client.title.is_empty() {
-                client.class
+                &client.class
             } else {
-                client.title
+                &client.title
             };
             Some(SnapWindow {
                 rect,
                 full,
                 fullscreen: client.fullscreen != 0,
-                title,
+                title: title.clone(),
                 address: parse_address(&client.address),
+                home,
             })
         })
         .collect()
@@ -248,10 +288,6 @@ fn visible_windows(monitor: &Monitor, bounds: Rect, mut clients: Vec<Client>) ->
 /// `0x55d4c2a3b120` as a number, so a pick can carry it by value.
 fn parse_address(raw: &str) -> Option<u64> {
     u64::from_str_radix(raw.strip_prefix("0x")?, 16).ok()
-}
-
-fn hit_window(windows: &[SnapWindow], point: Point) -> Option<&SnapWindow> {
-    windows.iter().find(|window| window.rect.contains(point))
 }
 
 #[derive(Clone)]
@@ -358,13 +394,255 @@ impl Pixels {
     }
 }
 
-struct FrozenFrame {
-    monitor_origin: (i32, i32),
+/// One output on the desk: its name, where it sits in Hyprland's layout (logical px), and
+/// the size its pixels come in (from Hyprland until they arrive, then their own).
+struct DeskOutput {
+    name: String,
     bounds: Rect,
+    pixel_size: Cell<(i32, i32)>,
+}
+
+/// Every output the picker froze, in layout coordinates. Output 0 is the one under the
+/// pointer; with one monitor the desk is that monitor.
+struct Desk {
+    outputs: Vec<DeskOutput>,
     windows: Vec<SnapWindow>,
-    pixels: Pixels,
-    /// Captured pixels per logical pixel.
+    /// The box around every output.
+    extent: Rect,
+}
+
+impl Desk {
+    fn new(monitors: &[(Monitor, crate::hypr::MonitorInfo)], clients: &[Client]) -> Self {
+        let outputs: Vec<DeskOutput> = monitors
+            .iter()
+            .map(|(_, info)| {
+                let (x, y, w, h) = info.logical_rect();
+                let (pw, ph) = if info.transform % 2 == 0 {
+                    (info.width, info.height)
+                } else {
+                    (info.height, info.width)
+                };
+                DeskOutput {
+                    name: info.name.clone(),
+                    bounds: Rect::between(
+                        (f64::from(x), f64::from(y)),
+                        (f64::from(x + w), f64::from(y + h)),
+                    ),
+                    pixel_size: Cell::new((pw.max(1), ph.max(1))),
+                }
+            })
+            .collect();
+        let windows = monitors
+            .iter()
+            .enumerate()
+            .flat_map(|(home, (monitor, _))| {
+                visible_windows(monitor, home, Self::extent_of(&outputs), clients)
+            })
+            .collect();
+        Self::laid_out(outputs, windows)
+    }
+
+    fn laid_out(outputs: Vec<DeskOutput>, windows: Vec<SnapWindow>) -> Self {
+        Self {
+            extent: Self::extent_of(&outputs),
+            outputs,
+            windows,
+        }
+    }
+
+    fn extent_of(outputs: &[DeskOutput]) -> Rect {
+        outputs
+            .iter()
+            .map(|o| o.bounds)
+            .reduce(|a, b| Rect {
+                left: a.left.min(b.left),
+                top: a.top.min(b.top),
+                right: a.right.max(b.right),
+                bottom: a.bottom.max(b.bottom),
+            })
+            .unwrap_or(Rect::between((0.0, 0.0), (1.0, 1.0)))
+    }
+
+    /// The output under `point`.
+    fn output_at(&self, point: Point) -> Option<usize> {
+        self.outputs.iter().position(|o| o.bounds.contains(point))
+    }
+
+    /// The frontmost window under `point`: the windows of the output under it first, then
+    /// any floating over from a neighbour.
+    fn hit(&self, point: Point) -> Option<&SnapWindow> {
+        let home = self.output_at(point);
+        self.windows
+            .iter()
+            .filter(|w| Some(w.home) == home)
+            .chain(self.windows.iter().filter(|w| Some(w.home) != home))
+            .find(|w| w.rect.contains(point))
+    }
+
+    /// Each output's place and pixel size, for [`plan_canvas`].
+    fn geometry(&self) -> Vec<(Rect, (i32, i32))> {
+        self.outputs
+            .iter()
+            .map(|o| (o.bounds, o.pixel_size.get()))
+            .collect()
+    }
+
+    /// The pixel size `rect` comes out at.
+    fn picked_size(&self, rect: Rect) -> Option<(i32, i32)> {
+        if let Some(out) = self.outputs.iter().find(|o| rect.inside(o.bounds)) {
+            let [_, _, w, h] = rect.pixel_crop(out.bounds, out.pixel_size.get())?;
+            return Some((w, h));
+        }
+        plan_canvas(rect, &self.geometry()).map(|c| (c.width, c.height))
+    }
+}
+
+/// Where one output's pixels go on a composed canvas.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CanvasPart {
+    /// The output's place in the list given to [`plan_canvas`].
+    index: usize,
+    /// The canvas pixels it owns: `[x, y, width, height]`. Neighbours share edges exactly.
+    dest: [i32; 4],
+    /// Canvas pixels per captured pixel, across and down.
+    zoom: (f64, f64),
+    /// Where the output's top-left captured pixel lands on the canvas.
+    origin: (f64, f64),
+}
+
+/// A selection that crosses outputs, composed at the sharpest scale it touches.
+#[derive(Clone, Debug, PartialEq)]
+struct Canvas {
+    width: i32,
+    height: i32,
+    /// Canvas pixels per logical pixel.
     scale: f64,
+    parts: Vec<CanvasPart>,
+}
+
+/// Lays `rect` (layout px) out on a canvas at the largest scale among the outputs it
+/// touches. Each output owns the canvas pixels between its rounded edges, so two outputs
+/// meet without a seam or a gap; whatever no output covers stays transparent.
+fn plan_canvas(rect: Rect, outputs: &[(Rect, (i32, i32))]) -> Option<Canvas> {
+    let touched: Vec<(usize, Rect)> = outputs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (bounds, _))| rect.within(*bounds).map(|part| (i, part)))
+        .collect();
+    let scale = touched
+        .iter()
+        .map(|&(i, _)| {
+            let (bounds, (w, _)) = outputs[i];
+            f64::from(w) / bounds.width().max(1.0)
+        })
+        .fold(0.0_f64, f64::max);
+    if touched.is_empty() || scale <= 0.0 {
+        return None;
+    }
+    let width = (snap(rect.width() * scale).round() as i32).max(1);
+    let height = (snap(rect.height() * scale).round() as i32).max(1);
+    let edge =
+        |v: f64, from: f64, limit: i32| (snap((v - from) * scale).round() as i32).clamp(0, limit);
+    let parts = touched
+        .into_iter()
+        .filter_map(|(index, part)| {
+            let (bounds, (w, h)) = outputs[index];
+            let x0 = edge(part.left, rect.left, width);
+            let y0 = edge(part.top, rect.top, height);
+            let x1 = edge(part.right, rect.left, width);
+            let y1 = edge(part.bottom, rect.top, height);
+            (x1 > x0 && y1 > y0).then(|| CanvasPart {
+                index,
+                dest: [x0, y0, x1 - x0, y1 - y0],
+                zoom: (
+                    scale * bounds.width() / f64::from(w.max(1)),
+                    scale * bounds.height() / f64::from(h.max(1)),
+                ),
+                origin: (
+                    (bounds.left - rect.left) * scale,
+                    (bounds.top - rect.top) * scale,
+                ),
+            })
+        })
+        .collect();
+    Some(Canvas {
+        width,
+        height,
+        scale,
+        parts,
+    })
+}
+
+/// Paints `canvas` from each part's frozen pixels (`None` leaves that part transparent),
+/// clipped to the window's outline when `rounding` applies to some corner.
+fn compose_canvas(
+    canvas: &Canvas,
+    pixels: &[Option<&Pixels>],
+    rounding: Rounding,
+    corners: [bool; 4],
+) -> Result<cairo::ImageSurface> {
+    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, canvas.width, canvas.height)
+        .context("create the composed canvas")?;
+    let cr = cairo::Context::new(&surface).context("draw the composed canvas")?;
+    if rounding.px > 0.5 && corners.contains(&true) {
+        window_outline(
+            &cr,
+            f64::from(canvas.width),
+            f64::from(canvas.height),
+            rounding.px,
+            rounding.power,
+            corners,
+        );
+        cr.clip();
+    }
+    for part in &canvas.parts {
+        let Some(px) = pixels.get(part.index).copied().flatten() else {
+            continue;
+        };
+        let [x, y, w, h] = part.dest;
+        let (zx, zy) = part.zoom;
+        // Only the captured pixels this part reads, one more on each side to filter from.
+        let src_left = ((f64::from(x) - part.origin.0) / zx - 1.0).floor().max(0.0) as i32;
+        let src_top = ((f64::from(y) - part.origin.1) / zy - 1.0).floor().max(0.0) as i32;
+        let src_right =
+            (((f64::from(x + w) - part.origin.0) / zx + 1.0).ceil() as i32).min(px.width);
+        let src_bottom =
+            (((f64::from(y + h) - part.origin.1) / zy + 1.0).ceil() as i32).min(px.height);
+        if src_right <= src_left || src_bottom <= src_top {
+            continue;
+        }
+        let sub = px.pixbuf().new_subpixbuf(
+            src_left,
+            src_top,
+            src_right - src_left,
+            src_bottom - src_top,
+        );
+        cr.save()?;
+        cr.rectangle(f64::from(x), f64::from(y), f64::from(w), f64::from(h));
+        cr.clip();
+        cr.translate(
+            part.origin.0 + f64::from(src_left) * zx,
+            part.origin.1 + f64::from(src_top) * zy,
+        );
+        cr.scale(zx, zy);
+        cr.set_source_pixbuf(&sub, 0.0, 0.0);
+        let source = cr.source();
+        source.set_extend(cairo::Extend::Pad);
+        let exact = (zx - 1.0).abs() < EDGE_SLACK
+            && (zy - 1.0).abs() < EDGE_SLACK
+            && (part.origin.0 - part.origin.0.round()).abs() < EDGE_SLACK
+            && (part.origin.1 - part.origin.1.round()).abs() < EDGE_SLACK;
+        source.set_filter(if exact {
+            cairo::Filter::Nearest
+        } else {
+            cairo::Filter::Best
+        });
+        cr.paint()?;
+        cr.restore()?;
+    }
+    drop(cr);
+    surface.flush();
+    Ok(surface)
 }
 
 /// Hyprland's window corners in captured pixels: `decoration:rounding` scaled to the
@@ -628,33 +906,6 @@ fn capture_output(name: &str) -> Result<Pixels> {
     }
 }
 
-impl FrozenFrame {
-    fn capture(monitor: Monitor, logical_size: (i32, i32)) -> Result<Self> {
-        let (width, height) = logical_size;
-        let bounds = Rect::between((0.0, 0.0), (f64::from(width), f64::from(height)));
-        let name = monitor.name.clone();
-        let shot = std::thread::spawn(move || capture_output(&name));
-        let clients = hypr_json("clients");
-        let pixels = shot
-            .join()
-            .map_err(|_| anyhow!("capture worker stopped"))??;
-        let scale = f64::from(pixels.width) / f64::from(width.max(1));
-        let origin = (monitor.x, monitor.y);
-        let windows = visible_windows(&monitor, bounds, clients?);
-        Ok(Self {
-            monitor_origin: origin,
-            bounds,
-            windows,
-            pixels,
-            scale,
-        })
-    }
-
-    fn crop(&self, rect: Rect) -> Option<[i32; 4]> {
-        rect.pixel_crop(self.bounds, (self.pixels.width, self.pixels.height))
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     /// Save, copy and show the corner thumbnail.
@@ -669,15 +920,28 @@ pub enum Mode {
     Scroll,
 }
 
-/// What the selector hands back: the pixel crop and which corners are a window's own.
+/// What the selector hands back: the selected rect in layout px, and which of its corners
+/// are a window's own.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Pick {
-    crop: [i32; 4],
+    rect: Rect,
     corners: [bool; 4],
     /// The window picked whole, whose own corners the crop keeps.
     window: Option<u64>,
 }
 
+impl Pick {
+    fn whole(rect: Rect) -> Self {
+        Self {
+            rect,
+            corners: [false; 4],
+            window: None,
+        }
+    }
+}
+
+/// The pointer, a drag or a keyboard rect, in layout coordinates, shared by every output's
+/// surface.
 #[derive(Default)]
 struct Selection {
     point: Option<Point>,
@@ -700,13 +964,23 @@ impl Selection {
         }
     }
 
-    fn keyboard_move(&mut self, frame: &FrozenFrame, dx: f64, dy: f64, resize: bool) {
-        let bounds = frame.bounds;
-        let crop = self.preview(frame).map(|(rect, _)| rect).unwrap_or(Rect {
-            left: bounds.left + bounds.width() / 3.0,
-            top: bounds.top + bounds.height() / 3.0,
-            right: bounds.right - bounds.width() / 3.0,
-            bottom: bounds.bottom - bounds.height() / 3.0,
+    /// The output a keyboard move or Space starts from: the one under the pointer, else
+    /// the one that has the keyboard.
+    fn home(&self, desk: &Desk) -> usize {
+        self.point.and_then(|p| desk.output_at(p)).unwrap_or(0)
+    }
+
+    fn keyboard_move(&mut self, desk: &Desk, dx: f64, dy: f64, resize: bool) {
+        let bounds = desk.extent;
+        let home = desk
+            .outputs
+            .get(self.home(desk))
+            .map_or(bounds, |o| o.bounds);
+        let crop = self.preview(desk).map(|(rect, _)| rect).unwrap_or(Rect {
+            left: home.left + home.width() / 3.0,
+            top: home.top + home.height() / 3.0,
+            right: home.right - home.width() / 3.0,
+            bottom: home.bottom - home.height() / 3.0,
         });
         self.keyboard = Some(if resize {
             Rect {
@@ -726,7 +1000,7 @@ impl Selection {
         });
     }
 
-    fn preview<'a>(&self, frame: &'a FrozenFrame) -> Option<(Rect, Option<&'a SnapWindow>)> {
+    fn preview<'a>(&self, desk: &'a Desk) -> Option<(Rect, Option<&'a SnapWindow>)> {
         if let Some(rect) = self.keyboard {
             return Some((rect, None));
         }
@@ -734,45 +1008,58 @@ impl Selection {
         if let Some(drag) = &self.drag {
             if drag.crossed_threshold {
                 return Rect::between(drag.start, point)
-                    .within(frame.bounds)
+                    .within(desk.extent)
                     .map(|rect| (rect, None));
             }
             point = drag.start;
         }
-        hit_window(&frame.windows, point).map(|window| (window.rect, Some(window)))
+        desk.hit(point).map(|window| (window.rect, Some(window)))
     }
 
-    fn pick(&self, frame: &FrozenFrame) -> Option<Pick> {
-        let (rect, window) = self.preview(frame)?;
+    fn pick(&self, desk: &Desk) -> Option<Pick> {
+        let (rect, window) = self.preview(desk)?;
+        desk.picked_size(rect)?;
         let corners = window.map_or([false; 4], |w| w.rounded_corners(rect));
         Some(Pick {
-            crop: frame.crop(rect)?,
+            rect,
             corners,
             window: window
                 .filter(|_| corners.contains(&true))
                 .and_then(|w| w.address),
         })
     }
+
+    fn dragging(&self) -> bool {
+        self.drag
+            .as_ref()
+            .is_some_and(|drag| drag.crossed_threshold)
+    }
 }
 
+/// Draws one output's frozen pixels (`bounds` in layout px, `pixel_size` captured) and the
+/// part of the shared selection that falls on it. `cr` is in the output's logical px.
 fn draw_selection(
     cr: &cairo::Context,
     background: &cairo::Pattern,
-    frame: &FrozenFrame,
+    bounds: Rect,
+    pixel_size: (i32, i32),
+    desk: &Desk,
     selection: &Selection,
 ) -> Result<()> {
     cr.save()?;
     cr.scale(
-        frame.bounds.width() / f64::from(frame.pixels.width),
-        frame.bounds.height() / f64::from(frame.pixels.height),
+        bounds.width() / f64::from(pixel_size.0),
+        bounds.height() / f64::from(pixel_size.1),
     );
     cr.set_source(background)?;
     cr.paint()?;
     cr.restore()?;
 
-    let preview = selection.preview(frame);
     cr.save()?;
-    cr.rectangle(0.0, 0.0, frame.bounds.width(), frame.bounds.height());
+    cr.translate(-bounds.left, -bounds.top);
+    let preview = selection.preview(desk);
+    cr.save()?;
+    cr.rectangle(bounds.left, bounds.top, bounds.width(), bounds.height());
     if let Some((rect, _)) = preview {
         cr.rectangle(rect.left, rect.top, rect.width(), rect.height());
     }
@@ -780,19 +1067,16 @@ fn draw_selection(
     cr.clip();
     cr.set_source_rgba(0.0, 0.0, 0.0, 0.42);
     cr.paint()?;
-    let dragging = selection
-        .drag
-        .as_ref()
-        .is_some_and(|drag| drag.crossed_threshold);
+    let dragging = selection.dragging();
     if dragging {
         if let Some((x, y)) = selection.point {
             cr.set_source_rgba(1.0, 1.0, 1.0, 0.30);
             cr.set_line_width(1.0);
             cr.set_dash(&[4.0, 5.0], 0.0);
-            cr.move_to(x, 0.0);
-            cr.line_to(x, frame.bounds.height());
-            cr.move_to(0.0, y);
-            cr.line_to(frame.bounds.width(), y);
+            cr.move_to(x, bounds.top);
+            cr.line_to(x, bounds.bottom);
+            cr.move_to(bounds.left, y);
+            cr.line_to(bounds.right, y);
             cr.stroke()?;
         }
     }
@@ -817,333 +1101,582 @@ fn draw_selection(
             cr.fill()?;
         }
     }
+    cr.restore()?;
     Ok(())
 }
 
-fn update_preview(
-    area: &DrawingArea,
-    badges: &Fixed,
-    badge: &Label,
-    frame: &FrozenFrame,
-    selection: &Selection,
-) {
-    area.queue_draw();
-    let Some((rect, title)) = selection.preview(frame) else {
-        badge.set_visible(false);
-        return;
-    };
-    let label = match title.map(|w| w.title.as_str()) {
+/// The output whose surface carries the size badge: the one under the selection's top-left
+/// corner, else the first it touches.
+fn badge_output(desk: &Desk, rect: Rect) -> Option<usize> {
+    desk.output_at((rect.left, rect.top)).or_else(|| {
+        desk.outputs
+            .iter()
+            .position(|o| rect.within(o.bounds).is_some())
+    })
+}
+
+fn badge_text(desk: &Desk, rect: Rect, window: Option<&SnapWindow>) -> Option<String> {
+    match window.map(|w| w.title.as_str()) {
         Some(title) => {
             let dimensions = format!("{:.0} × {:.0}", rect.width(), rect.height());
             if title.is_empty() {
-                dimensions
+                Some(dimensions)
             } else {
                 let mut title = title.split_whitespace().collect::<Vec<_>>().join(" ");
                 if let Some((end, _)) = title.char_indices().nth(40) {
                     title.truncate(end);
                     title.push('…');
                 }
-                format!("{title} · {dimensions}")
+                Some(format!("{title} · {dimensions}"))
             }
         }
         None => {
-            let Some([_, _, width, height]) = frame.crop(rect) else {
-                badge.set_visible(false);
-                return;
-            };
-            format!("{width} × {height}")
+            let (width, height) = desk.picked_size(rect)?;
+            Some(format!("{width} × {height}"))
         }
-    };
-    badge.set_text(&label);
-    badge.set_visible(true);
-    let (_, badge_width, _, _) = badge.measure(gtk4::Orientation::Horizontal, -1);
-    let (_, badge_height, _, _) = badge.measure(gtk4::Orientation::Vertical, badge_width);
-    let width = f64::from(area.width());
-    let height = f64::from(area.height());
-    let left = rect.left * width / frame.bounds.width();
-    let top = rect.top * height / frame.bounds.height();
-    let x = (left + 8.0).min((width - f64::from(badge_width) - 8.0).max(0.0));
-    let above = top - f64::from(badge_height) - 8.0;
-    let y = if above >= 8.0 { above } else { top + 8.0 };
-    badges.move_(
-        badge,
-        x.round(),
-        y.min((height - f64::from(badge_height)).max(0.0)).round(),
-    );
+    }
 }
 
-fn show_selector(
-    app: &Application,
-    monitor: &gdk::Monitor,
-    frame: FrozenFrame,
-    complete: impl FnOnce(Option<Pick>) + 'static,
-) -> Result<()> {
-    let surface = cairo::RecordingSurface::create(cairo::Content::Color, None)?;
-    let cr = cairo::Context::new(&surface)?;
-    cr.set_source_pixbuf(&frame.pixels.pixbuf(), 0.0, 0.0);
-    let background = cr.source();
-    background.set_extend(cairo::Extend::Pad);
-    let one_to_one = (frame.bounds.width().round() as i32 - frame.pixels.width).abs() <= 1
-        && (frame.bounds.height().round() as i32 - frame.pixels.height).abs() <= 1;
-    background.set_filter(if one_to_one {
-        cairo::Filter::Nearest
-    } else {
-        cairo::Filter::Best
-    });
+/// One output's layer surface in the picker.
+struct SelectorSurface {
+    index: usize,
+    win: ApplicationWindow,
+    area: DrawingArea,
+    badges: Fixed,
+    badge: Label,
+}
 
-    let win = ApplicationWindow::builder()
-        .application(app)
-        .title("Reaper screenshot selector")
-        .decorated(false)
-        .build();
-    win.add_css_class("reaper-window");
-    win.add_css_class("reaper-freeze-window");
-    crate::current_theme().apply_class(&win);
-    win.init_layer_shell();
-    win.set_monitor(Some(monitor));
-    win.set_layer(Layer::Overlay);
-    win.set_namespace(Some("reaper-freeze"));
-    for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
-        win.set_anchor(edge, true);
+impl SelectorSurface {
+    fn update(&self, bounds: Rect, badge: Option<(Rect, &str)>, dirty: bool) {
+        if dirty {
+            self.area.queue_draw();
+        }
+        let Some((rect, label)) = badge else {
+            self.badge.set_visible(false);
+            return;
+        };
+        self.badge.set_text(label);
+        self.badge.set_visible(true);
+        self.badge.set_size_request(-1, -1);
+        let (_, badge_width, _, _) = self.badge.measure(gtk4::Orientation::Horizontal, -1);
+        let badge_width = badge_width.min(self.area.width());
+        // `Fixed` gives a child its minimum width, which for an ellipsized label is "…".
+        self.badge.set_size_request(badge_width, -1);
+        let (_, badge_height, _, _) = self.badge.measure(gtk4::Orientation::Vertical, badge_width);
+        let width = f64::from(self.area.width());
+        let height = f64::from(self.area.height());
+        let left = (rect.left - bounds.left) * width / bounds.width();
+        let top = (rect.top - bounds.top) * height / bounds.height();
+        let x = (left + 8.0).min((width - f64::from(badge_width) - 8.0).max(0.0));
+        let above = top - f64::from(badge_height) - 8.0;
+        let y = if above >= 8.0 { above } else { top + 8.0 };
+        self.badges.move_(
+            &self.badge,
+            x.max(0.0).round(),
+            y.min((height - f64::from(badge_height)).max(0.0)).round(),
+        );
     }
-    win.set_exclusive_zone(-1);
-    win.set_keyboard_mode(KeyboardMode::Exclusive);
+}
 
-    let area = DrawingArea::new();
-    area.set_focusable(true);
-    area.set_cursor_from_name(Some("crosshair"));
-    let badge = Label::builder()
-        .halign(Align::Start)
-        .valign(Align::Start)
-        .can_target(false)
-        .ellipsize(pango::EllipsizeMode::End)
-        .max_width_chars(52)
-        .visible(false)
-        .build();
-    badge.add_css_class("shot-selection-badge");
+/// An output as a finished pick reads it: its place, its pixel size, and its pixels unless
+/// its capture failed.
+#[derive(Clone)]
+struct FrozenOutput {
+    bounds: Rect,
+    pixel_size: (i32, i32),
+    pixels: Option<Pixels>,
+}
 
-    let layers = Overlay::new();
-    layers.set_child(Some(&area));
-    let badges = Fixed::new();
-    badges.set_can_target(false);
-    badges.put(&badge, 0.0, 0.0);
-    layers.add_overlay(&badges);
-    layers.set_clip_overlay(&badges, true);
-    let hint = Label::new(Some(
-        "Arrows move · Shift+arrows resize · Enter captures · Esc cancels",
-    ));
-    hint.add_css_class("shot-selection-badge");
-    hint.set_halign(Align::Center);
-    hint.set_valign(Align::End);
-    hint.set_margin_bottom(24);
-    hint.set_margin_start(12);
-    hint.set_margin_end(12);
-    hint.set_wrap(true);
-    hint.set_wrap_mode(pango::WrapMode::WordChar);
-    hint.set_justify(gtk4::Justification::Center);
-    hint.set_can_target(false);
-    layers.add_overlay(&hint);
-    win.set_child(Some(&layers));
+/// What the picker knows of an output's pixels.
+#[derive(Clone)]
+enum Frozen {
+    Pending,
+    Ready(Pixels),
+    Failed,
+}
 
-    let frame = Rc::new(frame);
-    let selection = Rc::new(RefCell::new(Selection::default()));
-    let update = {
-        let area = area.downgrade();
-        let badge = badge.downgrade();
-        let badges = badges.downgrade();
-        let frame = Rc::clone(&frame);
-        let selection = Rc::clone(&selection);
-        Rc::new(move || {
-            if let (Some(area), Some(badges), Some(badge)) =
-                (area.upgrade(), badges.upgrade(), badge.upgrade())
-            {
-                update_preview(&area, &badges, &badge, &frame, &selection.borrow());
-            }
+type Complete = Box<dyn FnOnce(Option<Pick>)>;
+
+/// The freeze picker across every output: one layer surface per output as its pixels
+/// arrive, one shared selection, one ending.
+struct Picker {
+    app: Application,
+    desk: Desk,
+    monitors: Vec<gdk::Monitor>,
+    frozen: RefCell<Vec<Frozen>>,
+    selection: RefCell<Selection>,
+    surfaces: RefCell<Vec<SelectorSurface>>,
+    complete: RefCell<Option<Complete>>,
+    closed: Cell<bool>,
+    /// The selection rect and drag guides last drawn, so a change repaints only the
+    /// surfaces it touches.
+    drawn: Cell<(Option<Rect>, Option<Point>)>,
+    /// The other outputs, until the pointer's surface first paints. Only then are they
+    /// captured, so their reads and surfaces never delay the first pixel.
+    others: RefCell<Option<Vec<usize>>>,
+}
+
+/// How long the other outputs wait for the pointer's surface to paint before being
+/// captured anyway.
+const FIRST_PAINT_WAIT: Duration = Duration::from_millis(250);
+
+/// How far a selection's frame and handles reach past its rect, in logical px.
+const FRAME_REACH: f64 = 4.0;
+
+/// Whether `bounds` shows any of `rect` (with its frame) or of the guides through `lines`.
+fn shows(bounds: Rect, (rect, lines): (Option<Rect>, Option<Point>)) -> bool {
+    let rect = rect.is_some_and(|r| {
+        Rect {
+            left: r.left - FRAME_REACH,
+            top: r.top - FRAME_REACH,
+            right: r.right + FRAME_REACH,
+            bottom: r.bottom + FRAME_REACH,
+        }
+        .within(bounds)
+        .is_some()
+    });
+    rect || lines.is_some_and(|(x, y)| {
+        (bounds.left..=bounds.right).contains(&x) || (bounds.top..=bounds.bottom).contains(&y)
+    })
+}
+
+/// The longest one output's capture can take: the native budget, then `grim`'s.
+const CAPTURE_WAIT: Duration = NATIVE_CAPTURE_BUDGET
+    .saturating_add(GRIM_BUDGET)
+    .saturating_add(Duration::from_millis(500));
+const CAPTURE_POLL: Duration = Duration::from_millis(10);
+
+impl Picker {
+    fn new(app: &Application, desk: Desk, monitors: Vec<gdk::Monitor>) -> Rc<Self> {
+        let count = desk.outputs.len();
+        let pending = vec![Frozen::Pending; count];
+        Rc::new(Self {
+            app: app.clone(),
+            desk,
+            monitors,
+            frozen: RefCell::new(pending),
+            selection: RefCell::new(Selection::default()),
+            surfaces: RefCell::new(Vec::new()),
+            complete: RefCell::new(None),
+            closed: Cell::new(false),
+            drawn: Cell::new((None, None)),
+            others: RefCell::new(Some((1..count).collect())),
         })
-    };
-
-    {
-        let frame = Rc::clone(&frame);
-        let selection = Rc::clone(&selection);
-        area.set_draw_func(move |_, cr, width, height| {
-            cr.scale(
-                f64::from(width) / frame.bounds.width(),
-                f64::from(height) / frame.bounds.height(),
-            );
-            let _ = draw_selection(cr, &background, &frame, &selection.borrow());
-        });
     }
 
-    let result = Rc::new(Cell::new(None));
-    let complete = RefCell::new(Some(complete));
-    {
-        let result = Rc::clone(&result);
-        win.connect_close_request(move |win| {
-            let complete = complete.take();
-            let crop = result.take();
-            win.set_visible(false);
-            if let Some(complete) = complete {
-                complete(crop);
-            }
-            glib::Propagation::Proceed
-        });
-    }
-
-    let to_logical = {
-        let area = area.downgrade();
-        let bounds = frame.bounds;
-        move |x, y| {
-            area.upgrade().map_or((x, y), |area| {
-                (
-                    x * bounds.width() / f64::from(area.width().max(1)),
-                    y * bounds.height() / f64::from(area.height().max(1)),
-                )
-            })
-        }
-    };
-    let motion = EventControllerMotion::new();
-    {
-        let state = Rc::clone(&selection);
-        let update = Rc::clone(&update);
-        let to_logical = to_logical.clone();
-        motion.connect_motion(move |_, x, y| {
-            if state.borrow().drag.is_none() {
-                state.borrow_mut().update(to_logical(x, y));
-                update();
-            }
-        });
-    }
-    {
-        let state = Rc::clone(&selection);
-        let update = Rc::clone(&update);
-        motion.connect_leave(move |_| {
-            if state.borrow().drag.is_none() {
-                state.borrow_mut().point = None;
-                update();
-            }
-        });
-    }
-    area.add_controller(motion);
-
-    let drag = GestureDrag::new();
-    drag.set_button(gdk::BUTTON_PRIMARY);
-    {
-        let state = Rc::clone(&selection);
-        let update = Rc::clone(&update);
-        let to_logical = to_logical.clone();
-        drag.connect_drag_begin(move |_, x, y| {
-            let start = to_logical(x, y);
-            let mut selection = state.borrow_mut();
-            selection.point = Some(start);
-            selection.keyboard = None;
-            selection.drag = Some(Drag {
-                start,
-                crossed_threshold: false,
-            });
-            drop(selection);
-            update();
-        });
-    }
-    let translate_offset = move |selection: &mut Selection, dx, dy| {
-        if let Some((x, y)) = selection.drag.as_ref().map(|drag| drag.start) {
-            let (dx, dy) = to_logical(dx, dy);
-            selection.update((x + dx, y + dy));
-        }
-    };
-    {
-        let state = Rc::clone(&selection);
-        let update = Rc::clone(&update);
-        let translate_offset = translate_offset.clone();
-        drag.connect_drag_update(move |_, dx, dy| {
-            translate_offset(&mut state.borrow_mut(), dx, dy);
-            update();
-        });
-    }
-    {
-        let win = win.downgrade();
-        let frame = Rc::clone(&frame);
-        let state = Rc::clone(&selection);
-        let update = Rc::clone(&update);
-        let result = Rc::clone(&result);
-        drag.connect_drag_end(move |gesture, dx, dy| {
-            let released = gesture.current_event().is_some_and(|event| {
-                matches!(
-                    event.event_type(),
-                    gdk::EventType::ButtonRelease | gdk::EventType::TouchEnd
-                )
-            });
-            if !released {
-                return;
-            }
-            let mut selection = state.borrow_mut();
-            translate_offset(&mut selection, dx, dy);
-            let pick = selection.pick(&frame);
-            selection.drag = None;
-            drop(selection);
-            if let (Some(pick), Some(win)) = (pick, win.upgrade()) {
-                result.set(Some(pick));
-                win.close();
-            } else {
-                update();
-            }
-        });
-    }
-    {
-        let selection = Rc::clone(&selection);
-        let update = Rc::clone(&update);
-        drag.connect_cancel(move |_, _| {
-            selection.borrow_mut().drag = None;
-            update();
-        });
-    }
-    area.add_controller(drag);
-
-    let keys = EventControllerKey::new();
-    keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
-    {
-        let win = win.downgrade();
-        keys.connect_key_pressed(move |_, key, _, modifiers| {
-            let step = 12.0;
-            let offset = match key {
-                gdk::Key::Left => Some((-step, 0.0)),
-                gdk::Key::Right => Some((step, 0.0)),
-                gdk::Key::Up => Some((0.0, -step)),
-                gdk::Key::Down => Some((0.0, step)),
-                _ => None,
-            };
-            if let Some((dx, dy)) = offset {
-                let resize = modifiers.contains(gdk::ModifierType::SHIFT_MASK);
-                selection.borrow_mut().keyboard_move(&frame, dx, dy, resize);
-                update();
-                return glib::Propagation::Stop;
-            }
-            match key {
-                gdk::Key::Return | gdk::Key::KP_Enter => {
-                    result.set(selection.borrow().pick(&frame));
-                    if result.get().is_none() {
-                        return glib::Propagation::Stop;
-                    }
+    /// Records output `index`'s capture and, while the picker is open, shows its surface.
+    fn arrive(self: &Rc<Self>, index: usize, pixels: Result<Pixels>) -> Result<()> {
+        let pixels = match pixels {
+            Ok(pixels) => pixels,
+            Err(error) => {
+                if let Some(slot) = self.frozen.borrow_mut().get_mut(index) {
+                    *slot = Frozen::Failed;
                 }
-                gdk::Key::space => result.set(frame.crop(frame.bounds).map(|crop| Pick {
-                    crop,
-                    corners: [false; 4],
-                    window: None,
-                })),
-                gdk::Key::Escape => result.set(None),
-                _ => return glib::Propagation::Proceed,
+                return Err(error);
             }
-            if let Some(win) = win.upgrade() {
-                win.close();
-            }
-            glib::Propagation::Stop
-        });
+        };
+        if let Some(out) = self.desk.outputs.get(index) {
+            out.pixel_size
+                .set((pixels.width.max(1), pixels.height.max(1)));
+        }
+        if let Some(slot) = self.frozen.borrow_mut().get_mut(index) {
+            *slot = Frozen::Ready(pixels.clone());
+        }
+        if self.closed.get() {
+            return Ok(());
+        }
+        self.show_surface(index, &pixels)?;
+        if index == 0 {
+            let picker = Rc::clone(self);
+            glib::timeout_add_local_once(FIRST_PAINT_WAIT, move || picker.capture_others());
+        }
+        Ok(())
     }
-    win.add_controller(keys);
-    win.connect_map(move |_| {
-        area.grab_focus();
-    });
-    win.present();
-    Ok(())
+
+    /// Captures every other output side by side, each surface showing as its pixels
+    /// arrive. Runs once.
+    fn capture_others(self: &Rc<Self>) {
+        let Some(others) = self.others.borrow_mut().take() else {
+            return;
+        };
+        for index in others {
+            let name = self.desk.outputs[index].name.clone();
+            let pending = gio::spawn_blocking(move || capture_output(&name));
+            let picker = Rc::clone(self);
+            glib::spawn_future_local(async move {
+                let pixels = pending
+                    .await
+                    .map_err(|_| anyhow!("capture worker stopped"))
+                    .and_then(|r| r);
+                if let Err(error) = picker.arrive(index, pixels) {
+                    eprintln!(
+                        "reaper-overlay: couldn't freeze {}: {error:#}",
+                        picker.desk.outputs[index].name
+                    );
+                }
+            });
+        }
+    }
+
+    fn refresh(&self) {
+        let selection = self.selection.borrow();
+        let preview = selection.preview(&self.desk);
+        let badge = preview.and_then(|(rect, window)| {
+            let on = badge_output(&self.desk, rect)?;
+            Some((on, rect, badge_text(&self.desk, rect, window)?))
+        });
+        let now = (
+            preview.map(|(rect, _)| rect),
+            selection.point.filter(|_| selection.dragging()),
+        );
+        let before = self.drawn.replace(now);
+        for surface in self.surfaces.borrow().iter() {
+            let bounds = self.desk.outputs[surface.index].bounds;
+            let here = badge
+                .as_ref()
+                .filter(|(on, _, _)| *on == surface.index)
+                .map(|(_, rect, label)| (*rect, label.as_str()));
+            let dirty = shows(bounds, before) || shows(bounds, now);
+            surface.update(bounds, here, dirty);
+        }
+    }
+
+    /// Hides every surface, hands `pick` on, then destroys the surfaces. `closing` is the
+    /// surface whose own close request led here; GTK destroys that one itself.
+    fn close(&self, pick: Option<Pick>, closing: Option<usize>) {
+        if self.closed.replace(true) {
+            return;
+        }
+        let surfaces = std::mem::take(&mut *self.surfaces.borrow_mut());
+        for surface in &surfaces {
+            surface.win.set_visible(false);
+        }
+        if let Some(complete) = self.complete.borrow_mut().take() {
+            complete(pick);
+        }
+        for surface in surfaces {
+            if Some(surface.index) != closing {
+                surface.win.destroy();
+            }
+        }
+    }
+
+    /// The desk's outputs with whatever pixels each has once every output under `rect` has
+    /// answered (each capture is bounded, so this is too).
+    async fn frozen_under(&self, rect: Rect) -> Vec<FrozenOutput> {
+        let deadline = Instant::now() + CAPTURE_WAIT;
+        loop {
+            let waiting = self
+                .desk
+                .outputs
+                .iter()
+                .zip(self.frozen.borrow().iter())
+                .any(|(out, f)| matches!(f, Frozen::Pending) && rect.within(out.bounds).is_some());
+            if !waiting || Instant::now() >= deadline {
+                break;
+            }
+            glib::timeout_future(CAPTURE_POLL).await;
+        }
+        self.desk
+            .outputs
+            .iter()
+            .zip(self.frozen.borrow().iter())
+            .map(|(out, frozen)| {
+                let pixels = match frozen {
+                    Frozen::Ready(pixels) => Some(pixels.clone()),
+                    Frozen::Pending | Frozen::Failed => None,
+                };
+                FrozenOutput {
+                    bounds: out.bounds,
+                    pixel_size: out.pixel_size.get(),
+                    pixels,
+                }
+            })
+            .collect()
+    }
+
+    fn show_surface(self: &Rc<Self>, index: usize, pixels: &Pixels) -> Result<()> {
+        let out = &self.desk.outputs[index];
+        let bounds = out.bounds;
+        let pixel_size = (pixels.width, pixels.height);
+        let monitor = self
+            .monitors
+            .get(index)
+            .with_context(|| format!("output {} isn't available in GTK", out.name))?;
+        let surface = cairo::RecordingSurface::create(cairo::Content::Color, None)?;
+        let cr = cairo::Context::new(&surface)?;
+        cr.set_source_pixbuf(&pixels.pixbuf(), 0.0, 0.0);
+        let background = cr.source();
+        background.set_extend(cairo::Extend::Pad);
+        let one_to_one = (bounds.width().round() as i32 - pixels.width).abs() <= 1
+            && (bounds.height().round() as i32 - pixels.height).abs() <= 1;
+        background.set_filter(if one_to_one {
+            cairo::Filter::Nearest
+        } else {
+            cairo::Filter::Best
+        });
+
+        let win = ApplicationWindow::builder()
+            .application(&self.app)
+            .title("Reaper screenshot selector")
+            .decorated(false)
+            .build();
+        win.add_css_class("reaper-window");
+        win.add_css_class("reaper-freeze-window");
+        crate::current_theme().apply_class(&win);
+        win.init_layer_shell();
+        win.set_monitor(Some(monitor));
+        win.set_layer(Layer::Overlay);
+        win.set_namespace(Some("reaper-freeze"));
+        for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+            win.set_anchor(edge, true);
+        }
+        win.set_exclusive_zone(-1);
+        let keyboard = index == 0;
+        win.set_keyboard_mode(if keyboard {
+            KeyboardMode::Exclusive
+        } else {
+            KeyboardMode::None
+        });
+
+        let area = DrawingArea::new();
+        area.set_focusable(keyboard);
+        area.set_cursor_from_name(Some("crosshair"));
+        let badge = Label::builder()
+            .halign(Align::Start)
+            .valign(Align::Start)
+            .can_target(false)
+            .ellipsize(pango::EllipsizeMode::End)
+            .max_width_chars(52)
+            .visible(false)
+            .build();
+        badge.add_css_class("shot-selection-badge");
+
+        let layers = Overlay::new();
+        layers.set_child(Some(&area));
+        let badges = Fixed::new();
+        badges.set_can_target(false);
+        badges.put(&badge, 0.0, 0.0);
+        layers.add_overlay(&badges);
+        layers.set_clip_overlay(&badges, true);
+        let hint = Label::new(Some(
+            "Arrows move · Shift+arrows resize · Enter captures · Esc cancels",
+        ));
+        hint.add_css_class("shot-selection-badge");
+        hint.set_halign(Align::Center);
+        hint.set_valign(Align::End);
+        hint.set_margin_bottom(24);
+        hint.set_margin_start(12);
+        hint.set_margin_end(12);
+        hint.set_wrap(true);
+        hint.set_wrap_mode(pango::WrapMode::WordChar);
+        hint.set_justify(gtk4::Justification::Center);
+        hint.set_can_target(false);
+        layers.add_overlay(&hint);
+        win.set_child(Some(&layers));
+
+        {
+            let picker = Rc::clone(self);
+            area.set_draw_func(move |_, cr, width, height| {
+                if index == 0 && picker.others.borrow().is_some() {
+                    let picker = Rc::clone(&picker);
+                    glib::idle_add_local_once(move || picker.capture_others());
+                }
+                cr.scale(
+                    f64::from(width) / bounds.width(),
+                    f64::from(height) / bounds.height(),
+                );
+                let _ = draw_selection(
+                    cr,
+                    &background,
+                    bounds,
+                    pixel_size,
+                    &picker.desk,
+                    &picker.selection.borrow(),
+                );
+            });
+        }
+
+        {
+            let picker = Rc::clone(self);
+            win.connect_close_request(move |_| {
+                picker.close(None, Some(index));
+                glib::Propagation::Proceed
+            });
+        }
+
+        let to_layout = {
+            let area = area.downgrade();
+            move |x: f64, y: f64| {
+                let (w, h) = area
+                    .upgrade()
+                    .map_or((bounds.width(), bounds.height()), |area| {
+                        (
+                            f64::from(area.width().max(1)),
+                            f64::from(area.height().max(1)),
+                        )
+                    });
+                (x * bounds.width() / w, y * bounds.height() / h)
+            }
+        };
+        let to_global = {
+            let to_layout = to_layout.clone();
+            move |x: f64, y: f64| {
+                let (x, y) = to_layout(x, y);
+                (bounds.left + x, bounds.top + y)
+            }
+        };
+
+        let motion = EventControllerMotion::new();
+        {
+            let picker = Rc::clone(self);
+            let to_global = to_global.clone();
+            motion.connect_motion(move |_, x, y| {
+                if picker.selection.borrow().drag.is_none() {
+                    picker.selection.borrow_mut().update(to_global(x, y));
+                    picker.refresh();
+                }
+            });
+        }
+        {
+            let picker = Rc::clone(self);
+            motion.connect_leave(move |_| {
+                let mut selection = picker.selection.borrow_mut();
+                if selection.drag.is_none() && selection.point.is_some_and(|p| bounds.contains(p)) {
+                    selection.point = None;
+                    drop(selection);
+                    picker.refresh();
+                }
+            });
+        }
+        area.add_controller(motion);
+
+        let drag = GestureDrag::new();
+        drag.set_button(gdk::BUTTON_PRIMARY);
+        {
+            let picker = Rc::clone(self);
+            drag.connect_drag_begin(move |_, x, y| {
+                let start = to_global(x, y);
+                let mut selection = picker.selection.borrow_mut();
+                selection.point = Some(start);
+                selection.keyboard = None;
+                selection.drag = Some(Drag {
+                    start,
+                    crossed_threshold: false,
+                });
+                drop(selection);
+                picker.refresh();
+            });
+        }
+        let translate_offset = move |selection: &mut Selection, dx, dy| {
+            if let Some((x, y)) = selection.drag.as_ref().map(|drag| drag.start) {
+                let (dx, dy) = to_layout(dx, dy);
+                selection.update((x + dx, y + dy));
+            }
+        };
+        {
+            let picker = Rc::clone(self);
+            let translate_offset = translate_offset.clone();
+            drag.connect_drag_update(move |_, dx, dy| {
+                translate_offset(&mut picker.selection.borrow_mut(), dx, dy);
+                picker.refresh();
+            });
+        }
+        {
+            let picker = Rc::clone(self);
+            drag.connect_drag_end(move |gesture, dx, dy| {
+                let released = gesture.current_event().is_some_and(|event| {
+                    matches!(
+                        event.event_type(),
+                        gdk::EventType::ButtonRelease | gdk::EventType::TouchEnd
+                    )
+                });
+                if !released {
+                    return;
+                }
+                let mut selection = picker.selection.borrow_mut();
+                translate_offset(&mut selection, dx, dy);
+                let pick = selection.pick(&picker.desk);
+                selection.drag = None;
+                drop(selection);
+                if pick.is_some() {
+                    picker.close(pick, None);
+                } else {
+                    picker.refresh();
+                }
+            });
+        }
+        {
+            let picker = Rc::clone(self);
+            drag.connect_cancel(move |_, _| {
+                picker.selection.borrow_mut().drag = None;
+                picker.refresh();
+            });
+        }
+        area.add_controller(drag);
+
+        if keyboard {
+            let keys = EventControllerKey::new();
+            keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            let picker = Rc::clone(self);
+            keys.connect_key_pressed(move |_, key, _, modifiers| {
+                let step = 12.0;
+                let offset = match key {
+                    gdk::Key::Left => Some((-step, 0.0)),
+                    gdk::Key::Right => Some((step, 0.0)),
+                    gdk::Key::Up => Some((0.0, -step)),
+                    gdk::Key::Down => Some((0.0, step)),
+                    _ => None,
+                };
+                if let Some((dx, dy)) = offset {
+                    let resize = modifiers.contains(gdk::ModifierType::SHIFT_MASK);
+                    picker
+                        .selection
+                        .borrow_mut()
+                        .keyboard_move(&picker.desk, dx, dy, resize);
+                    picker.refresh();
+                    return glib::Propagation::Stop;
+                }
+                let pick = match key {
+                    gdk::Key::Return | gdk::Key::KP_Enter => {
+                        let pick = picker.selection.borrow().pick(&picker.desk);
+                        if pick.is_none() {
+                            return glib::Propagation::Stop;
+                        }
+                        pick
+                    }
+                    gdk::Key::space => {
+                        let home = picker.selection.borrow().home(&picker.desk);
+                        picker
+                            .desk
+                            .outputs
+                            .get(home)
+                            .map(|out| Pick::whole(out.bounds))
+                    }
+                    gdk::Key::Escape => None,
+                    _ => return glib::Propagation::Proceed,
+                };
+                picker.close(pick, None);
+                glib::Propagation::Stop
+            });
+            win.add_controller(keys);
+            let area = area.downgrade();
+            win.connect_map(move |_| {
+                if let Some(area) = area.upgrade() {
+                    area.grab_focus();
+                }
+            });
+        }
+        self.surfaces.borrow_mut().push(SelectorSurface {
+            index,
+            win: win.clone(),
+            area,
+            badges,
+            badge,
+        });
+        win.present();
+        Ok(())
+    }
 }
 
 fn write_new_png(path: &Path, png: &[u8]) -> io::Result<()> {
@@ -1450,19 +1983,70 @@ fn draft_id() -> String {
 fn finish_capture(
     bridge: BridgeClient,
     mode: Mode,
-    pixels: Pixels,
+    frozen: Vec<FrozenOutput>,
     pick: Pick,
-    scale: f64,
     prefs: ShotPrefs,
 ) -> Result<ShotResult> {
-    let rounding = if pick.corners.contains(&true) {
+    let png = render_pick(&frozen, pick, |scale| {
         window_rounding_logical(pick.window).scaled(scale)
-    } else {
-        Rounding::NONE
-    };
-    let png = encode_crop_png(&pixels.pixbuf(), pick.crop, rounding, pick.corners)?;
-    drop(pixels);
+    })?;
+    drop(frozen);
     finish_png(&bridge, mode, &png, prefs)
+}
+
+/// The picked rect as a PNG. On one output it is that output's pixels, cropped exactly;
+/// across outputs it is composed at the sharpest scale it touches ([`plan_canvas`]).
+/// `rounding` gives the window's corner at a scale, asked only when a corner is the
+/// window's own.
+fn render_pick(
+    frozen: &[FrozenOutput],
+    pick: Pick,
+    rounding: impl Fn(f64) -> Rounding,
+) -> Result<Vec<u8>> {
+    let corner = |scale: f64| {
+        if pick.corners.contains(&true) {
+            rounding(scale)
+        } else {
+            Rounding::NONE
+        }
+    };
+    let whole = frozen
+        .iter()
+        .find(|out| pick.rect.inside(out.bounds))
+        .and_then(|out| Some((out.bounds, out.pixels.as_ref()?)));
+    if let Some((bounds, pixels)) = whole {
+        let crop = pick
+            .rect
+            .pixel_crop(bounds, (pixels.width, pixels.height))
+            .context("The selection is empty")?;
+        let scale = f64::from(pixels.width) / bounds.width().max(1.0);
+        return encode_crop_png(&pixels.pixbuf(), crop, corner(scale), pick.corners);
+    }
+    let geometry: Vec<(Rect, (i32, i32))> = frozen
+        .iter()
+        .map(|out| {
+            let size = out
+                .pixels
+                .as_ref()
+                .map_or(out.pixel_size, |p| (p.width, p.height));
+            (out.bounds, size)
+        })
+        .collect();
+    let canvas = plan_canvas(pick.rect, &geometry).context("The selection is off every screen")?;
+    let sources: Vec<Option<&Pixels>> = frozen.iter().map(|out| out.pixels.as_ref()).collect();
+    if !canvas
+        .parts
+        .iter()
+        .any(|part| sources[part.index].is_some())
+    {
+        bail!("no output under the selection was captured");
+    }
+    let surface = compose_canvas(&canvas, &sources, corner(canvas.scale), pick.corners)?;
+    let mut png = Vec::new();
+    surface
+        .write_to_png(&mut png)
+        .context("encode the composed PNG")?;
+    Ok(png)
 }
 
 /// The preferences a capture reads, taken on the main thread before it starts.
@@ -1845,31 +2429,80 @@ fn open_scroll_hud(
     });
 }
 
-async fn capture_pointer_output() -> Result<(gdk::Monitor, FrozenFrame)> {
-    let monitor: Monitor = gio::spawn_blocking(|| {
-        let layout = crate::hypr::monitors();
-        let target =
-            crate::pointer_hypr_monitor(&layout).context("Hyprland has no capture monitor")?;
-        hypr_json::<Vec<Monitor>>("monitors")?
-            .into_iter()
-            .find(|monitor| monitor.name == target.name)
-            .context("The capture monitor was disconnected")
-    })
-    .await
-    .map_err(|_| anyhow!("monitor query worker stopped"))??;
-    let output = crate::monitor_named(&monitor.name)
-        .with_context(|| format!("capture output {} isn't available in GTK", monitor.name))?;
-    let geometry =
-        crate::monitor_layout(&output).context("The capture display was disconnected")?;
-    if geometry.width() <= 0 || geometry.height() <= 0 {
-        bail!("focused output has no logical size");
+/// Hyprland's monitors with their workspaces and layout, the one under the pointer first.
+fn desk_monitors() -> Result<Vec<(Monitor, crate::hypr::MonitorInfo)>> {
+    let bytes = crate::hypr::json_bytes("monitors").context("hyprctl monitors failed")?;
+    let monitors: Vec<Monitor> =
+        serde_json::from_slice(&bytes).context("parse hyprctl monitors")?;
+    let layout: Vec<crate::hypr::MonitorInfo> =
+        serde_json::from_slice(&bytes).context("parse hyprctl monitors")?;
+    let pointer = crate::pointer_hypr_monitor(&layout)
+        .context("Hyprland has no capture monitor")?
+        .name
+        .clone();
+    let mut pairs: Vec<_> = monitors
+        .into_iter()
+        .filter_map(|monitor| {
+            if monitor.mirrors() {
+                return None;
+            }
+            let info = layout
+                .iter()
+                .find(|info| info.name == monitor.name)?
+                .clone();
+            let (_, _, w, h) = info.logical_rect();
+            (w > 0 && h > 0).then_some((monitor, info))
+        })
+        .collect();
+    let at = pairs
+        .iter()
+        .position(|(monitor, _)| monitor.name == pointer)
+        .context("The capture monitor was disconnected")?;
+    let first = pairs.remove(at);
+    pairs.insert(0, first);
+    Ok(pairs)
+}
+
+/// Freezes every output and opens the picker over them. The pointer's output is captured
+/// and shown first, exactly as a single monitor always was; once it has painted, the
+/// others are captured side by side and each maps as its pixels arrive.
+async fn freeze_desk(app: &Application) -> Result<Rc<Picker>> {
+    let pairs = gio::spawn_blocking(desk_monitors)
+        .await
+        .map_err(|_| anyhow!("monitor query worker stopped"))??;
+    let pointer = pairs
+        .first()
+        .map(|(m, _)| m.name.clone())
+        .unwrap_or_default();
+    let pairs: Vec<_> = pairs
+        .into_iter()
+        .filter_map(|(monitor, info)| {
+            let Some(gdk) = crate::monitor_named(&monitor.name) else {
+                eprintln!(
+                    "reaper-overlay: output {} isn't available in GTK; not freezing it",
+                    monitor.name
+                );
+                return None;
+            };
+            Some(((monitor, info), gdk))
+        })
+        .collect();
+    if pairs.first().is_none_or(|((m, _), _)| m.name != pointer) {
+        bail!("capture output {pointer} isn't available in GTK");
     }
-    let frame = gio::spawn_blocking(move || {
-        FrozenFrame::capture(monitor, (geometry.width(), geometry.height()))
-    })
-    .await
-    .map_err(|_| anyhow!("screenshot worker stopped"))??;
-    Ok((output, frame))
+    let name = pointer.clone();
+    let first = gio::spawn_blocking(move || capture_output(&name));
+    let clients = gio::spawn_blocking(|| hypr_json::<Vec<Client>>("clients"));
+    let first = first
+        .await
+        .map_err(|_| anyhow!("capture worker stopped"))??;
+    let clients = clients
+        .await
+        .map_err(|_| anyhow!("client query worker stopped"))??;
+    let (monitors, gdk_monitors): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+    let picker = Picker::new(app, Desk::new(&monitors, &clients), gdk_monitors);
+    picker.arrive(0, Ok(first))?;
+    Ok(picker)
 }
 
 pub fn open(
@@ -1889,16 +2522,11 @@ pub fn open(
             if !gtk4_layer_shell::is_supported() {
                 bail!("layer shell isn't available");
             }
-            let (output, frame) = capture_pointer_output().await?;
-            let pixels = frame.pixels.clone();
-            let scale = frame.scale;
-            let origin = frame.monitor_origin;
-            let bounds = frame.bounds;
-            let pixel_size = (frame.pixels.width, frame.pixels.height);
+            let picker = freeze_desk(&app).await?;
             let shot_app = app.clone();
             let done = Rc::clone(&pending);
-            let out_mon = output.clone();
-            show_selector(&app, &output, frame, move |selection| {
+            let held = Rc::clone(&picker);
+            *picker.complete.borrow_mut() = Some(Box::new(move |selection: Option<Pick>| {
                 let Some(pick) = selection else {
                     done.set(false);
                     return;
@@ -1907,22 +2535,28 @@ pub fn open(
                     sfx::play(Sound::Shutter);
                 }
                 if mode == Mode::Scroll {
-                    let region = ScrollRegion::for_pick(origin, bounds, pixel_size, pick.crop);
-                    let monitor_rect = (
-                        origin.0,
-                        origin.1,
-                        bounds.width().round() as i32,
-                        bounds.height().round() as i32,
-                    );
-                    open_scroll_hud(&shot_app, &client, &done, &out_mon, region, monitor_rect);
+                    if let Some(target) = scroll_target(&held, pick) {
+                        open_scroll_hud(
+                            &shot_app,
+                            &client,
+                            &done,
+                            &target.monitor,
+                            target.region,
+                            target.monitor_rect,
+                        );
+                    } else {
+                        done.set(false);
+                    }
                     return;
                 }
                 let bridge = client.borrow().clone();
                 let prefs = ShotPrefs::current();
                 glib::spawn_future_local(async move {
                     let busy = crate::BusyGuard::new();
+                    let frozen = held.frozen_under(pick.rect).await;
+                    drop(held);
                     let result = gio::spawn_blocking(move || {
-                        finish_capture(bridge, mode, pixels, pick, scale, prefs)
+                        finish_capture(bridge, mode, frozen, pick, prefs)
                     })
                     .await
                     .map_err(|_| anyhow!("screenshot worker stopped"))
@@ -1931,7 +2565,8 @@ pub fn open(
                     done.set(false);
                     deliver(&shot_app, &client, mode, result);
                 });
-            })
+            }));
+            Ok(())
         }
         .await;
         if let Err(error) = result {
@@ -1939,6 +2574,57 @@ pub fn open(
             report_error(&app, mode, &error);
         }
     });
+}
+
+/// Where a scroll capture runs: the output for the HUD, the region in layout px for `grim`,
+/// and that output's layout rect.
+struct ScrollTarget {
+    monitor: gdk::Monitor,
+    region: ScrollRegion,
+    monitor_rect: (i32, i32, i32, i32),
+}
+
+/// The scroll capture of `pick`, its HUD on the output holding it (or its centre).
+fn scroll_target(picker: &Picker, pick: Pick) -> Option<ScrollTarget> {
+    let desk = &picker.desk;
+    let centre = (
+        (pick.rect.left + pick.rect.right) / 2.0,
+        (pick.rect.top + pick.rect.bottom) / 2.0,
+    );
+    let home = desk
+        .outputs
+        .iter()
+        .position(|o| pick.rect.inside(o.bounds))
+        .or_else(|| desk.output_at(centre))
+        .unwrap_or(0);
+    let out = desk.outputs.get(home)?;
+    let monitor = picker.monitors.get(home)?.clone();
+    let origin = (out.bounds.left as i32, out.bounds.top as i32);
+    let local = Rect::between((0.0, 0.0), (out.bounds.width(), out.bounds.height()));
+    let monitor_rect = (
+        origin.0,
+        origin.1,
+        out.bounds.width().round() as i32,
+        out.bounds.height().round() as i32,
+    );
+    let region = if pick.rect.inside(out.bounds) {
+        let crop = pick.rect.pixel_crop(out.bounds, out.pixel_size.get())?;
+        ScrollRegion::for_pick(origin, local, out.pixel_size.get(), crop)
+    } else {
+        let canvas = plan_canvas(pick.rect, &desk.geometry())?;
+        ScrollRegion {
+            x: pick.rect.left.round() as i32,
+            y: pick.rect.top.round() as i32,
+            w: (pick.rect.width().round() as i32).max(2),
+            h: (pick.rect.height().round() as i32).max(2),
+            scale: canvas.scale,
+        }
+    };
+    Some(ScrollTarget {
+        monitor,
+        region,
+        monitor_rect,
+    })
 }
 
 fn deliver(
@@ -2099,6 +2785,7 @@ fn window_crop(
         fullscreen: window.fullscreen != 0,
         title: String::new(),
         address: parse_address(&window.address),
+        home: 0,
     };
     let crop = snap.rect.pixel_crop(bounds, pixel_size)?;
     let scale = f64::from(pixel_size.0) / bounds.width().max(1.0);
@@ -2495,23 +3182,364 @@ pub(crate) mod tests {
         assert_eq!(line.pixel_crop(bounds, size), None);
     }
 
-    #[test]
-    fn hit_testing_uses_frontmost_visible_window_and_half_open_edges() {
-        let window = |a, b, title: &str| SnapWindow {
+    fn snap_window(a: Point, b: Point, title: &str, home: usize) -> SnapWindow {
+        SnapWindow {
             rect: Rect::between(a, b),
             full: Rect::between(a, b),
             fullscreen: false,
             title: title.into(),
             address: None,
-        };
-        let windows = [
-            window((30.0, 30.0), (150.0, 100.0), "front"),
-            window((10.0, 10.0), (200.0, 200.0), "back"),
-        ];
-        let hit = |point| hit_window(&windows, point).map(|w| w.title.as_str());
+            home,
+        }
+    }
+
+    fn output(bounds: Rect, pixel_size: (i32, i32)) -> DeskOutput {
+        DeskOutput {
+            name: String::new(),
+            bounds,
+            pixel_size: Cell::new(pixel_size),
+        }
+    }
+
+    /// kuwai's sandbox `dual`: 1920×1200 at 1.25 (1536×960 logical) with 2560×1440 at 1
+    /// to its right.
+    fn dual(windows: Vec<SnapWindow>) -> Desk {
+        Desk::laid_out(
+            vec![
+                output(full(1536.0, 960.0), (1920, 1200)),
+                output(Rect::between((1536.0, 0.0), (4096.0, 1440.0)), (2560, 1440)),
+            ],
+            windows,
+        )
+    }
+
+    #[test]
+    fn hit_testing_uses_frontmost_visible_window_and_half_open_edges() {
+        let desk = Desk::laid_out(
+            vec![output(full(400.0, 400.0), (400, 400))],
+            vec![
+                snap_window((30.0, 30.0), (150.0, 100.0), "front", 0),
+                snap_window((10.0, 10.0), (200.0, 200.0), "back", 0),
+            ],
+        );
+        let hit = |point| desk.hit(point).map(|w| w.title.as_str());
         assert_eq!(hit((30.0, 30.0)), Some("front"));
         assert_eq!(hit((150.0, 100.0)), Some("back"));
         assert_eq!(hit((200.0, 100.0)), None);
+    }
+
+    #[test]
+    fn every_monitor_snaps_its_own_windows_before_a_neighbours_overhang() {
+        let desk = dual(vec![
+            snap_window((1200.0, 100.0), (1800.0, 500.0), "floating over", 0),
+            snap_window((1536.0, 0.0), (2800.0, 1440.0), "tiled on the right", 1),
+        ]);
+        let hit = |point| desk.hit(point).map(|w| w.title.as_str());
+        assert_eq!(hit((1300.0, 200.0)), Some("floating over"));
+        assert_eq!(
+            hit((1700.0, 200.0)),
+            Some("tiled on the right"),
+            "the right monitor's own window comes first on the right monitor"
+        );
+        assert_eq!(hit((3000.0, 1000.0)), None);
+        assert_eq!(desk.output_at((1535.9, 10.0)), Some(0));
+        assert_eq!(desk.output_at((1536.0, 10.0)), Some(1));
+        assert_eq!(
+            desk.output_at((100.0, 1000.0)),
+            None,
+            "below the short monitor"
+        );
+        assert_eq!(desk.extent, full(4096.0, 1440.0));
+    }
+
+    #[test]
+    fn a_drag_crosses_monitors_in_layout_coordinates() -> Result<()> {
+        let desk = dual(Vec::new());
+        let mut selection = Selection {
+            point: Some((1000.0, 500.0)),
+            drag: Some(Drag {
+                start: (1000.0, 500.0),
+                crossed_threshold: false,
+            }),
+            keyboard: None,
+        };
+        selection.update((2000.0, 900.0));
+        let pick = selection.pick(&desk).context("a cross-monitor pick")?;
+        assert_eq!(pick.rect, Rect::between((1000.0, 500.0), (2000.0, 900.0)));
+        assert_eq!(
+            desk.picked_size(pick.rect),
+            Some((1250, 500)),
+            "composed at the sharper monitor's 1.25"
+        );
+
+        selection.update((5000.0, -40.0));
+        let (rect, _) = selection.preview(&desk).context("clipped to the desk")?;
+        assert_eq!(rect, Rect::between((1000.0, 0.0), (4096.0, 500.0)));
+
+        let on_right = Rect::between((2000.0, 100.0), (2560.0, 450.0));
+        assert_eq!(desk.picked_size(on_right), Some((560, 350)));
+        let on_left = Rect::between((100.0, 100.0), (660.0, 450.0));
+        assert_eq!(
+            desk.picked_size(on_left),
+            Some((700, 438)),
+            "560×350 logical at 1.25, as a single-monitor pick always was"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_selection_repaints_only_the_monitors_it_shows_on() {
+        let desk = dual(Vec::new());
+        let (left, right) = (desk.outputs[0].bounds, desk.outputs[1].bounds);
+        let on_left = (Some(Rect::between((10.0, 10.0), (300.0, 300.0))), None);
+        assert!(shows(left, on_left));
+        assert!(!shows(right, on_left));
+        let at_seam = (Some(Rect::between((10.0, 10.0), (1536.0, 300.0))), None);
+        assert!(
+            shows(right, at_seam),
+            "its frame and handles reach over the seam"
+        );
+        let guides = (None, Some((100.0, 500.0)));
+        assert!(
+            shows(right, guides),
+            "the drag's level guide runs across both"
+        );
+        assert!(!shows(left, (None, Some((2000.0, 1200.0)))));
+        assert!(!shows(left, (None, None)));
+    }
+
+    #[test]
+    fn a_layout_offset_never_moves_a_pixel_crop() {
+        let local = full(1536.0, 960.0);
+        let placed = Rect::between((1920.0, 0.0), (3456.0, 960.0));
+        for x in [0.0, 0.8, 0.4, 101.6, 733.2, 1535.2] {
+            for y in [0.0, 0.8, 37.6, 959.2] {
+                let a = Rect::between((x, y), (x + 0.8, y + 0.8));
+                let b = Rect::between((x + 1920.0, y), (x + 1920.8, y + 0.8));
+                assert_eq!(
+                    a.pixel_crop(local, (1920, 1200)),
+                    b.pixel_crop(placed, (1920, 1200)),
+                    "at {x},{y}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn keyboard_moves_start_on_the_pointers_monitor_and_roam_the_desk() -> Result<()> {
+        let desk = dual(Vec::new());
+        let mut selection = Selection {
+            point: Some((3000.0, 700.0)),
+            ..Selection::default()
+        };
+        selection.keyboard_move(&desk, 12.0, 0.0, false);
+        let rect = selection.keyboard.context("a keyboard rect")?;
+        let third = |a: f64, b: f64| a + (b - a) / 3.0;
+        assert!((rect.left - (third(1536.0, 4096.0) + 12.0)).abs() < 1e-9);
+        assert!((rect.top - 480.0).abs() < 1e-9);
+        for _ in 0..400 {
+            selection.keyboard_move(&desk, -12.0, 0.0, false);
+        }
+        let rect = selection.keyboard.context("a keyboard rect")?;
+        assert_eq!(rect.left, 0.0, "the arrows carry it onto the other monitor");
+        assert_eq!(selection.home(&desk), 1);
+        selection.point = None;
+        assert_eq!(
+            selection.home(&desk),
+            0,
+            "Space falls back to the keyboard's monitor"
+        );
+        Ok(())
+    }
+
+    fn frozen_output(bounds: Rect, pixel_size: (i32, i32), pixels: Option<Pixels>) -> FrozenOutput {
+        FrozenOutput {
+            bounds,
+            pixel_size,
+            pixels,
+        }
+    }
+
+    fn solid(width: u32, height: u32, rgb: [u8; 3]) -> Result<Pixels> {
+        let px = [rgb[0], rgb[1], rgb[2], 255];
+        Pixels::from_rgba(width, height, px.repeat((width * height) as usize))
+    }
+
+    fn rgba_at(surface: &mut cairo::ImageSurface, x: i32, y: i32) -> Result<[u8; 4]> {
+        let stride = surface.stride() as usize;
+        let data = surface.data()?;
+        let at = y as usize * stride + x as usize * 4;
+        let (b, g, r, a) = (data[at], data[at + 1], data[at + 2], data[at + 3]);
+        Ok([r, g, b, a])
+    }
+
+    #[test]
+    fn a_cross_monitor_rect_is_laid_out_at_the_sharpest_scale() -> Result<()> {
+        let desk = dual(Vec::new());
+        let canvas = plan_canvas(
+            Rect::between((1000.0, 500.0), (2000.0, 900.0)),
+            &desk.geometry(),
+        )
+        .context("a canvas")?;
+        assert_eq!(
+            (canvas.width, canvas.height, canvas.scale),
+            (1250, 500, 1.25)
+        );
+        assert_eq!(
+            canvas.parts,
+            vec![
+                CanvasPart {
+                    index: 0,
+                    dest: [0, 0, 670, 500],
+                    zoom: (1.0, 1.0),
+                    origin: (-1250.0, -625.0),
+                },
+                CanvasPart {
+                    index: 1,
+                    dest: [670, 0, 580, 500],
+                    zoom: (1.25, 1.25),
+                    origin: (670.0, -625.0),
+                },
+            ],
+            "the parts meet at one canvas column"
+        );
+        assert!(plan_canvas(
+            Rect::between((10.0, 1000.0), (20.0, 1010.0)),
+            &desk.geometry()
+        )
+        .is_none_or(|c| c.parts.is_empty()));
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_scales_compose_without_a_seam_or_a_black_gap() -> Result<()> {
+        let left = solid(1920, 1200, [200, 30, 30])?;
+        let right = solid(2560, 1440, [30, 30, 200])?;
+        let desk = dual(Vec::new());
+        let rect = Rect::between((1000.3, 800.0), (2000.7, 1200.0));
+        let canvas = plan_canvas(rect, &desk.geometry()).context("a canvas")?;
+        let mut surface = compose_canvas(
+            &canvas,
+            &[Some(&left), Some(&right)],
+            Rounding::NONE,
+            [false; 4],
+        )?;
+        let seam = canvas.parts[1].dest[0];
+        for y in [0, 50, 199] {
+            for x in 0..canvas.width {
+                let want = if x < seam {
+                    [200, 30, 30, 255]
+                } else {
+                    [30, 30, 200, 255]
+                };
+                assert_eq!(rgba_at(&mut surface, x, y)?, want, "pixel {x},{y}");
+            }
+        }
+        assert_eq!(
+            canvas.parts[0].dest[3], 200,
+            "the short monitor ends at 960"
+        );
+        assert_eq!(
+            rgba_at(&mut surface, 10, canvas.height - 1)?[3],
+            0,
+            "below the short monitor stays transparent, never black"
+        );
+        assert_eq!(
+            rgba_at(&mut surface, seam, canvas.height - 1)?,
+            [30, 30, 200, 255]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_pick_on_one_monitor_stays_a_pixel_exact_crop() -> Result<()> {
+        let mut rgba = Vec::with_capacity(1920 * 1200 * 4);
+        for y in 0..1200u32 {
+            for x in 0..1920u32 {
+                rgba.extend_from_slice(&[(x % 251) as u8, (y % 241) as u8, 7, 255]);
+            }
+        }
+        let left = Pixels::from_rgba(1920, 1200, rgba)?;
+        let right = solid(2560, 1440, [30, 30, 200])?;
+        let frozen = vec![
+            frozen_output(full(1536.0, 960.0), (1920, 1200), Some(left)),
+            frozen_output(
+                Rect::between((1536.0, 0.0), (4096.0, 1440.0)),
+                (2560, 1440),
+                Some(right),
+            ),
+        ];
+        let pick = Pick::whole(Rect::between((100.0, 100.0), (660.0, 450.0)));
+        let png = render_pick(&frozen, pick, |_| Rounding::NONE)?;
+        assert_eq!(png_size(&png), Some((700, 438)));
+        let mut surface = cairo::ImageSurface::create_from_png(&mut std::io::Cursor::new(png))?;
+        assert_eq!(rgba_at(&mut surface, 0, 0)?, [125, 125, 7, 255]);
+        assert_eq!(
+            rgba_at(&mut surface, 699, 437)?,
+            [(824 % 251) as u8, (562 % 241) as u8, 7, 255]
+        );
+
+        let across = Pick::whole(Rect::between((1000.0, 500.0), (2000.0, 900.0)));
+        let png = render_pick(&frozen, across, |_| Rounding::NONE)?;
+        assert_eq!(png_size(&png), Some((1250, 500)));
+
+        let lost = vec![
+            frozen[0].clone(),
+            FrozenOutput {
+                pixels: None,
+                ..frozen[1].clone()
+            },
+        ];
+        let png = render_pick(&lost, across, |_| Rounding::NONE)?;
+        let mut surface = cairo::ImageSurface::create_from_png(&mut std::io::Cursor::new(png))?;
+        assert_eq!(
+            rgba_at(&mut surface, 1000, 10)?[3],
+            0,
+            "a monitor whose capture failed leaves its part transparent"
+        );
+        assert!(render_pick(
+            &lost,
+            Pick::whole(Rect::between((2000.0, 0.0), (2100.0, 50.0))),
+            |_| Rounding::NONE
+        )
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_window_floating_across_the_seam_keeps_its_corners() -> Result<()> {
+        let frozen = vec![
+            frozen_output(
+                full(1536.0, 960.0),
+                (1920, 1200),
+                Some(solid(1920, 1200, [240; 3])?),
+            ),
+            frozen_output(
+                Rect::between((1536.0, 0.0), (4096.0, 1440.0)),
+                (2560, 1440),
+                Some(solid(2560, 1440, [240; 3])?),
+            ),
+        ];
+        let pick = Pick {
+            rect: Rect::between((1400.0, 100.0), (1700.0, 300.0)),
+            corners: [true; 4],
+            window: Some(0x1f),
+        };
+        let asked = Cell::new(None);
+        let png = render_pick(&frozen, pick, |scale| {
+            asked.set(Some(scale));
+            Rounding {
+                px: 12.0 * scale,
+                power: 2.0,
+            }
+        })?;
+        assert_eq!(
+            asked.get(),
+            Some(1.25),
+            "the corner is scaled to the composed canvas"
+        );
+        assert_eq!(corner_alphas(png)?, [0; 4]);
+        Ok(())
     }
 
     #[test]
@@ -2581,6 +3609,7 @@ pub(crate) mod tests {
             fullscreen: false,
             title: "clipped".into(),
             address: Some(0xabc),
+            home: 0,
         };
         let corners = win.rounded_corners(win.rect);
         assert_eq!(
