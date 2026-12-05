@@ -881,6 +881,62 @@ tooltip.background {
   color: rgba(10, 12, 16, 0.86);
 }
 
+/* The shortcut sheet (?): one calm card over the preview, keys as small raised caps */
+.qa-keys {
+  background-color: rgba(18, 18, 22, 0.94);
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.08) 0%, rgba(255, 255, 255, 0.0) 40%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 16px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 12px 32px rgba(0, 0, 0, 0.34);
+  padding: 16px 20px;
+}
+
+.qa-keys-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.52);
+  margin-bottom: 2px;
+}
+
+.qa-keys-name {
+  font-size: 12px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.88);
+}
+
+.qa-key {
+  font-family: "Geist Mono", "JetBrains Mono", "Fira Code", "Adwaita Mono", monospace;
+  font-size: 11px;
+  font-weight: 500;
+  min-width: 14px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background-color: rgba(255, 255, 255, 0.10);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 0 rgba(0, 0, 0, 0.40);
+  color: rgba(255, 255, 255, 0.92);
+}
+
+.theme-light .qa-keys {
+  background-color: rgba(252, 252, 254, 0.98);
+  background-image: none;
+  border: 1px solid rgba(0, 0, 0, 0.10);
+  box-shadow: inset 0 1px 0 #ffffff, 0 12px 32px rgba(0, 0, 0, 0.16);
+}
+
+.theme-light .qa-keys-title {
+  color: rgba(10, 12, 16, 0.48);
+}
+
+.theme-light .qa-keys-name {
+  color: rgba(10, 12, 16, 0.86);
+}
+
+.theme-light .qa-key {
+  background-color: rgba(0, 0, 0, 0.05);
+  box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.10), 0 1px 0 #ffffff;
+  color: rgba(10, 12, 16, 0.86);
+}
+
 .qa-dims {
   font-family: "Geist Mono", "JetBrains Mono", "Fira Code", "Adwaita Mono", monospace;
   font-size: 11px;
