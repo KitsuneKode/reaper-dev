@@ -148,10 +148,17 @@ editor with every other mark editable. Its Marks section then says:
 moved or removed." There is no undo for them, because they are not marks any
 more. Redactions added later in the studio stay editable marks, as usual.
 
+With `annotate_keeps_raw` (the default), the shot is saved to Pictures,
+copied, and made a Studio project before Quick Annotate opens, so closing
+the editor with Esc still leaves a screenshot. Enter copies the edit.
+Ctrl+S renders the edit over the Pictures file: the Studio's base stays the
+raw shot, because the two files were one hard link until then. Ctrl+Shift+S
+leaves the raw shot alone and saves the edit as a new screenshot and project.
+
 ## Measuring Quick Annotate (sandbox only)
 
 Use `~/Projects/rice/bin/kuwai-sandbox-session`: a headless Hyprland with two
-monitors at scale 1.333 and 1.0. Never the owner's desktop. In the sandbox:
+monitors at scale 1.25 and 1.0 (`--monitors dual`). Never the owner's desktop. In the sandbox:
 
 - **hotkey → frozen selector**: from the bind's `exec` to the first committed
   frame of the selector surface (`WAYLAND_DEBUG=1` timestamps of its first
@@ -161,6 +168,20 @@ monitors at scale 1.333 and 1.0. Never the owner's desktop. In the sandbox:
 - **pointer → photon while drawing**: synthetic pointer motion *inside the
   sandbox's own seat*, timestamping each motion event against the next frame
   callback. Report p50/p95 at 60 Hz and at 144 Hz.
+
+Measured 2026-12-05 (release build, two headless monitors at 1.25 and 1.0,
+Intel render node, `WAYLAND_DEBUG` against the `exec` time):
+
+| Path | First committed frame |
+| --- | --- |
+| freeze picker, cold (no overlay running) | 132, 137, 152 ms |
+| freeze picker, warm (overlay resident) | 83–94 ms (9 runs) |
+| monitor shot, cold, to its thumbnail | 293 ms |
+| window shot, warm, to its thumbnail | 317 ms |
+
+About 40 ms of the warm path is the forwarding `reaper-overlay` process
+loading GTK before it writes one line to `overlay.sock`; a client without
+GTK would bring a warm picker to roughly 45 ms.
 
 
 ## Changing a mark's look

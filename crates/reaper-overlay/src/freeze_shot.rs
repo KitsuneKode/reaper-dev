@@ -18,7 +18,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,28 @@ const PROBE_BLOCKED: u8 = 2;
 
 static NATIVE_PROBE: AtomicU8 = AtomicU8::new(PROBE_UNKNOWN);
 static NATIVE_PROBE_LOCK: Mutex<()> = Mutex::new(());
+static GRABBING: AtomicUsize = AtomicUsize::new(0);
+
+/// Held while an output's pixels are being read: nothing of Reaper's may appear until then,
+/// or it lands in the picture.
+struct Grab;
+
+impl Grab {
+    fn new() -> Self {
+        GRABBING.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for Grab {
+    fn drop(&mut self) {
+        GRABBING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) fn grabbing() -> bool {
+    GRABBING.load(Ordering::Acquire) > 0
+}
 
 const DRAG_THRESHOLD: f64 = 8.0;
 type Point = (f64, f64);
@@ -550,6 +572,7 @@ fn capture_output_grim(name: &str) -> Result<Pixels> {
 /// into shared memory, or through `grim` when the compositor doesn't offer it or hasn't
 /// allowlisted this executable for the active Hyprland session.
 fn capture_output(name: &str) -> Result<Pixels> {
+    let _grab = Grab::new();
     if crate::executable_is_deleted() {
         eprintln!("reaper-overlay: executable replaced on disk; using grim until re-exec");
         return capture_output_grim(name);
@@ -1965,12 +1988,10 @@ fn capture_all_png() -> Result<Vec<u8>> {
             std::thread::spawn(move || capture_output(&name))
         })
         .collect();
-    let surface = cairo::ImageSurface::create(cairo::Format::Rgb24, width, height)
+    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height)
         .context("create the stitched canvas")?;
     {
         let cr = cairo::Context::new(&surface)?;
-        cr.set_source_rgb(0.0, 0.0, 0.0);
-        cr.paint()?;
         for (worker, rect) in workers.into_iter().zip(&rects) {
             let pixels = worker
                 .join()

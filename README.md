@@ -75,6 +75,7 @@ bun install && bun run build
 ./bin/reaper pill          # Toggle the floating Wayland capture pill
 ./bin/reaper studio        # Open the Studio UI
 ./bin/reaper shot annotate # Capture a region into Quick Annotate (G toggles backdrop)
+./bin/reaper shot delay 3 window # This window in 3 s (monitor, window, all or region); Esc cancels
 ./bin/reaper scroll-shot   # Launch the interactive Scroll Capture HUD
 ./bin/reaper pause         # Pause an active recording
 ./bin/reaper resume        # Resume a paused recording
@@ -94,6 +95,29 @@ windowrule = float on, center on, size (monitor_w*0.84) (monitor_h*0.84), match:
 bind = SUPER SHIFT, K, exec, reaper pill
 bind = SUPER ALT, K, exec, reaper studio
 ```
+
+### 4. Screenshots
+
+| Command | What it does |
+| --- | --- |
+| `reaper shot annotate` | Pick a region, then mark it up. The shot is copied and saved before the editor opens, so Esc still leaves a screenshot. Enter copies the edit, Ctrl+S saves it over the shot, Ctrl+Shift+S saves it as a new one. |
+| `reaper shot quick` | Pick a region: copied and saved, nothing else opens. |
+| `reaper shot freeze` | Freeze the screen, then pick a region or click a window. |
+| `reaper shot window` | The focused window, with its own rounded corners as transparency (none when fullscreen). |
+| `reaper shot monitor` | The keyboard-focused monitor. |
+| `reaper shot all` | Every monitor in one image, at the sharpest monitor's scale. |
+| `reaper shot ocr` | Pick a region; its text is copied. The language is `ocr_lang` in `~/.local/state/reaper/prefs.json` (passed to `tesseract -l`, `eng` by default, `eng+deu` for two). |
+| `reaper shot delay [1-10] [mode]` | The same after a countdown (3 s and the monitor by default). Esc cancels. |
+
+Screenshots go to `$XDG_PICTURES_DIR/Screenshots` (from the environment or
+`user-dirs.dirs`, else `~/Pictures/Screenshots`) as
+`Screenshot_YYYYMMDD_HHMMSS.png`, with the session's umask. The Studio's copy
+is a hard link to the same file, not a second copy. While the session is
+locked (kuwai's lock flag or Hyprland's session lock) only `monitor` and `all`
+run, and no thumbnail is shown. The same file has `annotate_keeps_raw`
+(true: Annotate saves the raw shot first) and `kuwai_skips_thumbnail` (true:
+when kuwai hosts Reaper, its clipboard island shows the shot instead of the
+corner thumbnail).
 
 ## Guides
 

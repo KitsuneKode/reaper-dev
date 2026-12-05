@@ -251,6 +251,9 @@ type WakeSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 
 /// How often the overlay looks at the bridge and the pill while it is awake.
 const POLL_EVERY: Duration = Duration::from_millis(500);
+/// A shot that takes this long says "Saving…", but only once its pixels are read.
+const SAVING_DELAY: Duration = Duration::from_millis(300);
+const SAVING_CHECK: Duration = Duration::from_millis(100);
 /// An idle overlay stays awake this long after a command, for the replies it may bring.
 const POLL_GRACE: Duration = Duration::from_secs(3);
 /// When an asleep overlay looks again whether it may exit, at the soonest.
@@ -3501,15 +3504,21 @@ fn build_ui(
                 shot.start(&app, &cli, &pending);
                 let capture_pending = Rc::clone(&pending);
                 let capture_app = app.clone();
-                glib::timeout_add_local_once(Duration::from_millis(300), move || {
-                    if capture_pending.get()
-                        && !capture_app.windows().iter().any(|window| {
-                            window.has_css_class("reaper-freeze-window")
-                                || window.has_css_class("reaper-scroll-window")
-                        })
-                    {
-                        show_shot_status(&capture_app, "Capturing…");
+                let asked = Instant::now();
+                glib::timeout_add_local(SAVING_CHECK, move || {
+                    if !capture_pending.get() {
+                        return glib::ControlFlow::Break;
                     }
+                    if asked.elapsed() < SAVING_DELAY || freeze_shot::grabbing() {
+                        return glib::ControlFlow::Continue;
+                    }
+                    if !capture_app.windows().iter().any(|window| {
+                        window.has_css_class("reaper-freeze-window")
+                            || window.has_css_class("reaper-scroll-window")
+                    }) {
+                        show_shot_status(&capture_app, "Saving…");
+                    }
+                    glib::ControlFlow::Break
                 });
                 restore_pins_after_shot(&pending, hidden.pins);
                 if restore_pill {
