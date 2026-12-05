@@ -423,6 +423,15 @@ fn pointer_hypr_monitor(monitors: &[hypr::MonitorInfo]) -> Option<&hypr::Monitor
 }
 
 fn kuwai_hosts_recording() -> bool {
+    kuwai_host(true)
+}
+
+/// kuwai is running and hosts Reaper (`host-ui`), so its clipboard island shows every copy.
+pub(crate) fn kuwai_hosts() -> bool {
+    kuwai_host(false)
+}
+
+fn kuwai_host(with_controls: bool) -> bool {
     let Ok(host) = fs::read_to_string(runtime_dir().join("host-ui")) else {
         return false;
     };
@@ -437,7 +446,16 @@ fn kuwai_hosts_recording() -> bool {
     let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
         return false;
     };
-    host_controls_available(lines, &stat)
+    if with_controls {
+        host_controls_available(lines, &stat)
+    } else {
+        host_alive(lines, &stat)
+    }
+}
+
+/// The host process is alive and is the one that wrote the file (same start time).
+fn host_alive<'a>(lines: impl Iterator<Item = &'a str>, stat: &str) -> bool {
+    host_controls_available(lines.filter(|line| !line.starts_with("controls")), stat)
 }
 
 fn host_controls_available<'a>(mut lines: impl Iterator<Item = &'a str>, stat: &str) -> bool {
@@ -1206,7 +1224,13 @@ fn show_corner_screenshot_toast(
         ui.tray.refresh();
     }
     notify_captures_changed();
-    let fast = ui().is_some_and(|u| u.prefs.borrow().fast_paste);
+    let (fast, kuwai_skips) = ui().map_or((false, true), |u| {
+        let prefs = u.prefs.borrow();
+        (prefs.fast_paste, prefs.kuwai_skips_thumbnail)
+    });
+    if (kuwai_skips && kuwai_hosts()) || hypr::session_locked() {
+        return;
+    }
     if fast || gdk::Display::default().is_none() || !gtk4_layer_shell::is_supported() {
         show_shot_status(app, status);
         return;
@@ -1293,6 +1317,16 @@ impl ShotRequest {
         }
     }
 
+    /// Needs a selector, a focused window or an editor, so it never starts while the
+    /// session is locked. Whole-monitor and every-monitor shots still work there.
+    fn interactive(self) -> bool {
+        match self {
+            Self::Freeze(_) => true,
+            Self::Direct(source) => source == "window",
+            Self::All => false,
+        }
+    }
+
     fn command(self) -> &'static str {
         match self {
             Self::Freeze(freeze_shot::Mode::Screenshot) => "freeze-shot",
@@ -1316,54 +1350,12 @@ impl ShotRequest {
             Self::Freeze(mode) => freeze_shot::open(app, client, pending, mode),
             Self::All => freeze_shot::open_all(app, client, pending),
             Self::Direct(source) => {
-                if pending.replace(true) {
-                    return;
-                }
-                let app = app.clone();
-                let client = Rc::clone(client);
-                let pending = Rc::clone(pending);
-                let mut bridge = client.borrow().clone();
-                glib::spawn_future_local(async move {
-                    let shot = gio::spawn_blocking(move || {
-                        let display = (source == "screen")
-                            .then(|| {
-                                pointer_hypr_monitor(&hypr::monitors())
-                                    .map(|monitor| monitor.name.clone())
-                            })
-                            .flatten();
-                        bridge.refresh_token();
-                        bridge.take_screenshot(source, display.as_deref(), None)
-                    })
-                    .await;
-                    pending.set(false);
-                    match shot {
-                        Ok(Ok(shot)) => {
-                            if let Some(path) =
-                                shot.get("image_path").and_then(|value| value.as_str())
-                            {
-                                sfx::play(Sound::Shutter);
-                                let source = provenance::resolve(
-                                    Path::new(path),
-                                    &pins_tray::media_dir(),
-                                    &pins_tray::pictures_dir(),
-                                );
-                                show_corner_screenshot_toast(
-                                    &app,
-                                    &client,
-                                    source,
-                                    "Screenshot saved",
-                                );
-                            } else {
-                                show_shot_status(&app, "Couldn't open screenshot preview");
-                            }
-                        }
-                        Ok(Err(error)) => {
-                            eprintln!("reaper-overlay: capture error: {error}");
-                            show_shot_status(&app, "Couldn't take screenshot");
-                        }
-                        Err(_) => show_shot_status(&app, "Couldn't take screenshot"),
-                    }
-                });
+                let what = if source == "window" {
+                    freeze_shot::Direct::Window
+                } else {
+                    freeze_shot::Direct::Monitor
+                };
+                freeze_shot::open_direct(app, client, pending, what);
             }
         }
     }
@@ -3410,6 +3402,9 @@ fn build_ui(
         let hide_surfaces = Rc::clone(&hide_transient_surfaces);
         let prepare = Rc::clone(&prepare_executable);
         Rc::new(move |shot: ShotRequest| {
+            if shot.interactive() && hypr::session_locked() {
+                return;
+            }
             if !prepare(Some(IpcCommand::Shot(shot, 0))) {
                 return;
             }
@@ -4070,7 +4065,10 @@ fn build_ui(
                     }
                 }
                 IpcCommand::Shot(shot, secs) => {
-                    if cancel_countdown() || recording_overlay_monitor().is_none() {
+                    if cancel_countdown()
+                        || recording_overlay_monitor().is_none()
+                        || (shot.interactive() && hypr::session_locked())
+                    {
                         return Duration::ZERO;
                     }
                     let start = Rc::clone(&start_shot);
@@ -4556,6 +4554,32 @@ mod tests {
         assert!(bands
             .iter()
             .any(|&(x, y, w, h)| x <= 230 && x + w >= 231 && y <= 22 && y + h >= 23));
+    }
+
+    #[test]
+    fn only_monitor_and_all_shots_run_while_locked() {
+        use freeze_shot::Mode;
+        for mode in [
+            Mode::Screenshot,
+            Mode::Ocr,
+            Mode::Annotate,
+            Mode::Quick,
+            Mode::Scroll,
+        ] {
+            assert!(ShotRequest::Freeze(mode).interactive());
+        }
+        assert!(ShotRequest::Direct("window").interactive());
+        assert!(!ShotRequest::Direct("screen").interactive());
+        assert!(!ShotRequest::All.interactive());
+    }
+
+    #[test]
+    fn kuwai_hosts_only_while_the_process_that_wrote_host_ui_lives() {
+        let stat = "123 (quickshell) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 129215081 20";
+        assert!(host_alive("started 129215081\ncontrols 0".lines(), stat));
+        assert!(!host_alive("started 1".lines(), stat), "a reused pid");
+        let zombie = "123 (quickshell) Z 1 2 3";
+        assert!(!host_alive("".lines(), zombie));
     }
 
     #[test]

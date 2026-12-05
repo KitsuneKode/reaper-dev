@@ -110,6 +110,8 @@ struct Monitor {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Client {
+    #[serde(default)]
+    address: String,
     monitor: i64,
     workspace: Workspace,
     at: [i32; 2],
@@ -140,6 +142,8 @@ struct SnapWindow {
     full: Rect,
     fullscreen: bool,
     title: String,
+    /// Hyprland's address for the window, as a number.
+    address: Option<u64>,
 }
 
 impl SnapWindow {
@@ -213,9 +217,15 @@ fn visible_windows(monitor: &Monitor, bounds: Rect, mut clients: Vec<Client>) ->
                 full,
                 fullscreen: client.fullscreen != 0,
                 title,
+                address: parse_address(&client.address),
             })
         })
         .collect()
+}
+
+/// `0x55d4c2a3b120` as a number, so a pick can carry it by value.
+fn parse_address(raw: &str) -> Option<u64> {
+    u64::from_str_radix(raw.strip_prefix("0x")?, 16).ok()
 }
 
 fn hit_window(windows: &[SnapWindow], point: Point) -> Option<&SnapWindow> {
@@ -331,7 +341,8 @@ struct FrozenFrame {
     bounds: Rect,
     windows: Vec<SnapWindow>,
     pixels: Pixels,
-    rounding: Rounding,
+    /// Captured pixels per logical pixel.
+    scale: f64,
 }
 
 /// Hyprland's window corners in captured pixels: `decoration:rounding` scaled to the
@@ -371,14 +382,56 @@ fn hypr_option(name: &str, key: &str) -> Option<f64> {
     crate::hypr::option_json(name)?.get(key)?.as_f64()
 }
 
-fn hypr_rounding_logical() -> Rounding {
-    Rounding {
-        px: hypr_option("decoration:rounding", "int")
-            .unwrap_or(0.0)
-            .clamp(0.0, 48.0),
-        power: hypr_option("decoration:rounding_power", "float")
-            .unwrap_or(2.0)
-            .clamp(1.0, 10.0),
+/// Hyprland's corner for the window at `address`, in logical px: the window's own
+/// `rounding` and `rounding_power` (window rules included), else the global decoration.
+fn window_rounding_logical(address: Option<u64>) -> Rounding {
+    let address = address.map(|a| format!("0x{a:x}"));
+    let prop = |name: &str| {
+        address
+            .as_deref()
+            .and_then(|a| crate::hypr::getprop(a, name))
+    };
+    let own = (prop("rounding"), prop("rounding_power"));
+    let global = || {
+        (
+            hypr_option("decoration:rounding", "int"),
+            hypr_option("decoration:rounding_power", "float"),
+        )
+    };
+    let (px, power) = match own {
+        (Some(px), Some(power)) => (Some(px), Some(power)),
+        (px, power) => {
+            let (gpx, gpower) = global();
+            (px.or(gpx), power.or(gpower))
+        }
+    };
+    Rounding::logical(px, power)
+}
+
+impl Rounding {
+    const NONE: Self = Self {
+        px: 0.0,
+        power: 2.0,
+    };
+
+    /// Hyprland's radius and power with its defaults and ranges: no radius, power 2 (a
+    /// circle), power between 1 and 10.
+    fn logical(px: Option<f64>, power: Option<f64>) -> Self {
+        Self {
+            px: px.filter(|px| px.is_finite()).unwrap_or(0.0).max(0.0),
+            power: power
+                .filter(|p| p.is_finite())
+                .unwrap_or(2.0)
+                .clamp(1.0, 10.0),
+        }
+    }
+
+    /// In captured pixels, at `scale` of them per logical pixel.
+    fn scaled(self, scale: f64) -> Self {
+        Self {
+            px: self.px * scale.max(0.0),
+            ..self
+        }
     }
 }
 
@@ -559,7 +612,6 @@ impl FrozenFrame {
         let name = monitor.name.clone();
         let shot = std::thread::spawn(move || capture_output(&name));
         let clients = hypr_json("clients");
-        let rounding = hypr_rounding_logical();
         let pixels = shot
             .join()
             .map_err(|_| anyhow!("capture worker stopped"))??;
@@ -571,10 +623,7 @@ impl FrozenFrame {
             bounds,
             windows,
             pixels,
-            rounding: Rounding {
-                px: rounding.px * scale,
-                power: rounding.power,
-            },
+            scale,
         })
     }
 
@@ -602,6 +651,8 @@ pub enum Mode {
 struct Pick {
     crop: [i32; 4],
     corners: [bool; 4],
+    /// The window picked whole, whose own corners the crop keeps.
+    window: Option<u64>,
 }
 
 #[derive(Default)]
@@ -670,9 +721,13 @@ impl Selection {
 
     fn pick(&self, frame: &FrozenFrame) -> Option<Pick> {
         let (rect, window) = self.preview(frame)?;
+        let corners = window.map_or([false; 4], |w| w.rounded_corners(rect));
         Some(Pick {
             crop: frame.crop(rect)?,
-            corners: window.map_or([false; 4], |w| w.rounded_corners(rect)),
+            corners,
+            window: window
+                .filter(|_| corners.contains(&true))
+                .and_then(|w| w.address),
         })
     }
 }
@@ -1049,6 +1104,7 @@ fn show_selector(
                 gdk::Key::space => result.set(frame.crop(frame.bounds).map(|crop| Pick {
                     crop,
                     corners: [false; 4],
+                    window: None,
                 })),
                 gdk::Key::Escape => result.set(None),
                 _ => return glib::Propagation::Proceed,
@@ -1373,9 +1429,14 @@ fn finish_capture(
     mode: Mode,
     pixels: Pixels,
     pick: Pick,
-    rounding: Rounding,
+    scale: f64,
     prefs: ShotPrefs,
 ) -> Result<ShotResult> {
+    let rounding = if pick.corners.contains(&true) {
+        window_rounding_logical(pick.window).scaled(scale)
+    } else {
+        Rounding::NONE
+    };
     let png = encode_crop_png(&pixels.pixbuf(), pick.crop, rounding, pick.corners)?;
     drop(pixels);
     finish_png(&bridge, mode, &png, prefs)
@@ -1807,7 +1868,7 @@ pub fn open(
             }
             let (output, frame) = capture_pointer_output().await?;
             let pixels = frame.pixels.clone();
-            let window_rounding = frame.rounding;
+            let scale = frame.scale;
             let origin = frame.monitor_origin;
             let bounds = frame.bounds;
             let pixel_size = (frame.pixels.width, frame.pixels.height);
@@ -1822,14 +1883,6 @@ pub fn open(
                 if mode != Mode::Ocr {
                     sfx::play(Sound::Shutter);
                 }
-                let rounding = if pick.corners.contains(&true) {
-                    window_rounding
-                } else {
-                    Rounding {
-                        px: 0.0,
-                        power: 2.0,
-                    }
-                };
                 if mode == Mode::Scroll {
                     let region = ScrollRegion::for_pick(origin, bounds, pixel_size, pick.crop);
                     let monitor_rect = (
@@ -1846,7 +1899,7 @@ pub fn open(
                 glib::spawn_future_local(async move {
                     let busy = crate::BusyGuard::new();
                     let result = gio::spawn_blocking(move || {
-                        finish_capture(bridge, mode, pixels, pick, rounding, prefs)
+                        finish_capture(bridge, mode, pixels, pick, scale, prefs)
                     })
                     .await
                     .map_err(|_| anyhow!("screenshot worker stopped"))
@@ -1957,6 +2010,130 @@ pub fn open_all(app: &Application, client: &Rc<RefCell<BridgeClient>>, pending: 
         let busy = crate::BusyGuard::new();
         let result = gio::spawn_blocking(move || {
             let png = capture_all_png()?;
+            store_screenshot(&bridge, &png, true, Keep { studio: true })
+        })
+        .await
+        .map_err(|_| anyhow!("screenshot worker stopped"))
+        .and_then(|r| r);
+        drop(busy);
+        pending.set(false);
+        if result.is_ok() {
+            sfx::play(Sound::Shutter);
+        }
+        let result = result.map(|(source, status)| ShotResult::Screenshot { source, status });
+        deliver(&app, &client, Mode::Screenshot, result);
+    });
+}
+
+/// A capture without a selector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direct {
+    /// The focused window, with its own rounded corners.
+    Window,
+    /// The monitor with keyboard focus.
+    Monitor,
+}
+
+/// The output a window is on: its own monitor id, else the one holding its centre.
+fn window_monitor(
+    monitors: &[crate::hypr::MonitorInfo],
+    window: &crate::hypr::WindowInfo,
+) -> Option<crate::hypr::MonitorInfo> {
+    let (cx, cy) = (
+        window.at[0] + window.size[0] / 2,
+        window.at[1] + window.size[1] / 2,
+    );
+    monitors
+        .iter()
+        .find(|m| m.id == window.monitor)
+        .or_else(|| {
+            monitors.iter().find(|m| {
+                let (x, y, w, h) = m.logical_rect();
+                cx >= x && cx < x + w && cy >= y && cy < y + h
+            })
+        })
+        .cloned()
+}
+
+/// What a window shot crops from its monitor's picture: the pixel crop, which corners are
+/// the window's own, and how many captured pixels make a logical one.
+fn window_crop(
+    monitor: &crate::hypr::MonitorInfo,
+    window: &crate::hypr::WindowInfo,
+    pixel_size: (i32, i32),
+) -> Option<([i32; 4], [bool; 4], f64)> {
+    let (mx, my, mw, mh) = monitor.logical_rect();
+    let bounds = Rect::between((0.0, 0.0), (f64::from(mw), f64::from(mh)));
+    let left = f64::from(window.at[0] - mx);
+    let top = f64::from(window.at[1] - my);
+    let full = Rect {
+        left,
+        top,
+        right: left + f64::from(window.size[0]),
+        bottom: top + f64::from(window.size[1]),
+    };
+    let snap = SnapWindow {
+        rect: full.within(bounds)?,
+        full,
+        fullscreen: window.fullscreen != 0,
+        title: String::new(),
+        address: parse_address(&window.address),
+    };
+    let crop = snap.rect.pixel_crop(bounds, pixel_size)?;
+    let scale = f64::from(pixel_size.0) / bounds.width().max(1.0);
+    Some((crop, snap.rounded_corners(snap.rect), scale))
+}
+
+fn capture_window_png() -> Result<Vec<u8>> {
+    let window = crate::hypr::active_window().context("No window has focus")?;
+    let monitor = window_monitor(&crate::hypr::monitors(), &window)
+        .context("The window's monitor was disconnected")?;
+    let pixels = capture_output(&monitor.name)?;
+    let (crop, corners, scale) = window_crop(&monitor, &window, (pixels.width, pixels.height))
+        .context("The window is off screen")?;
+    let rounding = if corners.contains(&true) {
+        window_rounding_logical(parse_address(&window.address)).scaled(scale)
+    } else {
+        Rounding::NONE
+    };
+    encode_crop_png(&pixels.pixbuf(), crop, rounding, corners)
+}
+
+fn capture_focused_monitor_png() -> Result<Vec<u8>> {
+    let monitors = crate::hypr::monitors();
+    let monitor = monitors
+        .iter()
+        .find(|m| m.focused)
+        .or_else(|| monitors.first())
+        .context("Hyprland has no monitor")?;
+    capture_output(&monitor.name)?
+        .pixbuf()
+        .save_to_bufferv("png", &[])
+        .context("encode the monitor PNG")
+}
+
+/// `--window-shot` and `--monitor-shot`: captured by the overlay itself, then saved, copied
+/// and shown as a thumbnail like every other screenshot.
+pub fn open_direct(
+    app: &Application,
+    client: &Rc<RefCell<BridgeClient>>,
+    pending: &Rc<Cell<bool>>,
+    what: Direct,
+) {
+    if pending.replace(true) {
+        return;
+    }
+    let app = app.clone();
+    let client = Rc::clone(client);
+    let pending = Rc::clone(pending);
+    let bridge = client.borrow().clone();
+    glib::spawn_future_local(async move {
+        let busy = crate::BusyGuard::new();
+        let result = gio::spawn_blocking(move || {
+            let png = match what {
+                Direct::Window => capture_window_png()?,
+                Direct::Monitor => capture_focused_monitor_png()?,
+            };
             store_screenshot(&bridge, &png, true, Keep { studio: true })
         })
         .await
@@ -2109,6 +2286,145 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn window_corners_use_hyprlands_defaults_ranges_and_the_output_scale() {
+        let r = Rounding::logical(Some(18.0), Some(4.0));
+        assert_eq!(
+            r,
+            Rounding {
+                px: 18.0,
+                power: 4.0
+            }
+        );
+        assert_eq!(
+            r.scaled(1.5),
+            Rounding {
+                px: 27.0,
+                power: 4.0
+            },
+            "logical px become captured px"
+        );
+        assert_eq!(
+            Rounding::logical(Some(96.0), None),
+            Rounding {
+                px: 96.0,
+                power: 2.0
+            },
+            "a large window-rule radius is kept; the outline clamps it to the crop"
+        );
+        assert_eq!(Rounding::logical(None, None), Rounding::NONE);
+        assert_eq!(Rounding::logical(Some(-3.0), Some(0.2)).px, 0.0);
+        assert_eq!(Rounding::logical(Some(4.0), Some(0.2)).power, 1.0);
+        assert_eq!(Rounding::logical(Some(4.0), Some(40.0)).power, 10.0);
+        assert_eq!(
+            Rounding::logical(Some(f64::NAN), Some(f64::NAN)),
+            Rounding::NONE
+        );
+        assert_eq!(parse_address("0x55d4c2a3b120"), Some(0x55d4_c2a3_b120));
+        assert_eq!(parse_address("55d4"), None);
+        assert_eq!(parse_address("0xzz"), None);
+    }
+
+    #[test]
+    fn a_squircle_corner_is_clear_outside_hyprlands_curve() -> Result<()> {
+        let pixbuf = Pixbuf::new(Colorspace::Rgb, false, 8, 64, 64).context("pixbuf")?;
+        pixbuf.fill(0xffff_ffff);
+        let corner = |power: f64, at: (usize, usize)| -> Result<u8> {
+            let png = encode_crop_png(
+                &pixbuf,
+                [0, 0, 64, 64],
+                Rounding { px: 20.0, power },
+                [true; 4],
+            )?;
+            let mut surface = cairo::ImageSurface::create_from_png(&mut std::io::Cursor::new(png))?;
+            let stride = surface.stride() as usize;
+            let data = surface.data()?;
+            Ok(data[at.1 * stride + at.0 * 4 + 3])
+        };
+        assert_eq!(corner(2.0, (0, 0))?, 0, "the very corner is cut");
+        assert_eq!(corner(4.0, (0, 0))?, 0);
+        assert_eq!(corner(2.0, (32, 32))?, 255, "the middle is untouched");
+        let circle = corner(2.0, (4, 4))?;
+        let squircle = corner(4.0, (4, 4))?;
+        assert!(
+            squircle > circle,
+            "a squircle (power 4) keeps more of the corner than a circle: {squircle} vs {circle}"
+        );
+        Ok(())
+    }
+
+    fn monitor(id: i64, x: i32, y: i32, w: i32, h: i32, scale: f64) -> crate::hypr::MonitorInfo {
+        crate::hypr::MonitorInfo {
+            id,
+            name: format!("OUT-{id}"),
+            focused: false,
+            x,
+            y,
+            width: w,
+            height: h,
+            scale,
+            transform: 0,
+            reserved: [0; 4],
+        }
+    }
+
+    fn client(
+        at: [i32; 2],
+        size: [i32; 2],
+        monitor: i64,
+        fullscreen: i32,
+    ) -> crate::hypr::WindowInfo {
+        crate::hypr::WindowInfo {
+            address: "0x1f".into(),
+            at,
+            size,
+            fullscreen,
+            monitor,
+        }
+    }
+
+    #[test]
+    fn a_window_shot_crops_its_own_monitor_at_its_scale() -> Result<()> {
+        let laptop = monitor(0, 0, 0, 2880, 1800, 1.5);
+        let desk = monitor(1, 1920, 0, 2560, 1440, 1.0);
+        let monitors = [laptop.clone(), desk.clone()];
+        let win = client([2000, 100], [800, 600], 1, 0);
+        assert_eq!(window_monitor(&monitors, &win).map(|m| m.id), Some(1));
+        let stray = client([100, 100], [200, 200], 7, 0);
+        assert_eq!(
+            window_monitor(&monitors, &stray).map(|m| m.id),
+            Some(0),
+            "an unknown monitor id falls back to the one under the window's centre"
+        );
+        let (crop, corners, scale) = window_crop(&desk, &win, (2560, 1440)).context("crop")?;
+        assert_eq!(crop, [80, 100, 800, 600]);
+        assert_eq!(corners, [true; 4]);
+        assert_eq!(scale, 1.0);
+
+        let on_laptop = client([10, 20], [400, 300], 0, 0);
+        let (crop, _, scale) = window_crop(&laptop, &on_laptop, (2880, 1800)).context("crop")?;
+        assert_eq!(crop, [15, 30, 600, 450], "logical px times 1.5");
+        assert_eq!(scale, 1.5);
+
+        let full = client([1920, 0], [2560, 1440], 1, 1);
+        let (_, corners, _) = window_crop(&desk, &full, (2560, 1440)).context("crop")?;
+        assert_eq!(
+            corners, [false; 4],
+            "a fullscreen window has no rounded corners"
+        );
+
+        let hanging = client([4300, 1000], [400, 600], 1, 0);
+        let (crop, corners, _) = window_crop(&desk, &hanging, (2560, 1440)).context("crop")?;
+        assert_eq!(crop, [2380, 1000, 180, 440]);
+        assert_eq!(
+            corners,
+            [true, false, false, false],
+            "only the corner the monitor edge didn't cut is rounded"
+        );
+        assert!(window_crop(&desk, &client([9000, 0], [10, 10], 1, 0), (2560, 1440)).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn a_stalled_helper_is_killed_at_its_deadline() -> Result<()> {
         let started = Instant::now();
         let stalled = status_within(
@@ -2165,6 +2481,7 @@ pub(crate) mod tests {
             full: Rect::between(a, b),
             fullscreen: false,
             title: title.into(),
+            address: None,
         };
         let windows = [
             window((30.0, 30.0), (150.0, 100.0), "front"),
@@ -2242,6 +2559,7 @@ pub(crate) mod tests {
             full,
             fullscreen: false,
             title: "clipped".into(),
+            address: Some(0xabc),
         };
         let corners = win.rounded_corners(win.rect);
         assert_eq!(
