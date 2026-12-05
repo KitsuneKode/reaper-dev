@@ -9,6 +9,14 @@ export function newProjectId(
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+export const TITLE_MAX = 120;
+
+/** The title to save from a rename field, or null when it is empty or unchanged. */
+export function renamedTitle(value: string, current: string): string | null {
+  const next = value.replaceAll(/\s+/g, " ").trim().slice(0, TITLE_MAX);
+  return next && next !== current ? next : null;
+}
+
 /** "Demo copy", then "Demo copy 2", "Demo copy 3"… whichever no other project has. */
 export function copyTitle(title: string, taken: ReadonlySet<string>): string {
   const base = (title.trim() || "Untitled").replace(/ copy(?: \d+)?$/, "");

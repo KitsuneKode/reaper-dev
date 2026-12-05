@@ -23,6 +23,14 @@ export interface BridgeHealthDeps {
 export const BACKOFF_BASE_MS = 1000;
 export const BACKOFF_MAX_MS = 30_000;
 
+/** What the Studio says while the engine is away, `now` being the time on screen. */
+export function reconnectText(h: BridgeHealth, now: number): string {
+  if (h.probing) return "Reconnecting to the engine…";
+  if (h.nextAt === null) return "Lost the engine. Reconnecting…";
+  const s = Math.max(1, Math.ceil((h.nextAt - now) / 1000));
+  return `Lost the engine. Trying again in ${s} s`;
+}
+
 /** The wait before reconnect attempt `attempt` (0-based): 1 s, 2 s, 4 s … capped at 30 s. */
 export function backoffMs(attempt: number): number {
   return Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** Math.max(0, attempt));

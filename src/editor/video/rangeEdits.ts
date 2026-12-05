@@ -62,9 +62,14 @@ export function patchById<T extends { id: string }>(
   return list.map((x) => (x.id === id ? { ...x, ...patch } : x));
 }
 
-/** A fresh id for a timeline item, readable in a project file: `zoom-lx3k9a2`. */
-export function spanId(prefix: string, now = Date.now(), salt = Math.random()): string {
-  return `${prefix}-${now.toString(36)}${Math.floor(salt * 1296)
-    .toString(36)
-    .padStart(2, "0")}`;
+/** A fresh id for a timeline item, readable in a project file: `zoom-mf3k9a2c4e`. */
+export function spanId(
+  prefix: string,
+  now = Date.now(),
+  random: (bytes: Uint8Array) => void = (b) => crypto.getRandomValues(b),
+): string {
+  const bytes = new Uint8Array(2);
+  random(bytes);
+  const salt = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${prefix}-${now.toString(36)}${salt}`;
 }

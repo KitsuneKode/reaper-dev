@@ -31,8 +31,8 @@ import type { VideoView } from "./view";
 import type { FilmSprite } from "./media";
 import { redactionsOf } from "./redactions";
 import { ScopedContextMenu } from "../../components/ScopedContextMenu";
-import { type TimelineMenuActions, timelineMenu, timelineTargetOf } from "./timelineMenu";
 import type { TimelineEdits } from "./useTimelineEdits";
+import { useTimelineMenu } from "./useTimelineMenu";
 
 const FOCUS_TRIES = 8;
 
@@ -56,7 +56,7 @@ interface VideoTimelineProps {
   filmstrip: FilmSprite | null;
   onFlushSave?: FlushSave;
   /** Set to the voice-over's start/stop, for the V key. */
-  voiceToggle?: RefObject<(() => void) | null>;
+  voiceToggleRef?: RefObject<(() => void) | null>;
   onUndo: () => void;
   spans: TimelineEdits;
 }
@@ -72,6 +72,45 @@ function audioLabelOf(project: VideoProject): string {
   return project.audio_tracks?.length ? project.audio_tracks.join(" + ") : "Voice · System audio";
 }
 
+function HoverCard({ hover }: { hover: ReturnType<typeof useTimelineHover> }) {
+  return (
+    <div ref={hover.cardRef} className="tl-hover" style={{ width: HOVER_W }} aria-hidden="true">
+      <canvas ref={hover.canvasRef} />
+      <div className="tl-hover-meta">
+        <span ref={hover.timeRef} className="mono" />
+        <span ref={hover.titleRef} className="truncate ink-3" />
+      </div>
+    </div>
+  );
+}
+
+/** "Removed 0.6 s · Undo" where the last cut was made, until the trim changes again. */
+function CutNotice({
+  atMs,
+  removedMs,
+  totalDur,
+  onUndo,
+}: {
+  atMs: number;
+  removedMs: number;
+  totalDur: number;
+  onUndo: () => void;
+}) {
+  return (
+    <div
+      className="ve-cut-notice"
+      role="status"
+      style={{ left: pctOf(atMs, totalDur) }}
+      onPointerDown={(e) => e.stopPropagation()}
+    >
+      <span className="tnum">Removed {formatSeconds(removedMs)}</span>
+      <button type="button" onClick={onUndo}>
+        Undo
+      </button>
+    </div>
+  );
+}
+
 export const VideoTimeline = memo(function VideoTimeline({
   project,
   view,
@@ -83,7 +122,7 @@ export const VideoTimeline = memo(function VideoTimeline({
   peaks,
   filmstrip,
   onFlushSave,
-  voiceToggle,
+  voiceToggleRef,
   onUndo,
   spans,
 }: VideoTimelineProps) {
@@ -97,12 +136,12 @@ export const VideoTimeline = memo(function VideoTimeline({
     onFlushSave,
   });
   useEffect(() => {
-    if (!voiceToggle) return;
-    voiceToggle.current = voice.toggle;
+    if (!voiceToggleRef) return;
+    voiceToggleRef.current = voice.toggle;
     return () => {
-      voiceToggle.current = null;
+      voiceToggleRef.current = null;
     };
-  }, [voiceToggle, voice.toggle]);
+  }, [voiceToggleRef, voice.toggle]);
   const takes = useMemo(
     () => migrateTakes(project.audio_mix?.voiceovers, project.trim),
     [project.audio_mix?.voiceovers, project.trim],
@@ -207,58 +246,16 @@ export const VideoTimeline = memo(function VideoTimeline({
     ],
   );
 
-  const menuActions: TimelineMenuActions = {
-    seek: player.seekTo,
-    cutAt: (ms) => {
-      player.seekTo(ms);
-      edits.cutAtPlayhead();
-    },
-    trimAt: (side, ms) => {
-      player.seekTo(ms);
-      edits.setTrimPoint(side);
-    },
-    addZoomAt: edits.addZoomAt,
-    addRampAt: (ms) => {
-      player.seekTo(ms);
-      edits.addSpeedRampAtPlayhead();
-    },
-    addCaptionAt: (ms) => {
-      player.seekTo(ms);
-      edits.addCaptionAtPlayhead();
-    },
-    addMarkAt: marks.addMarkAt,
-    toggleMute: player.toggleMute,
-    toggleVoiceMute: () => edits.updateAudioMix({ voiceover_mute: !track.voiceover_mute }),
-    openZoom: (id) => {
-      const z = projectRef.current.zooms.find((x) => x.id === id);
-      if (z) edits.selectZoom(z, { keep: true });
-    },
-    selectMark: marks.selectMark,
-    duplicate: spans.duplicate,
-    remove: spans.remove,
-    setZoomScale: spans.setZoomScale,
-    setRampSpeed: (id, speed) => edits.updateSpeedRamp(id, { speed }),
-    setCameraMode: edits.setWebcamKeyframeMode,
-    setMarkStyle: spans.setMarkStyle,
-    restoreCut: edits.restoreCut,
-    cutSpan: edits.cutSpan,
-  };
-  const resolveMenu = (el: Element, clientX: number) => {
-    const target = timelineTargetOf(el, Math.round(msAtClientX(clientX)));
-    if (!target) return null;
-    if (target.kind === "zoom") selection.setSelectedId(target.id);
-    if (target.kind === "mark") selection.setMarkId(target.id);
-    return timelineMenu(
-      target,
-      {
-        project: projectRef.current,
-        muted: player.muted,
-        voiceMuted: Boolean(track.voiceover_mute),
-        hasTakes: takes.length > 0,
-      },
-      menuActions,
-    );
-  };
+  const resolveMenu = useTimelineMenu({
+    player,
+    edits,
+    marks,
+    selection,
+    spans,
+    msAtClientX,
+    voiceMuted: Boolean(track.voiceover_mute),
+    hasTakes: takes.length > 0,
+  });
 
   return (
     <section
@@ -268,13 +265,7 @@ export const VideoTimeline = memo(function VideoTimeline({
       data-space-plays
       data-key-scope="timeline"
     >
-      <div ref={hover.cardRef} className="tl-hover" style={{ width: HOVER_W }} aria-hidden="true">
-        <canvas ref={hover.canvasRef} />
-        <div className="tl-hover-meta">
-          <span ref={hover.timeRef} className="mono" />
-          <span ref={hover.titleRef} className="truncate ink-3" />
-        </div>
-      </div>
+      <HoverCard hover={hover} />
 
       <TimelineToolbar
         edits={edits}
@@ -317,17 +308,12 @@ export const VideoTimeline = memo(function VideoTimeline({
               onPointerLeave={hover.hide}
             >
               {edits.lastCut?.trim === project.trim && (
-                <div
-                  className="ve-cut-notice"
-                  role="status"
-                  style={{ left: pctOf(edits.lastCut.atMs, totalDur) }}
-                  onPointerDown={(e) => e.stopPropagation()}
-                >
-                  <span className="tnum">Removed {formatSeconds(edits.lastCut.removedMs)}</span>
-                  <button type="button" onClick={onUndo}>
-                    Undo
-                  </button>
-                </div>
+                <CutNotice
+                  atMs={edits.lastCut.atMs}
+                  removedMs={edits.lastCut.removedMs}
+                  totalDur={totalDur}
+                  onUndo={onUndo}
+                />
               )}
               <TimelineRuler
                 totalDur={totalDur}

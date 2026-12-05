@@ -10,13 +10,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 
-export const TITLE_MAX = 120;
-
-/** The title to save, or null when the field is empty or unchanged. */
-export function renamedTitle(value: string, current: string): string | null {
-  const next = value.replaceAll(/\s+/g, " ").trim().slice(0, TITLE_MAX);
-  return next && next !== current ? next : null;
-}
+import { renamedTitle, TITLE_MAX } from "../lib/projectCopy";
 
 interface RenameDialogProps {
   /** The project being renamed; null keeps the dialog closed. */

@@ -188,7 +188,7 @@ export function VideoEditor({
     ],
   );
 
-  const voiceToggle = useRef<(() => void) | null>(null);
+  const voiceToggleRef = useRef<(() => void) | null>(null);
   useVideoKeyboard({
     undo: history.undo,
     redo: history.redo,
@@ -213,7 +213,7 @@ export function VideoEditor({
     addSpeedRampAtPlayhead: edits.addSpeedRampAtPlayhead,
     addCaptionAtPlayhead: edits.addCaptionAtPlayhead,
     addMarkAtPlayhead: marks.addMarkAtPlayhead,
-    toggleVoiceOver: () => voiceToggle.current?.(),
+    toggleVoiceOver: () => voiceToggleRef.current?.(),
     jumpMarker: edits.jumpMarker,
     deleteSelected: () => marks.deleteSelectedMark() || edits.deleteSelectedZoom(),
     duplicateSelected: () => timelineEdits.duplicateSelected(),
@@ -285,7 +285,7 @@ export function VideoEditor({
           peaks={peaks}
           filmstrip={filmstrip}
           onFlushSave={onFlushSave}
-          voiceToggle={voiceToggle}
+          voiceToggleRef={voiceToggleRef}
           onUndo={history.undo}
           spans={timelineEdits}
         />
