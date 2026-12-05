@@ -1175,6 +1175,34 @@ fn spawn_reaped(mut cmd: Command) {
     }
 }
 
+/// Opens `path` in the person's default app, in its own systemd scope so it outlives the
+/// overlay (`xdg-open` directly when there is no user manager).
+pub(crate) fn open_in_default_app(path: &Path) {
+    let mut scoped = Command::new("systemd-run");
+    scoped
+        .args([
+            "--user",
+            "--scope",
+            "--collect",
+            "--quiet",
+            "--",
+            "xdg-open",
+        ])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Ok(mut child) = scoped.spawn() {
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+        return;
+    }
+    let mut direct = Command::new("xdg-open");
+    direct.arg(path);
+    spawn_reaped(direct);
+}
+
 fn show_recording_problem(app: &Application, action: &str, reason: &str) {
     eprintln!("reaper-overlay: couldn't {action}: {reason}");
     let reason = reason.to_ascii_lowercase();

@@ -197,8 +197,18 @@ toggle_pill() {
     exec_overlay "$obin" "$@"
 }
 
+shot_delay_flag() {
+    case "${1:-monitor}" in
+        monitor|screen) printf '%s' --monitor-shot ;;
+        window) printf '%s' --window-shot ;;
+        all) printf '%s' --shot-all ;;
+        region|area|freeze) printf '%s' --freeze-shot ;;
+        *) return 1 ;;
+    esac
+}
+
 shot_cmd() {
-    local mode=${1:-freeze} flag obin extra_arg=""
+    local mode=${1:-freeze} flag obin secs="" target=""
     case "$mode" in
         freeze|area|region) flag=--freeze-shot ;;
         ocr) flag=--ocr-shot ;;
@@ -209,15 +219,21 @@ shot_cmd() {
         quick) flag=--shot-quick ;;
         all) flag=--shot-all ;;
         delay)
-            flag=--shot-delay
-            extra_arg="${2:-3}"
-            if ! [[ "$extra_arg" =~ ^[0-9]+$ ]]; then
-                echo "Usage: reaper shot delay [seconds]" >&2
+            secs="${2:-3}"
+            if ! [[ "$secs" =~ ^[0-9]+$ ]] && [ $# -eq 2 ]; then
+                target=$secs
+                secs=3
+            else
+                target="${3:-monitor}"
+            fi
+            if ! [[ "$secs" =~ ^[0-9]+$ ]] || [ "$secs" -lt 1 ] || [ "$secs" -gt 10 ] \
+                || ! flag=$(shot_delay_flag "$target"); then
+                echo "Usage: reaper shot delay [1-10 seconds] [monitor|window|all|region]" >&2
                 return 2
             fi
             ;;
         *)
-            echo "Usage: reaper shot [freeze|region|quick|all|delay [secs]|ocr|annotate|scroll|window|monitor]" >&2
+            echo "Usage: reaper shot [freeze|region|quick|all|delay [secs] [monitor|window|all|region]|ocr|annotate|scroll|window|monitor]" >&2
             return 2
             ;;
     esac
@@ -225,11 +241,8 @@ shot_cmd() {
         echo "reaper: overlay binary not built (run: cd $ROOT && cargo build --release -p reaper-overlay)" >&2
         return 1
     fi
-    case "$mode" in
-        window|monitor) ensure_bridge ;;
-    esac
-    if [ -n "$extra_arg" ]; then
-        exec_overlay "$obin" "$flag" "$extra_arg"
+    if [ -n "$secs" ]; then
+        exec_overlay "$obin" "$flag" --shot-delay "$secs"
     fi
     exec_overlay "$obin" "$flag"
 }

@@ -1166,6 +1166,10 @@ tooltip.background {
   color: @reaper_dark_ink_1;
 }
 
+.reaper-window button.ct-pill.ct-danger:hover {
+  color: @reaper_dark_danger;
+}
+
 .reaper-window.theme-light button.ct-corner,
 .reaper-window.theme-light button.ct-pill {
   background-color: @reaper_light_elevated;
@@ -1176,6 +1180,10 @@ tooltip.background {
 .reaper-window.theme-light button.ct-corner:hover,
 .reaper-window.theme-light button.ct-pill:hover {
   background-color: @reaper_light_well_hover;
+}
+
+.reaper-window.theme-light button.ct-pill.ct-danger:hover {
+  color: @reaper_light_danger;
 }
 
 .theme-light .ct-flash {
