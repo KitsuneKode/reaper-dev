@@ -419,6 +419,21 @@ pub fn pdeathsig_command(program: &str) -> Command {
     }
 }
 
+/// [`pdeathsig_command`] for a program that writes its files straight into the person's
+/// folders (the replay buffer's clips): it runs under `umask` (the session's, from
+/// [`crate::user_file::session_umask`]) rather than the bridge's private one.
+pub fn pdeathsig_command_with_umask(program: &str, umask: u32) -> Command {
+    let mut cmd = pdeathsig_command("sh");
+    cmd.args([
+        "-c",
+        r#"umask "$1" && shift && exec "$@""#,
+        "sh",
+        &format!("{:04o}", umask & 0o777),
+        program,
+    ]);
+    cmd
+}
+
 impl Drop for ActiveRecording {
     fn drop(&mut self) {
         let any_alive = child_running(&mut self.child)
@@ -3373,13 +3388,14 @@ impl RecorderController {
         args.push("-o".into());
         args.push(rdir.to_string_lossy().into_owned());
 
-        let mut child = pdeathsig_command("gpu-screen-recorder")
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("failed to start replay buffer: {e}"))?;
+        let mut child =
+            pdeathsig_command_with_umask("gpu-screen-recorder", crate::user_file::session_umask())
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("failed to start replay buffer: {e}"))?;
 
         let deadline = Instant::now() + Duration::from_millis(1500);
         while !ipc_socket.exists() && Instant::now() < deadline {
@@ -5996,6 +6012,34 @@ mod tests {
     fn pdeathsig_command_executes_cleanly() -> Result<(), Box<dyn std::error::Error>> {
         let status = pdeathsig_command("true").status()?;
         assert!(status.success());
+        Ok(())
+    }
+
+    #[test]
+    fn a_replay_clip_is_written_under_the_session_umask() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "reaper-replay-umask-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir)?;
+        let clip = dir.join("Replay_2027-01-01_00-00-00.mp4");
+        let out = pdeathsig_command_with_umask("sh", 0o022)
+            .args(["-c", r#"umask; : > "$1""#, "sh"])
+            .arg(&clip)
+            .output()?;
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0022");
+        assert_eq!(fs::metadata(&clip)?.permissions().mode() & 0o777, 0o644);
+        let odd = dir.join("it's \"quoted\" $HOME;.mp4");
+        let st = pdeathsig_command_with_umask("touch", 0o027)
+            .arg(&odd)
+            .status()?;
+        assert!(st.success());
+        assert_eq!(fs::metadata(&odd)?.permissions().mode() & 0o777, 0o640);
+        fs::remove_dir_all(&dir)?;
         Ok(())
     }
 

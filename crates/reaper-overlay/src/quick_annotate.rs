@@ -1948,13 +1948,22 @@ pub fn canvas_size(image: (i32, i32), monitor: (i32, i32)) -> (i32, i32) {
 }
 
 fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace_file_as(path, bytes, None)
+}
+
+/// Replaces `path` with `bytes` through a private temp file. With `share` (a umask), the whole
+/// file is made readable as any the person saves under it before it takes the name.
+fn replace_file_as(path: &Path, bytes: &[u8], share: Option<u32>) -> io::Result<()> {
     let dir = path.parent().ok_or_else(|| io::Error::other("no folder"))?;
     let tmp = write_new(
         dir,
         |n| format!(".annotate-{}-{n}.tmp", std::process::id()),
         bytes,
     )?;
-    if let Err(error) = fs::rename(&tmp, path) {
+    let shared = share.map_or(Ok(()), |umask| {
+        reaper_core::user_file::share_with_user_as(&tmp, umask)
+    });
+    if let Err(error) = shared.and_then(|()| fs::rename(&tmp, path)) {
         let _ = fs::remove_file(tmp);
         return Err(error);
     }
@@ -1984,10 +1993,12 @@ fn write_new(dir: &Path, name: impl Fn(usize) -> String, bytes: &[u8]) -> io::Re
     Err(io::Error::other("no free file name"))
 }
 
-/// Where annotated captures go: Reaper's media folder and `~/Pictures/Screenshots`.
+/// Where annotated captures go: Reaper's media folder (private) and `~/Pictures/Screenshots`,
+/// whose copies get the mode the session's `umask` gives any saved picture.
 pub struct Folders {
     pub media: PathBuf,
     pub pictures: PathBuf,
+    pub umask: u32,
 }
 
 impl Folders {
@@ -1995,6 +2006,7 @@ impl Folders {
         Self {
             media: pins_tray::media_dir(),
             pictures: pins_tray::pictures_dir(),
+            umask: reaper_core::user_file::session_umask(),
         }
     }
 }
@@ -2095,7 +2107,7 @@ fn finish_journal(folders: &Folders, journal: SaveJournal) -> Result<Stored> {
     let links_json = serde_json::to_vec(&links)?;
     let publish_media = || {
         // Publish the redacted share copy before touching the source pixels.
-        replace_file(&picture, &png)?;
+        replace_file_as(&picture, &png, Some(folders.umask))?;
         replace_file(&media, base.as_deref().unwrap_or(&png))?;
         replace_file(&provenance::links_path(&media), &links_json)
     };
@@ -5329,6 +5341,7 @@ mod tests {
         let folders = Folders {
             media: root.join("media"),
             pictures: root.join("Screenshots"),
+            umask: 0o022,
         };
         fs::create_dir_all(&folders.media)?;
         fs::create_dir_all(&folders.pictures)?;
@@ -5450,7 +5463,7 @@ mod tests {
     }
 
     #[test]
-    fn commit_overwrites_exactly_the_tracked_copies_privately() -> Res {
+    fn commit_overwrites_exactly_the_tracked_copies() -> Res {
         use std::os::unix::fs::PermissionsExt;
         let root = TempDir::new("store")?;
         let folders = folders(&root.0)?;
@@ -5496,7 +5509,15 @@ mod tests {
             b"secret!",
             "a same-size, same-time file is never guessed to be the twin"
         );
-        assert_eq!(fs::metadata(&shot)?.permissions().mode() & 0o777, 0o600);
+        let mode =
+            |p: &Path| -> io::Result<u32> { Ok(fs::metadata(p)?.permissions().mode() & 0o777) };
+        assert_eq!(mode(&shot)?, 0o600, "Reaper's own copy stays private");
+        assert_eq!(mode(&provenance::links_path(&shot))?, 0o600);
+        assert_eq!(
+            mode(&twin)?,
+            0o644,
+            "the Pictures copy is readable like any saved picture"
+        );
         assert_eq!(
             provenance::read_links(&shot).and_then(|l| l.picture),
             Some(twin)
@@ -5521,6 +5542,11 @@ mod tests {
             fs::read(folders.pictures.join("Reaper_20270101_000010.png"))?,
             b"fresh"
         );
+        assert_eq!(
+            mode(&folders.pictures.join("Reaper_20270101_000010.png"))?,
+            0o644
+        );
+        assert_eq!(mode(&stored.media)?, 0o600);
         Ok(())
     }
 
@@ -5801,6 +5827,7 @@ mod tests {
         let folders = Folders {
             media: blocked.join("media"),
             pictures: root.0.join("pictures"),
+            umask: 0o022,
         };
         let source = Source::draft(draft.clone());
         assert!(commit_store(
@@ -5820,6 +5847,7 @@ mod tests {
         let folders = Folders {
             media: media.clone(),
             pictures: pictures.clone(),
+            umask: 0o022,
         };
         let pngs = |dir: &Path| -> std::io::Result<usize> {
             Ok(fs::read_dir(dir)?

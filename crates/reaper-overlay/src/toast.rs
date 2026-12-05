@@ -352,7 +352,10 @@ pub fn show_thumbnail(
                     let src = p.clone();
                     let note = note.clone();
                     pins_tray::in_background(
-                        move || std::fs::copy(&src, &dest).map(|_| ()),
+                        move || {
+                            std::fs::copy(&src, &dest)?;
+                            reaper_core::user_file::share_with_user(&dest)
+                        },
                         move |ok| flash(&note, if ok { "Saved" } else { "Couldn't save" }),
                     );
                 },

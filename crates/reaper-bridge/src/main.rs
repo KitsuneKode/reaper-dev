@@ -258,7 +258,24 @@ fn write_unique_png(
     safe_name: &str,
     bytes: &[u8],
 ) -> Result<PathBuf, String> {
+    write_unique_png_as(
+        dir,
+        safe_name,
+        bytes,
+        reaper_core::user_file::session_umask(),
+    )
+}
+
+/// Saves an exported picture under a free name: private while it is written, then readable
+/// as any picture the person saves under `umask`.
+fn write_unique_png_as(
+    dir: &std::path::Path,
+    safe_name: &str,
+    bytes: &[u8],
+    umask: u32,
+) -> Result<PathBuf, String> {
     use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err("invalid PNG image data".into());
     }
@@ -274,10 +291,18 @@ fn write_unique_png(
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&out)
         {
             Ok(mut f) => {
-                f.write_all(bytes).map_err(|e| e.to_string())?;
+                let written = f
+                    .write_all(bytes)
+                    .and_then(|()| f.sync_all())
+                    .and_then(|()| reaper_core::user_file::share_with_user_as(&out, umask));
+                if let Err(e) = written {
+                    let _ = fs::remove_file(&out);
+                    return Err(e.to_string());
+                }
                 return Ok(out);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -4778,6 +4803,21 @@ mod tests {
             .is_some_and(|p| p.file_name().is_some_and(|n| n == "shot-2.png")));
         assert!(write_unique_png(&dir, "evil.desktop", b"not-png").is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_exported_png_takes_the_session_mode_not_the_services() {
+        let dir = scratch("png-mode");
+        let png = b"\x89PNG\r\n\x1a\nfake-payload";
+        for (umask, want) in [(0o022, 0o644), (0o027, 0o640), (0o077, 0o600)] {
+            let out =
+                write_unique_png_as(&dir.0, "Reaper_20270101_000000.png", png, umask).unwrap();
+            assert_eq!(
+                fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+                want
+            );
+            assert_eq!(fs::read(&out).unwrap(), png);
+        }
     }
 
     struct Scratch(PathBuf);

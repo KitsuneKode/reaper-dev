@@ -15,6 +15,7 @@ pub mod redact;
 pub mod render_plan;
 pub mod scroll;
 pub mod telemetry;
+pub mod user_file;
 
 pub use ai_cut::{
     analyze_video_project, apply_agent_patch, transcribe_video_project, AgentVideoPatch,

@@ -1076,8 +1076,18 @@ fn write_new_png(path: &Path, png: &[u8]) -> io::Result<()> {
 }
 
 fn save_picture(png: &[u8], stamp: &str) -> Result<PathBuf> {
-    let dir = crate::pins_tray::pictures_dir();
-    fs::create_dir_all(&dir)?;
+    save_picture_in(
+        &crate::pins_tray::pictures_dir(),
+        png,
+        stamp,
+        reaper_core::user_file::session_umask(),
+    )
+}
+
+/// Writes the `Reaper_<stamp>.png` twin under a free name: private while it is written, then
+/// readable as any picture the person saves under `umask`.
+fn save_picture_in(dir: &Path, png: &[u8], stamp: &str, umask: u32) -> Result<PathBuf> {
+    fs::create_dir_all(dir)?;
     for index in 1..1000 {
         let name = if index == 1 {
             format!("Reaper_{stamp}.png")
@@ -1085,7 +1095,11 @@ fn save_picture(png: &[u8], stamp: &str) -> Result<PathBuf> {
             format!("Reaper_{stamp}-{index}.png")
         };
         let path = dir.join(name);
-        match write_new_png(&path, png) {
+        match write_new_png(&path, png).and_then(|()| {
+            reaper_core::user_file::share_with_user_as(&path, umask).inspect_err(|_| {
+                let _ = fs::remove_file(&path);
+            })
+        }) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             result => return result.map(|()| path).context("save picture"),
         }
@@ -1893,6 +1907,33 @@ fn report_error(app: &Application, mode: Mode, error: &anyhow::Error) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pictures_twin_is_readable_like_any_saved_picture() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "reaper-overlay-twin-{}-{}",
+            std::process::id(),
+            glib::monotonic_time()
+        ));
+        let png = b"\x89PNG\r\n\x1a\nfake";
+        let mode = |p: &Path| -> Result<u32> { Ok(fs::metadata(p)?.permissions().mode() & 0o777) };
+        let first = save_picture_in(&dir, png, "20270101_000000", 0o022)?;
+        assert_eq!(
+            first.file_name(),
+            Some("Reaper_20270101_000000.png".as_ref())
+        );
+        assert_eq!(mode(&first)?, 0o644);
+        let second = save_picture_in(&dir, png, "20270101_000000", 0o027)?;
+        assert_eq!(
+            second.file_name(),
+            Some("Reaper_20270101_000000-2.png".as_ref())
+        );
+        assert_eq!(mode(&second)?, 0o640);
+        assert_eq!(fs::read(&second)?, png);
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
 
     #[test]
     fn a_stalled_helper_is_killed_at_its_deadline() -> Result<()> {

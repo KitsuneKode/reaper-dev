@@ -2197,6 +2197,17 @@ fn publish_video_export(
     output: &Path,
     size_limit: Option<f64>,
 ) -> Result<u64, String> {
+    publish_video_export_as(temp, output, size_limit, crate::user_file::session_umask())
+}
+
+/// Moves a whole export from its hidden temp name (written under the bridge's private umask)
+/// to `output`, readable as any file the person made under `umask`.
+fn publish_video_export_as(
+    temp: &Path,
+    output: &Path,
+    size_limit: Option<f64>,
+    umask: u32,
+) -> Result<u64, String> {
     let result = (|| {
         let size = fs::metadata(temp)
             .map_err(|e| format!("failed to read export size: {e}"))?
@@ -2204,6 +2215,8 @@ fn publish_video_export(
         if size_limit.is_some_and(|limit| size as f64 >= limit) {
             return Err("export exceeds the requested size limit".into());
         }
+        crate::user_file::share_with_user_as(temp, umask)
+            .map_err(|e| format!("failed to publish export: {e}"))?;
         fs::rename(temp, output).map_err(|e| format!("failed to publish export: {e}"))?;
         Ok(size)
     })();
@@ -2288,6 +2301,29 @@ mod tests {
         fs::write(&temp, [0; 9])?;
         assert_eq!(publish_video_export(&temp, &output, Some(10.0)), Ok(9));
         assert_eq!(fs::metadata(&output)?.len(), 9);
+        fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn a_published_export_is_readable_like_any_file_the_person_saves() -> std::io::Result<()> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("reaper-export-mode-{}", Uuid::new_v4()));
+        fs::create_dir(&dir)?;
+        let mode = |p: &Path| fs::metadata(p).map(|m| m.permissions().mode() & 0o777);
+        for (umask, want) in [(0o022, 0o644), (0o002, 0o664), (0o077, 0o600)] {
+            let temp = dir.join(format!(".reaper-{umask:o}.mp4"));
+            let output = dir.join(format!("reaper-{umask:o}.mp4"));
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temp)?;
+            fs::write(&temp, [0; 4])?;
+            assert_eq!(mode(&temp)?, 0o600, "private while it is rendered");
+            assert_eq!(publish_video_export_as(&temp, &output, None, umask), Ok(4));
+            assert_eq!(mode(&output)?, want, "umask {umask:o}");
+            assert!(!temp.exists());
+        }
         fs::remove_dir_all(dir)
     }
 
