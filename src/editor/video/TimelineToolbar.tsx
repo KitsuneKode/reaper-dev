@@ -302,20 +302,22 @@ export function TimelineToolbar({
         <VoiceOverButton voice={voice} mics={mics} />
         {hasTakes && voice.phase.kind === "idle" && <TrackAudition voice={voice} track={track} />}
         <Separator orientation="vertical" className="ve-sep" />
-        <Hint label="Find long pauses in the audio">
+        <Hint label={tasks.analyzing ? "Stop looking for pauses" : "Find long pauses in the audio"}>
           <Button
             variant="ghost"
             size="sm"
-            aria-label="Detect pauses"
-            disabled={tasks.analyzing}
-            onClick={() => void tasks.detectSilences()}
+            aria-label={tasks.analyzing ? "Stop detecting pauses" : "Detect pauses"}
+            aria-busy={tasks.analyzing}
+            onClick={() =>
+              tasks.analyzing ? tasks.cancelTask("analyze") : void tasks.detectSilences()
+            }
           >
             {tasks.analyzing ? (
               <Spinner data-icon="inline-start" />
             ) : (
               <Wand2 data-icon="inline-start" className="jiggle-icon" strokeWidth={1.75} />
             )}
-            <span className="ve-hide-sm">Detect pauses</span>
+            <span className="ve-hide-sm">{tasks.analyzing ? "Stop" : "Detect pauses"}</span>
           </Button>
         </Hint>
         <span className="ve-tl-summary ve-hide-sm truncate">{summary ?? ""}</span>

@@ -282,15 +282,15 @@ export function DetectPausesButton({
     <Button
       variant="secondary"
       className="flex-1"
-      disabled={tasks.analyzing}
-      onClick={() => void tasks.detectSilences()}
+      aria-busy={tasks.analyzing}
+      onClick={() => (tasks.analyzing ? tasks.cancelTask("analyze") : void tasks.detectSilences())}
     >
       {tasks.analyzing ? (
         <Spinner data-icon="inline-start" />
       ) : (
         <Wand2 data-icon="inline-start" className="jiggle-icon" strokeWidth={1.75} />
       )}
-      {tasks.analyzing ? "Listening…" : hasCuts ? "Detect again" : "Detect pauses"}
+      {tasks.analyzing ? "Listening… Stop" : hasCuts ? "Detect again" : "Detect pauses"}
     </Button>
   );
 }
