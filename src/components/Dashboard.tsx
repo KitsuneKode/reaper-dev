@@ -72,9 +72,13 @@ function cardOf(target: EventTarget | null): HTMLElement | null {
   return (target as HTMLElement | null)?.closest?.<HTMLElement>("[data-project-id]") ?? null;
 }
 
+/** The card's button in the library, or the project's row in the sidebar when no card shows. */
 function focusCard(id: string): HTMLElement | null {
-  const card = document.querySelector<HTMLElement>(`[data-project-id="${CSS.escape(id)}"]`);
-  return card?.querySelector<HTMLElement>("button") ?? null;
+  const sel = `[data-project-id="${CSS.escape(id)}"]`;
+  const card =
+    document.querySelector<HTMLElement>(`[data-key-scope="library"] ${sel}`) ??
+    document.querySelector<HTMLElement>(sel);
+  return card?.querySelector<HTMLElement>("button, a[href]") ?? null;
 }
 
 function useLibraryCommands(

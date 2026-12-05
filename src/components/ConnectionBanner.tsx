@@ -5,25 +5,22 @@ import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { useBridgeHealth } from "../hooks/useBridgeHealth";
 import { bridgeHealth } from "../lib/bridge";
-import type { BridgeHealth } from "../lib/bridgeHealth";
+import { type BridgeHealth, reconnectText } from "../lib/bridgeHealth";
 import { SPRING_SNAPPY } from "../lib/motionTokens";
 
-/** What the banner says while the engine is away. */
-export function reconnectText(h: BridgeHealth, now: number): string {
-  if (h.probing) return "Reconnecting to the engine…";
-  if (h.nextAt === null) return "Lost the engine. Reconnecting…";
-  const s = Math.max(1, Math.ceil((h.nextAt - now) / 1000));
-  return `Lost the engine. Trying again in ${s} s`;
-}
-
-function useNow(active: boolean): number {
+/** The time now, ticking each second for as long as the caller is mounted. */
+function useNow(): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    if (!active) return;
     const id = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(id);
-  }, [active]);
+  }, []);
   return now;
+}
+
+function Countdown({ health }: { health: BridgeHealth }) {
+  const now = useNow();
+  return <span className="tnum">{reconnectText(health, now)}</span>;
 }
 
 /**
@@ -33,7 +30,6 @@ function useNow(active: boolean): number {
 export function ConnectionBanner() {
   const health = useBridgeHealth();
   const shown = health.everUp && health.state === "down";
-  const now = useNow(shown);
   const reduce = useReducedMotion();
   return (
     <div className="pointer-events-none fixed inset-x-0 top-3 z-50 flex justify-center px-4">
@@ -55,7 +51,7 @@ export function ConnectionBanner() {
             ) : (
               <PlugZap strokeWidth={1.75} className="size-4 text-ink-3" aria-hidden="true" />
             )}
-            <span className="tnum">{reconnectText(health, now)}</span>
+            <Countdown health={health} />
             <Button
               variant="secondary"
               size="sm"

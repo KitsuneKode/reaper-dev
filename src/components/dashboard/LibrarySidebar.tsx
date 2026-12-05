@@ -14,6 +14,7 @@ import {
   SidebarMenuItem,
   SidebarRail,
 } from "@/components/ui/sidebar";
+import { useBridgeHealth } from "../../hooks/useBridgeHealth";
 import { useRevealInFiles } from "../../hooks/useRevealInFiles";
 import { folderRevealTarget, LIBRARY_FOLDERS } from "../../lib/files";
 import { BrandMark } from "../Brand";
@@ -27,6 +28,12 @@ const SPACES: { value: Space; label: string; Icon: typeof Film }[] = [
   { value: "video", label: "Recordings", Icon: Film },
   { value: "screenshot", label: "Screenshots", Icon: Image },
 ];
+
+function engineLabel(ready: boolean, lost: boolean, checking: boolean): string {
+  if (ready) return "Engine ready";
+  if (lost) return "Reconnecting…";
+  return checking ? "Checking connection…" : "Engine offline";
+}
 
 interface LibrarySidebarProps extends DashboardProps {
   space: Space;
@@ -47,12 +54,10 @@ export function LibrarySidebar(props: LibrarySidebarProps) {
   const { revealTarget, revealing } = useRevealInFiles((text) =>
     props.onToast(text, { error: true }),
   );
-  const ready = capabilities.bridge_connected;
-  const engine = ready
-    ? "Engine ready"
-    : props.checkingEngine
-      ? "Checking connection…"
-      : "Engine offline";
+  const health = useBridgeHealth();
+  const lost = health.everUp && health.state === "down";
+  const ready = capabilities.bridge_connected && !lost;
+  const engine = engineLabel(ready, lost, Boolean(props.checkingEngine));
 
   return (
     <Sidebar variant="inset" collapsible="icon">

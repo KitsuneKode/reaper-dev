@@ -30,17 +30,14 @@ const FOCUSABLE =
   'button, a[href], input, select, textarea, [tabindex]:not([tabindex="-1"]), [role="button"], [role="option"]';
 
 /** The element a menu opened from should hand focus back to when it closes. */
-export function focusTargetOf(
-  target: Element | null,
-  region: HTMLElement | null,
-): HTMLElement | null {
+function focusTargetOf(target: Element | null, region: HTMLElement | null): HTMLElement | null {
   const el = target?.closest<HTMLElement>(FOCUSABLE);
   if (el && region?.contains(el)) return el;
   return region;
 }
 
 /** True for the keys that open a context menu from the keyboard: the Menu key or Shift+F10. */
-export function isMenuKey(e: Pick<globalThis.KeyboardEvent, "key" | "shiftKey">): boolean {
+function isMenuKey(e: Pick<globalThis.KeyboardEvent, "key" | "shiftKey">): boolean {
   return e.key === "ContextMenu" || (e.shiftKey && e.key === "F10");
 }
 
@@ -204,6 +201,7 @@ export function ScopedContextMenu({
         data-key-scope={keyScope}
         onContextMenuCapture={onContextMenuCapture}
         onKeyDown={(e) => {
+          if (open) return;
           openFromKeyboard(e);
           if (!e.defaultPrevented) onKeyDown?.(e);
         }}
