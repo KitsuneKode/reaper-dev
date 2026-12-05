@@ -16,7 +16,7 @@ pub struct Source {
     pub path: PathBuf,
     /// Reaper's `media/shot-*.png`, when it exists.
     pub media: Option<PathBuf>,
-    /// The `Pictures/Screenshots/Reaper_*.png` twin, when one was written.
+    /// The `Pictures/Screenshots/Screenshot_*.png` twin, when one was written.
     pub picture: Option<PathBuf>,
     /// The Studio project that shows it.
     pub project_id: Option<String>,
@@ -86,20 +86,33 @@ fn named(path: &Path, prefix: &str, suffix: &str) -> bool {
         .is_some_and(|n| n.starts_with(prefix) && n.ends_with(suffix))
 }
 
-fn lives_in(path: &Path, dir: &Path, prefix: &str) -> bool {
+fn in_dir(path: &Path, dir: &Path) -> bool {
     let (Some(parent), Ok(dir)) = (
         path.parent().and_then(|p| p.canonicalize().ok()),
         dir.canonicalize(),
     ) else {
         return false;
     };
-    parent == dir && named(path, prefix, ".png") && regular(path)
+    parent == dir && regular(path)
+}
+
+fn lives_in(path: &Path, dir: &Path, prefix: &str) -> bool {
+    in_dir(path, dir) && named(path, prefix, ".png")
+}
+
+/// A screenshot Reaper saved in the screenshots folder.
+fn is_picture(path: &Path, pictures_dir: &Path) -> bool {
+    in_dir(path, pictures_dir)
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(reaper_core::user_file::is_screenshot_name)
 }
 
 /// The flattened copy for handing pixels to other apps. The media path still identifies the project.
 pub fn share_path(path: &Path) -> PathBuf {
     if let Some(picture) = read_links(path).and_then(|links| links.picture) {
-        if lives_in(&picture, &crate::pins_tray::pictures_dir(), "Reaper_") {
+        if is_picture(&picture, &crate::pins_tray::pictures_dir()) {
             return picture;
         }
     }
@@ -139,15 +152,13 @@ pub fn resolve(path: &Path, media_dir: &Path, pictures_dir: &Path) -> Source {
     if lives_in(path, media_dir, "shot-") {
         source.media = Some(path.to_path_buf());
         if let Some(links) = read_links(path) {
-            source.picture = links
-                .picture
-                .filter(|p| lives_in(p, pictures_dir, "Reaper_"));
+            source.picture = links.picture.filter(|p| is_picture(p, pictures_dir));
             source.project_id = links.project_id;
         }
         if source.project_id.is_none() {
             source.project_id = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned);
         }
-    } else if lives_in(path, pictures_dir, "Reaper_") {
+    } else if is_picture(path, pictures_dir) {
         source.picture = Some(path.to_path_buf());
         for sidecar in link_files(media_dir) {
             let Some(links) = fs::read(&sidecar)

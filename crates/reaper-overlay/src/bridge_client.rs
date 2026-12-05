@@ -272,28 +272,6 @@ impl BridgeClient {
         // An empty open request refreshes the catalog without opening Studio or a project.
         let _ = self.post_json("/api/studio/open", &serde_json::json!({}));
     }
-
-    pub fn register_screenshot(&mut self, project: &serde_json::Value) -> Result<(), String> {
-        self.refresh_token();
-        self.post_json("/api/projects", project).map(|_| ())
-    }
-
-    pub fn take_screenshot(
-        &self,
-        source: &str,
-        display: Option<&str>,
-        window_address: Option<&str>,
-    ) -> Result<serde_json::Value, String> {
-        self.post_json(
-            "/api/screenshot",
-            &serde_json::json!({
-                "source": source,
-                "display": display,
-                "window_address": window_address,
-                "copy_raw": true,
-            }),
-        )
-    }
 }
 
 /// A project id the bridge answered with, kept only if it is a plain token

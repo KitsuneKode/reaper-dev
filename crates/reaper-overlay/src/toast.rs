@@ -1,5 +1,5 @@
 //! The post-capture corner thumbnail (progressive disclosure: a clean draggable squircle at
-//! rest; corner micro-actions and Copy / Save pills on hover) and the shot countdown.
+//! rest; corner micro-actions and Copy / Open / Delete pills on hover) and the shot countdown.
 
 use crate::bridge_client::BridgeClient;
 use crate::glass::{self, GlassTheme};
@@ -18,7 +18,6 @@ use gtk4::{
 use gtk4_layer_shell::{Edge, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -139,19 +138,7 @@ fn flash(label: &glib::WeakRef<Label>, text: &str) {
 }
 
 fn local_ocr(path: &Path) -> Result<Option<String>, String> {
-    let out = Command::new("tesseract")
-        .arg(path)
-        .args(["stdout", "--psm", "3"])
-        .stdin(Stdio::null())
-        .output();
-    match out {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.to_string()),
-        Ok(o) if o.status.success() => {
-            Ok(Some(String::from_utf8_lossy(&o.stdout).trim().to_owned()))
-        }
-        Ok(_) => Err("tesseract failed".into()),
-    }
+    crate::ocr::read_text(path, &crate::ocr::preferred_language()).map_err(|e| format!("{e:#}"))
 }
 
 /// The CleanShot-style corner thumbnail for a saved capture.
@@ -236,13 +223,18 @@ pub fn show_thumbnail(
     for b in [&close_b, &pin_b, &edit_b, &ocr_b] {
         controls.add_overlay(b);
     }
-    let pills = GtkBox::new(Orientation::Horizontal, 6);
+    let pills = GtkBox::new(pills_orientation(tw), 6);
     pills.set_halign(Align::Center);
     pills.set_valign(Align::Center);
     let copy_b = pill("Copy");
-    let save_b = pill("Save");
+    let open_b = pill("Open");
+    let delete_b = pill("Delete");
+    delete_b.add_css_class("ct-danger");
+    open_b.update_property(&[A11y::Label("Open in the default image viewer")]);
+    delete_b.update_property(&[A11y::Label("Move to Trash")]);
     pills.append(&copy_b);
-    pills.append(&save_b);
+    pills.append(&open_b);
+    pills.append(&delete_b);
     controls.add_overlay(&pills);
     controls.set_measure_overlay(&pills, true);
     root.add_overlay(&controls);
@@ -323,41 +315,44 @@ pub fn show_thumbnail(
         });
     }
     {
-        let p = path.clone();
+        let shared = crate::provenance::share_path(&path);
+        let close_now = close_now.clone();
+        open_b.connect_clicked(move |_| {
+            close_now();
+            crate::open_in_default_app(&shared);
+        });
+    }
+    {
+        let source = source.clone();
         let note = note_ref.clone();
         let busy = Rc::clone(&busy);
-        save_b.connect_clicked(move |_| {
-            let dialog = gtk4::FileDialog::builder()
-                .title("Save Screenshot")
-                .modal(false)
-                .initial_name(
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("Screenshot.png"),
-                )
-                .initial_folder(&gio::File::for_path(pins_tray::pictures_dir()))
-                .build();
-            busy.set(true);
-            let p = p.clone();
+        let close_now = close_now.clone();
+        let app = app.downgrade();
+        delete_b.connect_clicked(move |_| {
+            if busy.replace(true) {
+                return;
+            }
+            let source = source.clone();
             let note = note.clone();
             let busy = Rc::clone(&busy);
-            dialog.save(
-                None::<&gtk4::Window>,
-                gio::Cancellable::NONE,
-                move |picked| {
+            let close_now = close_now.clone();
+            let app = app.clone();
+            pins_tray::in_background(
+                move || move_to_trash(&source, &reaper_core::project::projects_dir()),
+                move |ok| {
                     busy.set(false);
-                    let Some(dest) = picked.ok().and_then(|f| f.path()) else {
+                    if !ok {
+                        flash(&note, "Couldn't move to Trash");
                         return;
-                    };
-                    let src = p.clone();
-                    let note = note.clone();
-                    pins_tray::in_background(
-                        move || {
-                            std::fs::copy(&src, &dest)?;
-                            reaper_core::user_file::share_with_user(&dest)
-                        },
-                        move |ok| flash(&note, if ok { "Saved" } else { "Couldn't save" }),
-                    );
+                    }
+                    close_now();
+                    if let Some(ui) = crate::ui() {
+                        ui.tray.refresh();
+                    }
+                    crate::notify_captures_changed();
+                    if let Some(app) = app.upgrade() {
+                        crate::show_shot_status(&app, "Moved to Trash");
+                    }
                 },
             );
         });
@@ -495,6 +490,44 @@ pub fn show_thumbnail(
         }
         glib::ControlFlow::Continue
     });
+}
+
+/// Pills sit in a row on a wide thumbnail and in a column on a narrow (tall) one.
+fn pills_orientation(thumb_width: i32) -> Orientation {
+    if thumb_width < 210 {
+        Orientation::Vertical
+    } else {
+        Orientation::Horizontal
+    }
+}
+
+/// Moves a capture's picture to the Trash and removes its Studio copy (the project, the
+/// media link and its sidecar). The pixels stay in the Trash, so nothing is lost for good.
+/// A capture with no picture in the screenshots folder has its media file trashed instead.
+pub fn move_to_trash(source: &Source, projects: &Path) -> std::io::Result<()> {
+    let trash = |path: &Path| {
+        gio::File::for_path(path)
+            .trash(gio::Cancellable::NONE)
+            .map_err(std::io::Error::other)
+    };
+    let picture = source.picture.as_deref().filter(|p| p.exists());
+    match (picture, source.media.as_deref()) {
+        (Some(picture), _) => trash(picture)?,
+        (None, Some(media)) => trash(media)?,
+        (None, None) => trash(&source.path)?,
+    }
+    if let Some(id) = source.project_id.as_deref() {
+        if let Err(error) = reaper_core::project::delete_project(projects, id) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("reaper-overlay: couldn't remove the Studio copy: {error}");
+            }
+        }
+    }
+    if let Some(media) = source.media.as_deref() {
+        let _ = std::fs::remove_file(crate::provenance::links_path(media));
+        let _ = std::fs::remove_file(media);
+    }
+    Ok(())
 }
 
 /// Ends through one callback on completion or Escape.

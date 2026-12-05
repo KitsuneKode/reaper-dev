@@ -10,7 +10,7 @@
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The umask when no other can be read: the usual session default.
 pub const DEFAULT_UMASK: u32 = 0o022;
@@ -52,6 +52,70 @@ pub fn share_with_user(path: &Path) -> io::Result<()> {
 /// [`share_with_user`] under an explicit `umask`.
 pub fn share_with_user_as(path: &Path, umask: u32) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(user_file_mode(umask)))
+}
+
+/// Where screenshots are saved: `Screenshots` in the person's Pictures folder, the one
+/// `XDG_PICTURES_DIR` names in the environment or in `user-dirs.dirs`, else `~/Pictures`.
+pub fn screenshots_dir() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .unwrap_or_else(|| home.join(".config"));
+    let user_dirs = fs::read_to_string(config.join("user-dirs.dirs")).ok();
+    let env = std::env::var("XDG_PICTURES_DIR").ok();
+    pictures_root(env.as_deref(), user_dirs.as_deref(), &home).join("Screenshots")
+}
+
+/// The Pictures folder from an `XDG_PICTURES_DIR` value in the environment, then from the
+/// text of `user-dirs.dirs`, then `home/Pictures`. A value that is relative, empty or the
+/// home folder itself (xdg-user-dirs' way to turn a folder off) is skipped.
+pub fn pictures_root(env: Option<&str>, user_dirs: Option<&str>, home: &Path) -> PathBuf {
+    let usable = |dir: PathBuf| {
+        (dir.is_absolute() && dir.components().count() > 1 && dir != home).then_some(dir)
+    };
+    let expand = |raw: &str| {
+        let raw = raw.trim();
+        let rest = raw
+            .strip_prefix("$HOME")
+            .or_else(|| raw.strip_prefix("${HOME}"));
+        match rest {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+                Some(home.join(rest.trim_start_matches('/')))
+            }
+            Some(_) => None,
+            None => Some(PathBuf::from(raw)),
+        }
+    };
+    env.and_then(expand)
+        .and_then(usable)
+        .or_else(|| {
+            user_dirs?.lines().find_map(|line| {
+                let value = line.trim().strip_prefix("XDG_PICTURES_DIR=")?;
+                let value = value.trim().strip_prefix('"')?.strip_suffix('"')?;
+                expand(value).and_then(usable)
+            })
+        })
+        .unwrap_or_else(|| home.join("Pictures"))
+}
+
+/// A saved screenshot's name, `Screenshot_<stamp>.png` like the desktop's own screenshots,
+/// with `-<n>` from the second try on.
+pub fn screenshot_name(stamp: &str, attempt: usize) -> String {
+    if attempt <= 1 {
+        format!("Screenshot_{stamp}.png")
+    } else {
+        format!("Screenshot_{stamp}-{attempt}.png")
+    }
+}
+
+/// A screenshot Reaper saves in the screenshots folder: `Screenshot_*.png`, or `Reaper_*.png`
+/// from before Reaper used the desktop's naming.
+pub fn is_screenshot_name(name: &str) -> bool {
+    (name.starts_with("Screenshot_") || name.starts_with("Reaper_")) && name.ends_with(".png")
 }
 
 #[cfg(test)]
@@ -122,5 +186,67 @@ mod tests {
         share_with_user_as(&path, 0o027)?;
         assert_eq!(mode(&path)?, 0o640);
         Ok(())
+    }
+
+    #[test]
+    fn pictures_follow_xdg_pictures_dir_then_user_dirs_then_home() {
+        let home = Path::new("/home/me");
+        assert_eq!(
+            pictures_root(None, None, home),
+            PathBuf::from("/home/me/Pictures")
+        );
+        assert_eq!(
+            pictures_root(Some("/data/pics"), None, home),
+            PathBuf::from("/data/pics")
+        );
+        assert_eq!(
+            pictures_root(Some("$HOME/Bilder"), None, home),
+            PathBuf::from("/home/me/Bilder")
+        );
+        let dirs = "# written by xdg-user-dirs-update\nXDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_PICTURES_DIR=\"$HOME/Images\"\n";
+        assert_eq!(
+            pictures_root(None, Some(dirs), home),
+            PathBuf::from("/home/me/Images")
+        );
+        assert_eq!(
+            pictures_root(Some("/env/wins"), Some(dirs), home),
+            PathBuf::from("/env/wins"),
+            "the environment comes before the file"
+        );
+        assert_eq!(
+            pictures_root(Some("relative/pics"), Some(dirs), home),
+            PathBuf::from("/home/me/Images"),
+            "a relative value is ignored"
+        );
+        assert_eq!(
+            pictures_root(None, Some("XDG_PICTURES_DIR=\"$HOME/\"\n"), home),
+            PathBuf::from("/home/me/Pictures"),
+            "a folder turned off falls back to ~/Pictures"
+        );
+        assert_eq!(
+            pictures_root(None, Some("XDG_PICTURES_DIR=\"/mnt/photos\"\n"), home),
+            PathBuf::from("/mnt/photos")
+        );
+        assert_eq!(
+            pictures_root(Some("$HOMEWORK/x"), None, home),
+            PathBuf::from("/home/me/Pictures")
+        );
+        assert_eq!(pictures_root(Some(""), None, home), home.join("Pictures"));
+    }
+
+    #[test]
+    fn screenshots_are_named_like_the_desktops() {
+        assert_eq!(
+            screenshot_name("20261205_141500", 1),
+            "Screenshot_20261205_141500.png"
+        );
+        assert_eq!(
+            screenshot_name("20261205_141500", 3),
+            "Screenshot_20261205_141500-3.png"
+        );
+        assert!(is_screenshot_name("Screenshot_20261205_141500.png"));
+        assert!(is_screenshot_name("Reaper_20261205_141500.png"));
+        assert!(!is_screenshot_name("Screenshot_20261205_141500.jpg"));
+        assert!(!is_screenshot_name("shot-1.png"));
     }
 }

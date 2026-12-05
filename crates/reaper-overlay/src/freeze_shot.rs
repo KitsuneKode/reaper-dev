@@ -18,7 +18,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,28 @@ const PROBE_BLOCKED: u8 = 2;
 
 static NATIVE_PROBE: AtomicU8 = AtomicU8::new(PROBE_UNKNOWN);
 static NATIVE_PROBE_LOCK: Mutex<()> = Mutex::new(());
+static GRABBING: AtomicUsize = AtomicUsize::new(0);
+
+/// Held while an output's pixels are being read: nothing of Reaper's may appear until then,
+/// or it lands in the picture.
+struct Grab;
+
+impl Grab {
+    fn new() -> Self {
+        GRABBING.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for Grab {
+    fn drop(&mut self) {
+        GRABBING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) fn grabbing() -> bool {
+    GRABBING.load(Ordering::Acquire) > 0
+}
 
 const DRAG_THRESHOLD: f64 = 8.0;
 type Point = (f64, f64);
@@ -110,6 +132,8 @@ struct Monitor {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Client {
+    #[serde(default)]
+    address: String,
     monitor: i64,
     workspace: Workspace,
     at: [i32; 2],
@@ -140,6 +164,8 @@ struct SnapWindow {
     full: Rect,
     fullscreen: bool,
     title: String,
+    /// Hyprland's address for the window, as a number.
+    address: Option<u64>,
 }
 
 impl SnapWindow {
@@ -213,9 +239,15 @@ fn visible_windows(monitor: &Monitor, bounds: Rect, mut clients: Vec<Client>) ->
                 full,
                 fullscreen: client.fullscreen != 0,
                 title,
+                address: parse_address(&client.address),
             })
         })
         .collect()
+}
+
+/// `0x55d4c2a3b120` as a number, so a pick can carry it by value.
+fn parse_address(raw: &str) -> Option<u64> {
+    u64::from_str_radix(raw.strip_prefix("0x")?, 16).ok()
 }
 
 fn hit_window(windows: &[SnapWindow], point: Point) -> Option<&SnapWindow> {
@@ -331,7 +363,8 @@ struct FrozenFrame {
     bounds: Rect,
     windows: Vec<SnapWindow>,
     pixels: Pixels,
-    rounding: Rounding,
+    /// Captured pixels per logical pixel.
+    scale: f64,
 }
 
 /// Hyprland's window corners in captured pixels: `decoration:rounding` scaled to the
@@ -371,14 +404,56 @@ fn hypr_option(name: &str, key: &str) -> Option<f64> {
     crate::hypr::option_json(name)?.get(key)?.as_f64()
 }
 
-fn hypr_rounding_logical() -> Rounding {
-    Rounding {
-        px: hypr_option("decoration:rounding", "int")
-            .unwrap_or(0.0)
-            .clamp(0.0, 48.0),
-        power: hypr_option("decoration:rounding_power", "float")
-            .unwrap_or(2.0)
-            .clamp(1.0, 10.0),
+/// Hyprland's corner for the window at `address`, in logical px: the window's own
+/// `rounding` and `rounding_power` (window rules included), else the global decoration.
+fn window_rounding_logical(address: Option<u64>) -> Rounding {
+    let address = address.map(|a| format!("0x{a:x}"));
+    let prop = |name: &str| {
+        address
+            .as_deref()
+            .and_then(|a| crate::hypr::getprop(a, name))
+    };
+    let own = (prop("rounding"), prop("rounding_power"));
+    let global = || {
+        (
+            hypr_option("decoration:rounding", "int"),
+            hypr_option("decoration:rounding_power", "float"),
+        )
+    };
+    let (px, power) = match own {
+        (Some(px), Some(power)) => (Some(px), Some(power)),
+        (px, power) => {
+            let (gpx, gpower) = global();
+            (px.or(gpx), power.or(gpower))
+        }
+    };
+    Rounding::logical(px, power)
+}
+
+impl Rounding {
+    const NONE: Self = Self {
+        px: 0.0,
+        power: 2.0,
+    };
+
+    /// Hyprland's radius and power with its defaults and ranges: no radius, power 2 (a
+    /// circle), power between 1 and 10.
+    fn logical(px: Option<f64>, power: Option<f64>) -> Self {
+        Self {
+            px: px.filter(|px| px.is_finite()).unwrap_or(0.0).max(0.0),
+            power: power
+                .filter(|p| p.is_finite())
+                .unwrap_or(2.0)
+                .clamp(1.0, 10.0),
+        }
+    }
+
+    /// In captured pixels, at `scale` of them per logical pixel.
+    fn scaled(self, scale: f64) -> Self {
+        Self {
+            px: self.px * scale.max(0.0),
+            ..self
+        }
     }
 }
 
@@ -386,6 +461,11 @@ fn hypr_rounding_logical() -> Rounding {
 /// killed and reaped, so nothing that joins the caller can hang on it.
 fn status_within(command: &mut Command, budget: Duration) -> Result<ExitStatus> {
     let mut child = command.spawn()?;
+    wait_within(&mut child, budget)
+}
+
+/// Waits for `child` until `budget` runs out, then kills and reaps it.
+pub(crate) fn wait_within(child: &mut std::process::Child, budget: Duration) -> Result<ExitStatus> {
     let deadline = Instant::now() + budget;
     loop {
         if let Some(status) = child.try_wait()? {
@@ -492,6 +572,7 @@ fn capture_output_grim(name: &str) -> Result<Pixels> {
 /// into shared memory, or through `grim` when the compositor doesn't offer it or hasn't
 /// allowlisted this executable for the active Hyprland session.
 fn capture_output(name: &str) -> Result<Pixels> {
+    let _grab = Grab::new();
     if crate::executable_is_deleted() {
         eprintln!("reaper-overlay: executable replaced on disk; using grim until re-exec");
         return capture_output_grim(name);
@@ -554,7 +635,6 @@ impl FrozenFrame {
         let name = monitor.name.clone();
         let shot = std::thread::spawn(move || capture_output(&name));
         let clients = hypr_json("clients");
-        let rounding = hypr_rounding_logical();
         let pixels = shot
             .join()
             .map_err(|_| anyhow!("capture worker stopped"))??;
@@ -566,10 +646,7 @@ impl FrozenFrame {
             bounds,
             windows,
             pixels,
-            rounding: Rounding {
-                px: rounding.px * scale,
-                power: rounding.power,
-            },
+            scale,
         })
     }
 
@@ -597,6 +674,8 @@ pub enum Mode {
 struct Pick {
     crop: [i32; 4],
     corners: [bool; 4],
+    /// The window picked whole, whose own corners the crop keeps.
+    window: Option<u64>,
 }
 
 #[derive(Default)]
@@ -665,9 +744,13 @@ impl Selection {
 
     fn pick(&self, frame: &FrozenFrame) -> Option<Pick> {
         let (rect, window) = self.preview(frame)?;
+        let corners = window.map_or([false; 4], |w| w.rounded_corners(rect));
         Some(Pick {
             crop: frame.crop(rect)?,
-            corners: window.map_or([false; 4], |w| w.rounded_corners(rect)),
+            corners,
+            window: window
+                .filter(|_| corners.contains(&true))
+                .and_then(|w| w.address),
         })
     }
 }
@@ -1044,6 +1127,7 @@ fn show_selector(
                 gdk::Key::space => result.set(frame.crop(frame.bounds).map(|crop| Pick {
                     crop,
                     corners: [false; 4],
+                    window: None,
                 })),
                 gdk::Key::Escape => result.set(None),
                 _ => return glib::Propagation::Proceed,
@@ -1075,26 +1159,12 @@ fn write_new_png(path: &Path, png: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn save_picture(png: &[u8], stamp: &str) -> Result<PathBuf> {
-    save_picture_in(
-        &crate::pins_tray::pictures_dir(),
-        png,
-        stamp,
-        reaper_core::user_file::session_umask(),
-    )
-}
-
-/// Writes the `Reaper_<stamp>.png` twin under a free name: private while it is written, then
-/// readable as any picture the person saves under `umask`.
+/// Writes the `Screenshot_<stamp>.png` picture under a free name: private while it is written,
+/// then readable as any picture the person saves under `umask`.
 fn save_picture_in(dir: &Path, png: &[u8], stamp: &str, umask: u32) -> Result<PathBuf> {
     fs::create_dir_all(dir)?;
     for index in 1..1000 {
-        let name = if index == 1 {
-            format!("Reaper_{stamp}.png")
-        } else {
-            format!("Reaper_{stamp}-{index}.png")
-        };
-        let path = dir.join(name);
+        let path = dir.join(reaper_core::user_file::screenshot_name(stamp, index));
         match write_new_png(&path, png).and_then(|()| {
             reaper_core::user_file::share_with_user_as(&path, umask).inspect_err(|_| {
                 let _ = fs::remove_file(&path);
@@ -1106,6 +1176,120 @@ fn save_picture_in(dir: &Path, png: &[u8], stamp: &str, umask: u32) -> Result<Pa
     }
     bail!("couldn't choose a screenshot filename")
 }
+
+/// Gives the saved picture a name in Reaper's media folder for the Studio: a hard link, so the
+/// pixels are stored once, or a private copy when the two folders are on different disks.
+fn link_into_media(picture: &Path, media: &Path, png: &[u8]) -> Result<()> {
+    match fs::hard_link(picture, media) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            Err(error).context("media name taken")
+        }
+        Err(_) => write_new_png(media, png).context("save screenshot media"),
+    }
+}
+
+/// Where [`store_in`] writes.
+pub(crate) struct ShotFolders {
+    pub media: PathBuf,
+    pub pictures: PathBuf,
+    pub projects: PathBuf,
+    pub umask: u32,
+}
+
+impl ShotFolders {
+    pub fn current() -> Self {
+        Self {
+            media: crate::pins_tray::media_dir(),
+            pictures: crate::pins_tray::pictures_dir(),
+            projects: reaper_core::project::projects_dir(),
+            umask: reaper_core::user_file::session_umask(),
+        }
+    }
+}
+
+/// What a capture is saved as. Every kind lands in the screenshots folder; `studio` also
+/// makes it a Studio project, through a link in Reaper's media folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Keep {
+    pub studio: bool,
+}
+
+/// Saves `png` once in the screenshots folder and, with `keep.studio`, links it into Reaper's
+/// media folder with its sidecar and a new Studio project written straight to disk (the
+/// bridge isn't needed, so a stopped or busy bridge never holds a screenshot up).
+pub(crate) fn store_in(
+    folders: &ShotFolders,
+    png: &[u8],
+    now: &glib::DateTime,
+    keep: Keep,
+) -> Result<Source> {
+    let (width, height) = png_size(png).context("not a PNG")?;
+    let stamp = now.format("%Y%m%d_%H%M%S")?;
+    let picture = save_picture_in(&folders.pictures, png, &stamp, folders.umask)?;
+    if !keep.studio {
+        return Ok(Source {
+            path: picture.clone(),
+            picture: Some(picture),
+            ..Source::default()
+        });
+    }
+    let id = format!("shot-{}{:06}", now.to_unix(), now.microsecond());
+    let studio = (|| -> Result<PathBuf> {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&folders.media)?;
+        let media = folders.media.canonicalize()?.join(format!("{id}.png"));
+        link_into_media(&picture, &media, png)?;
+        let links = provenance::Links {
+            picture: Some(picture.clone()),
+            project_id: Some(id.clone()),
+        };
+        if let Err(error) = provenance::write_links(&media, &links) {
+            eprintln!("reaper-overlay: couldn't link the screenshot twin: {error}");
+        }
+        let media_str = media.to_str().context("screenshot path isn't UTF-8")?;
+        let title = format!("Capture {}", now.format("%H:%M")?);
+        let created_at = now.to_utc()?.format_iso8601()?;
+        let project = provenance::screenshot_project(
+            &id,
+            &title,
+            created_at.as_str(),
+            media_str,
+            (width, height),
+        );
+        let project: reaper_core::project::ReaperProject =
+            serde_json::from_value(project).context("build the Studio project")?;
+        fs::create_dir_all(&folders.projects)?;
+        if let Err(error) = reaper_core::project::create_project(&folders.projects, &project) {
+            let _ = fs::remove_file(provenance::links_path(&media));
+            let _ = fs::remove_file(&media);
+            return Err(error).context("save the Studio project");
+        }
+        Ok(media)
+    })();
+    Ok(match studio {
+        Ok(media) => Source {
+            path: media.clone(),
+            media: Some(media),
+            picture: Some(picture),
+            project_id: Some(id),
+            draft: false,
+        },
+        Err(error) => {
+            eprintln!("reaper-overlay: screenshot saved without a Studio project: {error:#}");
+            Source {
+                path: picture.clone(),
+                picture: Some(picture),
+                ..Source::default()
+            }
+        }
+    })
+}
+
+/// How long `wl-copy` may take to read the bytes and go to the background.
+const CLIPBOARD_BUDGET: Duration = Duration::from_secs(3);
 
 fn copy_bytes(mime: &str, bytes: &[u8]) -> Result<()> {
     let mut child = Command::new("wl-copy")
@@ -1120,9 +1304,9 @@ fn copy_bytes(mime: &str, bytes: &[u8]) -> Result<()> {
         .take()
         .ok_or_else(|| anyhow!("wl-copy has no input pipe"))
         .and_then(|mut stdin| stdin.write_all(bytes).context("write wl-copy input"));
-    let status = child.wait()?;
+    let status = wait_within(&mut child, CLIPBOARD_BUDGET);
     written?;
-    if !status.success() {
+    if !status?.success() {
         bail!("wl-copy failed");
     }
     Ok(())
@@ -1133,21 +1317,11 @@ fn ocr_png(png: &[u8]) -> Result<&'static str> {
     let temp = TempCapture::new()?;
     let path = temp.0.join("frame.png");
     write_new_png(&path, png)?;
-    let output = Command::new("tesseract")
-        .arg(&path)
-        .args(["stdout", "--psm", "3"])
-        .stdin(Stdio::null())
-        .output()
-        .context("start tesseract")?;
+    let text = crate::ocr::read_text(&path, &crate::ocr::preferred_language());
     drop(temp);
-    if !output.status.success() {
-        bail!(
-            "tesseract failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    let text = String::from_utf8(output.stdout)?;
-    let text = text.trim();
+    let Some(text) = text? else {
+        bail!("tesseract isn't installed");
+    };
     if text.is_empty() {
         return Ok("No text detected");
     }
@@ -1161,6 +1335,8 @@ enum ShotResult {
         status: &'static str,
     },
     Draft(PathBuf),
+    /// The raw shot is saved and copied; Quick Annotate opens on it.
+    Annotate(Source),
     Copied,
     Ocr(&'static str),
 }
@@ -1238,83 +1414,28 @@ fn png_size(png: &[u8]) -> Option<(i32, i32)> {
     Some((w, h))
 }
 
-/// Saves a finished screenshot everywhere it belongs — Reaper's media folder, a
-/// `~/Pictures/Screenshots` twin, the sidecar linking them, the Studio project — and copies
-/// it when `copy` is set. Returns its provenance and a status line.
+/// Saves a finished screenshot (see [`store_in`]) and copies it when `copy` is set. Returns
+/// its provenance and a status line. The Studio hears about it in the background.
 pub(crate) fn store_screenshot(
-    bridge: &mut BridgeClient,
+    bridge: &BridgeClient,
     png: &[u8],
     copy: bool,
+    keep: Keep,
 ) -> Result<(Source, &'static str)> {
-    let (width, height) = png_size(png).context("not a PNG")?;
     let now = glib::DateTime::now_local()?;
-    let stamp = now.format("%Y%m%d_%H%M%S")?;
-    let id = format!("shot-{}{:06}", now.to_unix(), now.microsecond());
-    let media = crate::pins_tray::media_dir();
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&media)?;
-    let path = media.canonicalize()?.join(format!("{id}.png"));
-    let path_str = path
-        .to_str()
-        .context("screenshot path isn't UTF-8")?
-        .to_owned();
-    write_new_png(&path, png).context("save screenshot media")?;
-    let picture = match save_picture(png, &stamp) {
-        Ok(picture) => picture,
-        Err(error) => {
-            let _ = fs::remove_file(&path);
-            return Err(error);
-        }
-    };
-    let links = provenance::Links {
-        picture: Some(picture.clone()),
-        project_id: Some(id.clone()),
-    };
-    if let Err(error) = provenance::write_links(&path, &links) {
-        eprintln!("reaper-overlay: couldn't link the screenshot twin: {error}");
-    }
-
+    let source = store_in(&ShotFolders::current(), png, &now, keep)?;
     let copied = copy
         && copy_bytes("image/png", png)
             .map_err(|error| eprintln!("reaper-overlay: clipboard error: {error}"))
             .is_ok();
-    let title = format!("Capture {}", now.format("%H:%M")?);
-    let created_at = now.to_utc()?.format_iso8601()?;
-    let project = provenance::screenshot_project(
-        &id,
-        &title,
-        created_at.as_str(),
-        &path_str,
-        (width, height),
-    );
-    let registered = bridge.register_screenshot(&project).or_else(|_| {
-        let status = crate::reaper_command()
-            .arg("bridge")
-            .stdout(Stdio::null())
-            .status()
-            .map_err(|error| error.to_string())?;
-        if !status.success() {
-            return Err("couldn't start the bridge".into());
-        }
-        bridge.register_screenshot(&project)
-    });
-    let status = match (copied, &registered) {
-        (true, Ok(())) => "Copied to clipboard",
-        (false, Ok(())) => "Screenshot saved",
-        (true, Err(_)) => "Copied · unavailable in Studio",
-        (false, Err(_)) => "Saved to Pictures",
-    };
-    if let Err(error) = registered {
-        eprintln!("reaper-overlay: project registration failed: {error}");
+    if source.project_id.is_some() {
+        let mut bridge = bridge.clone();
+        std::thread::spawn(move || bridge.signal_catalog_change());
     }
-    let source = Source {
-        path: path.clone(),
-        media: Some(path),
-        picture: Some(picture),
-        project_id: Some(id),
-        draft: false,
+    let status = if copied {
+        "Copied to clipboard"
+    } else {
+        "Saved to Pictures"
     };
     Ok((source, status))
 }
@@ -1327,27 +1448,64 @@ fn draft_id() -> String {
 }
 
 fn finish_capture(
-    mut bridge: BridgeClient,
+    bridge: BridgeClient,
     mode: Mode,
     pixels: Pixels,
     pick: Pick,
-    rounding: Rounding,
+    scale: f64,
+    prefs: ShotPrefs,
 ) -> Result<ShotResult> {
+    let rounding = if pick.corners.contains(&true) {
+        window_rounding_logical(pick.window).scaled(scale)
+    } else {
+        Rounding::NONE
+    };
     let png = encode_crop_png(&pixels.pixbuf(), pick.crop, rounding, pick.corners)?;
     drop(pixels);
+    finish_png(&bridge, mode, &png, prefs)
+}
+
+/// The preferences a capture reads, taken on the main thread before it starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ShotPrefs {
+    /// Annotate saves and copies the raw shot the moment the editor opens.
+    pub annotate_keeps_raw: bool,
+}
+
+impl ShotPrefs {
+    pub fn current() -> Self {
+        let keeps_raw = crate::ui().map(|ui| ui.prefs.borrow().annotate_keeps_raw);
+        Self {
+            annotate_keeps_raw: keeps_raw
+                .unwrap_or_else(|| crate::pins_tray::Prefs::load().annotate_keeps_raw),
+        }
+    }
+}
+
+/// Does what `mode` asks with a finished capture.
+fn finish_png(
+    bridge: &BridgeClient,
+    mode: Mode,
+    png: &[u8],
+    prefs: ShotPrefs,
+) -> Result<ShotResult> {
     match mode {
         Mode::Quick => {
-            copy_bytes("image/png", &png)?;
+            store_screenshot(bridge, png, true, Keep { studio: false })?;
             Ok(ShotResult::Copied)
         }
-        Mode::Ocr => ocr_png(&png).map(ShotResult::Ocr),
+        Mode::Ocr => ocr_png(png).map(ShotResult::Ocr),
+        Mode::Annotate if prefs.annotate_keeps_raw => {
+            store_screenshot(bridge, png, true, Keep { studio: true })
+                .map(|(source, _)| ShotResult::Annotate(source))
+        }
         Mode::Annotate => {
             let dir = crate::bridge_client::runtime_dir();
-            let draft = provenance::write_draft(&dir, &draft_id(), &png)
+            let draft = provenance::write_draft(&dir, &draft_id(), png)
                 .context("write the private annotate draft")?;
             Ok(ShotResult::Draft(draft))
         }
-        Mode::Screenshot => store_screenshot(&mut bridge, &png, true)
+        Mode::Screenshot => store_screenshot(bridge, png, true, Keep { studio: true })
             .map(|(source, status)| ShotResult::Screenshot { source, status }),
         Mode::Scroll => Ok(ShotResult::Copied),
     }
@@ -1600,7 +1758,7 @@ fn open_scroll_hud(
                     if list.len() < 2 {
                         let first = list.first().context("no scroll frame captured")?;
                         let bytes = fs::read(first)?;
-                        return store_screenshot(&mut bridge, &bytes, true)
+                        return store_screenshot(&bridge, &bytes, true, Keep { studio: true })
                             .map(|(source, status)| ShotResult::Screenshot { source, status });
                     }
                     let resp = bridge.scroll_stitch(&list).map_err(|e| anyhow!(e))?;
@@ -1733,7 +1891,7 @@ pub fn open(
             }
             let (output, frame) = capture_pointer_output().await?;
             let pixels = frame.pixels.clone();
-            let window_rounding = frame.rounding;
+            let scale = frame.scale;
             let origin = frame.monitor_origin;
             let bounds = frame.bounds;
             let pixel_size = (frame.pixels.width, frame.pixels.height);
@@ -1748,14 +1906,6 @@ pub fn open(
                 if mode != Mode::Ocr {
                     sfx::play(Sound::Shutter);
                 }
-                let rounding = if pick.corners.contains(&true) {
-                    window_rounding
-                } else {
-                    Rounding {
-                        px: 0.0,
-                        power: 2.0,
-                    }
-                };
                 if mode == Mode::Scroll {
                     let region = ScrollRegion::for_pick(origin, bounds, pixel_size, pick.crop);
                     let monitor_rect = (
@@ -1768,10 +1918,11 @@ pub fn open(
                     return;
                 }
                 let bridge = client.borrow().clone();
+                let prefs = ShotPrefs::current();
                 glib::spawn_future_local(async move {
                     let busy = crate::BusyGuard::new();
                     let result = gio::spawn_blocking(move || {
-                        finish_capture(bridge, mode, pixels, pick, rounding)
+                        finish_capture(bridge, mode, pixels, pick, scale, prefs)
                     })
                     .await
                     .map_err(|_| anyhow!("screenshot worker stopped"))
@@ -1801,6 +1952,10 @@ fn deliver(
             show_corner_screenshot_toast(app, client, source, status);
         }
         Ok(ShotResult::Draft(path)) => quick_annotate::open(app, client, Source::draft(path)),
+        Ok(ShotResult::Annotate(source)) => {
+            crate::notify_captures_changed();
+            quick_annotate::open(app, client, source);
+        }
         Ok(ShotResult::Copied) => {}
         Ok(ShotResult::Ocr(status)) => show_shot_status(app, status),
         Err(error) => report_error(app, mode, &error),
@@ -1833,12 +1988,10 @@ fn capture_all_png() -> Result<Vec<u8>> {
             std::thread::spawn(move || capture_output(&name))
         })
         .collect();
-    let surface = cairo::ImageSurface::create(cairo::Format::Rgb24, width, height)
+    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height)
         .context("create the stitched canvas")?;
     {
         let cr = cairo::Context::new(&surface)?;
-        cr.set_source_rgb(0.0, 0.0, 0.0);
-        cr.paint()?;
         for (worker, rect) in workers.into_iter().zip(&rects) {
             let pixels = worker
                 .join()
@@ -1873,12 +2026,136 @@ pub fn open_all(app: &Application, client: &Rc<RefCell<BridgeClient>>, pending: 
     let app = app.clone();
     let client = Rc::clone(client);
     let pending = Rc::clone(pending);
-    let mut bridge = client.borrow().clone();
+    let bridge = client.borrow().clone();
     glib::spawn_future_local(async move {
         let busy = crate::BusyGuard::new();
         let result = gio::spawn_blocking(move || {
             let png = capture_all_png()?;
-            store_screenshot(&mut bridge, &png, true)
+            store_screenshot(&bridge, &png, true, Keep { studio: true })
+        })
+        .await
+        .map_err(|_| anyhow!("screenshot worker stopped"))
+        .and_then(|r| r);
+        drop(busy);
+        pending.set(false);
+        if result.is_ok() {
+            sfx::play(Sound::Shutter);
+        }
+        let result = result.map(|(source, status)| ShotResult::Screenshot { source, status });
+        deliver(&app, &client, Mode::Screenshot, result);
+    });
+}
+
+/// A capture without a selector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direct {
+    /// The focused window, with its own rounded corners.
+    Window,
+    /// The monitor with keyboard focus.
+    Monitor,
+}
+
+/// The output a window is on: its own monitor id, else the one holding its centre.
+fn window_monitor(
+    monitors: &[crate::hypr::MonitorInfo],
+    window: &crate::hypr::WindowInfo,
+) -> Option<crate::hypr::MonitorInfo> {
+    let (cx, cy) = (
+        window.at[0] + window.size[0] / 2,
+        window.at[1] + window.size[1] / 2,
+    );
+    monitors
+        .iter()
+        .find(|m| m.id == window.monitor)
+        .or_else(|| {
+            monitors.iter().find(|m| {
+                let (x, y, w, h) = m.logical_rect();
+                cx >= x && cx < x + w && cy >= y && cy < y + h
+            })
+        })
+        .cloned()
+}
+
+/// What a window shot crops from its monitor's picture: the pixel crop, which corners are
+/// the window's own, and how many captured pixels make a logical one.
+fn window_crop(
+    monitor: &crate::hypr::MonitorInfo,
+    window: &crate::hypr::WindowInfo,
+    pixel_size: (i32, i32),
+) -> Option<([i32; 4], [bool; 4], f64)> {
+    let (mx, my, mw, mh) = monitor.logical_rect();
+    let bounds = Rect::between((0.0, 0.0), (f64::from(mw), f64::from(mh)));
+    let left = f64::from(window.at[0] - mx);
+    let top = f64::from(window.at[1] - my);
+    let full = Rect {
+        left,
+        top,
+        right: left + f64::from(window.size[0]),
+        bottom: top + f64::from(window.size[1]),
+    };
+    let snap = SnapWindow {
+        rect: full.within(bounds)?,
+        full,
+        fullscreen: window.fullscreen != 0,
+        title: String::new(),
+        address: parse_address(&window.address),
+    };
+    let crop = snap.rect.pixel_crop(bounds, pixel_size)?;
+    let scale = f64::from(pixel_size.0) / bounds.width().max(1.0);
+    Some((crop, snap.rounded_corners(snap.rect), scale))
+}
+
+fn capture_window_png() -> Result<Vec<u8>> {
+    let window = crate::hypr::active_window().context("No window has focus")?;
+    let monitor = window_monitor(&crate::hypr::monitors(), &window)
+        .context("The window's monitor was disconnected")?;
+    let pixels = capture_output(&monitor.name)?;
+    let (crop, corners, scale) = window_crop(&monitor, &window, (pixels.width, pixels.height))
+        .context("The window is off screen")?;
+    let rounding = if corners.contains(&true) {
+        window_rounding_logical(parse_address(&window.address)).scaled(scale)
+    } else {
+        Rounding::NONE
+    };
+    encode_crop_png(&pixels.pixbuf(), crop, rounding, corners)
+}
+
+fn capture_focused_monitor_png() -> Result<Vec<u8>> {
+    let monitors = crate::hypr::monitors();
+    let monitor = monitors
+        .iter()
+        .find(|m| m.focused)
+        .or_else(|| monitors.first())
+        .context("Hyprland has no monitor")?;
+    capture_output(&monitor.name)?
+        .pixbuf()
+        .save_to_bufferv("png", &[])
+        .context("encode the monitor PNG")
+}
+
+/// `--window-shot` and `--monitor-shot`: captured by the overlay itself, then saved, copied
+/// and shown as a thumbnail like every other screenshot.
+pub fn open_direct(
+    app: &Application,
+    client: &Rc<RefCell<BridgeClient>>,
+    pending: &Rc<Cell<bool>>,
+    what: Direct,
+) {
+    if pending.replace(true) {
+        return;
+    }
+    let app = app.clone();
+    let client = Rc::clone(client);
+    let pending = Rc::clone(pending);
+    let bridge = client.borrow().clone();
+    glib::spawn_future_local(async move {
+        let busy = crate::BusyGuard::new();
+        let result = gio::spawn_blocking(move || {
+            let png = match what {
+                Direct::Window => capture_window_png()?,
+                Direct::Monitor => capture_focused_monitor_png()?,
+            };
+            store_screenshot(&bridge, &png, true, Keep { studio: true })
         })
         .await
         .map_err(|_| anyhow!("screenshot worker stopped"))
@@ -1905,7 +2182,7 @@ fn report_error(app: &Application, mode: Mode, error: &anyhow::Error) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1921,17 +2198,250 @@ mod tests {
         let first = save_picture_in(&dir, png, "20270101_000000", 0o022)?;
         assert_eq!(
             first.file_name(),
-            Some("Reaper_20270101_000000.png".as_ref())
+            Some("Screenshot_20270101_000000.png".as_ref())
         );
         assert_eq!(mode(&first)?, 0o644);
         let second = save_picture_in(&dir, png, "20270101_000000", 0o027)?;
         assert_eq!(
             second.file_name(),
-            Some("Reaper_20270101_000000-2.png".as_ref())
+            Some("Screenshot_20270101_000000-2.png".as_ref())
         );
         assert_eq!(mode(&second)?, 0o640);
         assert_eq!(fs::read(&second)?, png);
         fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    fn a_png(width: u32, height: u32) -> Result<Vec<u8>> {
+        let surface =
+            cairo::ImageSurface::create(cairo::Format::ARgb32, width as i32, height as i32)?;
+        let mut png = Vec::new();
+        surface.write_to_png(&mut png)?;
+        Ok(png)
+    }
+
+    pub(crate) fn shot_folders(root: &Path) -> ShotFolders {
+        ShotFolders {
+            media: root.join("data/media"),
+            pictures: root.join("Pictures/Screenshots"),
+            projects: root.join("data/projects"),
+            umask: 0o022,
+        }
+    }
+
+    #[test]
+    fn a_screenshot_is_stored_once_and_linked_into_the_studio() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = crate::provenance::tests::TempDir::new("store-once")?;
+        let folders = shot_folders(&root.0);
+        let png = a_png(40, 30)?;
+        let now = glib::DateTime::from_local(2027, 1, 2, 3, 4, 5.0)?;
+        let source = store_in(&folders, &png, &now, Keep { studio: true })?;
+        let picture = source.picture.clone().context("picture")?;
+        let media = source.media.clone().context("media")?;
+        assert_eq!(
+            picture.file_name(),
+            Some("Screenshot_20270102_030405.png".as_ref())
+        );
+        assert_eq!(picture.parent(), Some(folders.pictures.as_path()));
+        assert_eq!(fs::metadata(&picture)?.permissions().mode() & 0o777, 0o644);
+        assert_eq!(
+            fs::metadata(&picture)?.ino(),
+            fs::metadata(&media)?.ino(),
+            "the Studio's copy is a link, not a second file"
+        );
+        assert_eq!(fs::read(&media)?, png);
+        let id = source.project_id.clone().context("project")?;
+        let project = reaper_core::project::load_project(&folders.projects, &id)?;
+        let reaper_core::project::ReaperProject::Screenshot(project) = project else {
+            bail!("not a screenshot project");
+        };
+        assert_eq!(Path::new(&project.image_path), media);
+        assert_eq!((project.width, project.height), (40, 30));
+        assert_eq!(
+            provenance::read_links(&media).and_then(|l| l.picture),
+            Some(picture.clone())
+        );
+        let resolved = provenance::resolve(&picture, &folders.media, &folders.pictures);
+        assert_eq!(resolved.media, Some(media.clone()));
+        assert_eq!(resolved.project_id, Some(id));
+
+        let quick = store_in(&folders, &png, &now, Keep { studio: false })?;
+        assert_eq!(
+            quick.picture.as_deref().and_then(Path::file_name),
+            Some("Screenshot_20270102_030405-2.png".as_ref())
+        );
+        assert!(quick.media.is_none() && quick.project_id.is_none());
+        assert_eq!(
+            fs::read_dir(&folders.media)?
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".png"))
+                .count(),
+            1,
+            "a quick shot goes to Pictures only"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_media_folder_on_another_disk_gets_a_private_copy() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = crate::provenance::tests::TempDir::new("store-copy")?;
+        let png = a_png(8, 8)?;
+        let picture = root.0.join("Screenshot_x.png");
+        fs::write(&picture, &png)?;
+        let media = root.0.join("missing-dir/shot-1.png");
+        assert!(link_into_media(&picture, &media, &png).is_err());
+        fs::create_dir_all(root.0.join("media"))?;
+        let media = root.0.join("media/shot-1.png");
+        fs::write(&media, b"taken")?;
+        assert!(
+            link_into_media(&picture, &media, &png).is_err(),
+            "an existing media name is never replaced"
+        );
+        let other = root.0.join("media/shot-2.png");
+        let copy = write_new_png(&other, &png);
+        assert!(copy.is_ok());
+        assert_eq!(fs::metadata(&other)?.permissions().mode() & 0o777, 0o600);
+        Ok(())
+    }
+
+    #[test]
+    fn window_corners_use_hyprlands_defaults_ranges_and_the_output_scale() {
+        let r = Rounding::logical(Some(18.0), Some(4.0));
+        assert_eq!(
+            r,
+            Rounding {
+                px: 18.0,
+                power: 4.0
+            }
+        );
+        assert_eq!(
+            r.scaled(1.5),
+            Rounding {
+                px: 27.0,
+                power: 4.0
+            },
+            "logical px become captured px"
+        );
+        assert_eq!(
+            Rounding::logical(Some(96.0), None),
+            Rounding {
+                px: 96.0,
+                power: 2.0
+            },
+            "a large window-rule radius is kept; the outline clamps it to the crop"
+        );
+        assert_eq!(Rounding::logical(None, None), Rounding::NONE);
+        assert_eq!(Rounding::logical(Some(-3.0), Some(0.2)).px, 0.0);
+        assert_eq!(Rounding::logical(Some(4.0), Some(0.2)).power, 1.0);
+        assert_eq!(Rounding::logical(Some(4.0), Some(40.0)).power, 10.0);
+        assert_eq!(
+            Rounding::logical(Some(f64::NAN), Some(f64::NAN)),
+            Rounding::NONE
+        );
+        assert_eq!(parse_address("0x55d4c2a3b120"), Some(0x55d4_c2a3_b120));
+        assert_eq!(parse_address("55d4"), None);
+        assert_eq!(parse_address("0xzz"), None);
+    }
+
+    #[test]
+    fn a_squircle_corner_is_clear_outside_hyprlands_curve() -> Result<()> {
+        let pixbuf = Pixbuf::new(Colorspace::Rgb, false, 8, 64, 64).context("pixbuf")?;
+        pixbuf.fill(0xffff_ffff);
+        let corner = |power: f64, at: (usize, usize)| -> Result<u8> {
+            let png = encode_crop_png(
+                &pixbuf,
+                [0, 0, 64, 64],
+                Rounding { px: 20.0, power },
+                [true; 4],
+            )?;
+            let mut surface = cairo::ImageSurface::create_from_png(&mut std::io::Cursor::new(png))?;
+            let stride = surface.stride() as usize;
+            let data = surface.data()?;
+            Ok(data[at.1 * stride + at.0 * 4 + 3])
+        };
+        assert_eq!(corner(2.0, (0, 0))?, 0, "the very corner is cut");
+        assert_eq!(corner(4.0, (0, 0))?, 0);
+        assert_eq!(corner(2.0, (32, 32))?, 255, "the middle is untouched");
+        let circle = corner(2.0, (4, 4))?;
+        let squircle = corner(4.0, (4, 4))?;
+        assert!(
+            squircle > circle,
+            "a squircle (power 4) keeps more of the corner than a circle: {squircle} vs {circle}"
+        );
+        Ok(())
+    }
+
+    fn monitor(id: i64, x: i32, y: i32, w: i32, h: i32, scale: f64) -> crate::hypr::MonitorInfo {
+        crate::hypr::MonitorInfo {
+            id,
+            name: format!("OUT-{id}"),
+            focused: false,
+            x,
+            y,
+            width: w,
+            height: h,
+            scale,
+            transform: 0,
+            reserved: [0; 4],
+        }
+    }
+
+    fn client(
+        at: [i32; 2],
+        size: [i32; 2],
+        monitor: i64,
+        fullscreen: i32,
+    ) -> crate::hypr::WindowInfo {
+        crate::hypr::WindowInfo {
+            address: "0x1f".into(),
+            at,
+            size,
+            fullscreen,
+            monitor,
+        }
+    }
+
+    #[test]
+    fn a_window_shot_crops_its_own_monitor_at_its_scale() -> Result<()> {
+        let laptop = monitor(0, 0, 0, 2880, 1800, 1.5);
+        let desk = monitor(1, 1920, 0, 2560, 1440, 1.0);
+        let monitors = [laptop.clone(), desk.clone()];
+        let win = client([2000, 100], [800, 600], 1, 0);
+        assert_eq!(window_monitor(&monitors, &win).map(|m| m.id), Some(1));
+        let stray = client([100, 100], [200, 200], 7, 0);
+        assert_eq!(
+            window_monitor(&monitors, &stray).map(|m| m.id),
+            Some(0),
+            "an unknown monitor id falls back to the one under the window's centre"
+        );
+        let (crop, corners, scale) = window_crop(&desk, &win, (2560, 1440)).context("crop")?;
+        assert_eq!(crop, [80, 100, 800, 600]);
+        assert_eq!(corners, [true; 4]);
+        assert_eq!(scale, 1.0);
+
+        let on_laptop = client([10, 20], [400, 300], 0, 0);
+        let (crop, _, scale) = window_crop(&laptop, &on_laptop, (2880, 1800)).context("crop")?;
+        assert_eq!(crop, [15, 30, 600, 450], "logical px times 1.5");
+        assert_eq!(scale, 1.5);
+
+        let full = client([1920, 0], [2560, 1440], 1, 1);
+        let (_, corners, _) = window_crop(&desk, &full, (2560, 1440)).context("crop")?;
+        assert_eq!(
+            corners, [false; 4],
+            "a fullscreen window has no rounded corners"
+        );
+
+        let hanging = client([4300, 1000], [400, 600], 1, 0);
+        let (crop, corners, _) = window_crop(&desk, &hanging, (2560, 1440)).context("crop")?;
+        assert_eq!(crop, [2380, 1000, 180, 440]);
+        assert_eq!(
+            corners,
+            [true, false, false, false],
+            "only the corner the monitor edge didn't cut is rounded"
+        );
+        assert!(window_crop(&desk, &client([9000, 0], [10, 10], 1, 0), (2560, 1440)).is_none());
         Ok(())
     }
 
@@ -1992,6 +2502,7 @@ mod tests {
             full: Rect::between(a, b),
             fullscreen: false,
             title: title.into(),
+            address: None,
         };
         let windows = [
             window((30.0, 30.0), (150.0, 100.0), "front"),
@@ -2069,6 +2580,7 @@ mod tests {
             full,
             fullscreen: false,
             title: "clipped".into(),
+            address: Some(0xabc),
         };
         let corners = win.rounded_corners(win.rect);
         assert_eq!(

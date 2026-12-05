@@ -5,6 +5,7 @@ mod glass;
 mod hypr;
 mod icons;
 mod mark_spec;
+mod ocr;
 mod park;
 mod pill_drag;
 mod pins_tray;
@@ -245,6 +246,35 @@ enum PollTick {
     Idle,
 }
 
+/// Wakes the overlay's poll timer once it exists; set when the timer is built.
+type WakeSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+
+/// How often the overlay looks at the bridge and the pill while it is awake.
+const POLL_EVERY: Duration = Duration::from_millis(500);
+/// A shot that takes this long says "Saving…", but only once its pixels are read.
+const SAVING_DELAY: Duration = Duration::from_millis(300);
+const SAVING_CHECK: Duration = Duration::from_millis(100);
+/// An idle overlay stays awake this long after a command, for the replies it may bring.
+const POLL_GRACE: Duration = Duration::from_secs(3);
+/// When an asleep overlay looks again whether it may exit, at the soonest.
+const IDLE_RECHECK: Duration = Duration::from_secs(5);
+
+/// Nothing records, the pill is hidden and no command came in lately: the overlay stops its
+/// timer and is woken by a command, the pill showing or a recording starting.
+fn should_sleep(pill_visible: bool, parked: bool, starting: bool, since_command: Duration) -> bool {
+    !pill_visible && !parked && !starting && since_command >= POLL_GRACE
+}
+
+/// How long an asleep overlay waits before it checks its idle exit again; `None` when it
+/// never exits on its own.
+fn idle_recheck(idle_exit_secs: u64, since_command: Duration) -> Option<Duration> {
+    (idle_exit_secs > 0).then(|| {
+        Duration::from_secs(idle_exit_secs)
+            .saturating_sub(since_command)
+            .max(IDLE_RECHECK)
+    })
+}
+
 fn poll_tick(recording: bool, lost: bool, tick: u32) -> PollTick {
     if recording || (lost && tick.is_multiple_of(LOST_POLL_EVERY)) {
         PollTick::Ask
@@ -422,6 +452,15 @@ fn pointer_hypr_monitor(monitors: &[hypr::MonitorInfo]) -> Option<&hypr::Monitor
 }
 
 fn kuwai_hosts_recording() -> bool {
+    kuwai_host(true)
+}
+
+/// kuwai is running and hosts Reaper (`host-ui`), so its clipboard island shows every copy.
+pub(crate) fn kuwai_hosts() -> bool {
+    kuwai_host(false)
+}
+
+fn kuwai_host(with_controls: bool) -> bool {
     let Ok(host) = fs::read_to_string(runtime_dir().join("host-ui")) else {
         return false;
     };
@@ -436,7 +475,16 @@ fn kuwai_hosts_recording() -> bool {
     let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
         return false;
     };
-    host_controls_available(lines, &stat)
+    if with_controls {
+        host_controls_available(lines, &stat)
+    } else {
+        host_alive(lines, &stat)
+    }
+}
+
+/// The host process is alive and is the one that wrote the file (same start time).
+fn host_alive<'a>(lines: impl Iterator<Item = &'a str>, stat: &str) -> bool {
+    host_controls_available(lines.filter(|line| !line.starts_with("controls")), stat)
 }
 
 fn host_controls_available<'a>(mut lines: impl Iterator<Item = &'a str>, stat: &str) -> bool {
@@ -1156,6 +1204,34 @@ fn spawn_reaped(mut cmd: Command) {
     }
 }
 
+/// Opens `path` in the person's default app, in its own systemd scope so it outlives the
+/// overlay (`xdg-open` directly when there is no user manager).
+pub(crate) fn open_in_default_app(path: &Path) {
+    let mut scoped = Command::new("systemd-run");
+    scoped
+        .args([
+            "--user",
+            "--scope",
+            "--collect",
+            "--quiet",
+            "--",
+            "xdg-open",
+        ])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Ok(mut child) = scoped.spawn() {
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+        return;
+    }
+    let mut direct = Command::new("xdg-open");
+    direct.arg(path);
+    spawn_reaped(direct);
+}
+
 fn show_recording_problem(app: &Application, action: &str, reason: &str) {
     eprintln!("reaper-overlay: couldn't {action}: {reason}");
     let reason = reason.to_ascii_lowercase();
@@ -1205,7 +1281,13 @@ fn show_corner_screenshot_toast(
         ui.tray.refresh();
     }
     notify_captures_changed();
-    let fast = ui().is_some_and(|u| u.prefs.borrow().fast_paste);
+    let (fast, kuwai_skips) = ui().map_or((false, true), |u| {
+        let prefs = u.prefs.borrow();
+        (prefs.fast_paste, prefs.kuwai_skips_thumbnail)
+    });
+    if (kuwai_skips && kuwai_hosts()) || hypr::session_locked() {
+        return;
+    }
     if fast || gdk::Display::default().is_none() || !gtk4_layer_shell::is_supported() {
         show_shot_status(app, status);
         return;
@@ -1233,10 +1315,6 @@ fn reaper_program() -> PathBuf {
         }
     }
     PathBuf::from("reaper-studio")
-}
-
-pub(crate) fn reaper_command() -> Command {
-    Command::new(reaper_program())
 }
 
 pub(crate) fn open_studio_window() {
@@ -1296,6 +1374,16 @@ impl ShotRequest {
         }
     }
 
+    /// Needs a selector, a focused window or an editor, so it never starts while the
+    /// session is locked. Whole-monitor and every-monitor shots still work there.
+    fn interactive(self) -> bool {
+        match self {
+            Self::Freeze(_) => true,
+            Self::Direct(source) => source == "window",
+            Self::All => false,
+        }
+    }
+
     fn command(self) -> &'static str {
         match self {
             Self::Freeze(freeze_shot::Mode::Screenshot) => "freeze-shot",
@@ -1319,54 +1407,12 @@ impl ShotRequest {
             Self::Freeze(mode) => freeze_shot::open(app, client, pending, mode),
             Self::All => freeze_shot::open_all(app, client, pending),
             Self::Direct(source) => {
-                if pending.replace(true) {
-                    return;
-                }
-                let app = app.clone();
-                let client = Rc::clone(client);
-                let pending = Rc::clone(pending);
-                let mut bridge = client.borrow().clone();
-                glib::spawn_future_local(async move {
-                    let shot = gio::spawn_blocking(move || {
-                        let display = (source == "screen")
-                            .then(|| {
-                                pointer_hypr_monitor(&hypr::monitors())
-                                    .map(|monitor| monitor.name.clone())
-                            })
-                            .flatten();
-                        bridge.refresh_token();
-                        bridge.take_screenshot(source, display.as_deref(), None)
-                    })
-                    .await;
-                    pending.set(false);
-                    match shot {
-                        Ok(Ok(shot)) => {
-                            if let Some(path) =
-                                shot.get("image_path").and_then(|value| value.as_str())
-                            {
-                                sfx::play(Sound::Shutter);
-                                let source = provenance::resolve(
-                                    Path::new(path),
-                                    &pins_tray::media_dir(),
-                                    &pins_tray::pictures_dir(),
-                                );
-                                show_corner_screenshot_toast(
-                                    &app,
-                                    &client,
-                                    source,
-                                    "Screenshot saved",
-                                );
-                            } else {
-                                show_shot_status(&app, "Couldn't open screenshot preview");
-                            }
-                        }
-                        Ok(Err(error)) => {
-                            eprintln!("reaper-overlay: capture error: {error}");
-                            show_shot_status(&app, "Couldn't take screenshot");
-                        }
-                        Err(_) => show_shot_status(&app, "Couldn't take screenshot"),
-                    }
-                });
+                let what = if source == "window" {
+                    freeze_shot::Direct::Window
+                } else {
+                    freeze_shot::Direct::Monitor
+                };
+                freeze_shot::open_direct(app, client, pending, what);
             }
         }
     }
@@ -3413,6 +3459,9 @@ fn build_ui(
         let hide_surfaces = Rc::clone(&hide_transient_surfaces);
         let prepare = Rc::clone(&prepare_executable);
         Rc::new(move |shot: ShotRequest| {
+            if shot.interactive() && hypr::session_locked() {
+                return;
+            }
             if !prepare(Some(IpcCommand::Shot(shot, 0))) {
                 return;
             }
@@ -3455,15 +3504,21 @@ fn build_ui(
                 shot.start(&app, &cli, &pending);
                 let capture_pending = Rc::clone(&pending);
                 let capture_app = app.clone();
-                glib::timeout_add_local_once(Duration::from_millis(300), move || {
-                    if capture_pending.get()
-                        && !capture_app.windows().iter().any(|window| {
-                            window.has_css_class("reaper-freeze-window")
-                                || window.has_css_class("reaper-scroll-window")
-                        })
-                    {
-                        show_shot_status(&capture_app, "Capturing…");
+                let asked = Instant::now();
+                glib::timeout_add_local(SAVING_CHECK, move || {
+                    if !capture_pending.get() {
+                        return glib::ControlFlow::Break;
                     }
+                    if asked.elapsed() < SAVING_DELAY || freeze_shot::grabbing() {
+                        return glib::ControlFlow::Continue;
+                    }
+                    if !capture_app.windows().iter().any(|window| {
+                        window.has_css_class("reaper-freeze-window")
+                            || window.has_css_class("reaper-scroll-window")
+                    }) {
+                        show_shot_status(&capture_app, "Saving…");
+                    }
+                    glib::ControlFlow::Break
                 });
                 restore_pins_after_shot(&pending, hidden.pins);
                 if restore_pill {
@@ -4023,7 +4078,18 @@ fn build_ui(
     let bridge_hidden_pins: Rc<RefCell<Vec<glib::WeakRef<gtk4::Window>>>> =
         Rc::new(RefCell::new(Vec::new()));
     let bridge_hidden_pill: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+    let poll_wake: WakeSlot = Rc::new(RefCell::new(None));
+    let wake_poll = {
+        let slot = Rc::clone(&poll_wake);
+        move || {
+            let wake = slot.borrow().clone();
+            if let Some(wake) = wake {
+                wake();
+            }
+        }
+    };
     let run_command: Rc<dyn Fn(IpcCommand) -> Duration> = {
+        let wake_poll = wake_poll.clone();
         let win = window.clone();
         let pos = Rc::clone(&pos);
         let state = Rc::clone(&state);
@@ -4045,6 +4111,7 @@ fn build_ui(
         let path = pos_path.clone();
         let prefs = Rc::clone(&prefs);
         Rc::new(move |command: IpcCommand| {
+            wake_poll();
             state.borrow_mut().last_visible_at = Instant::now();
             let capture_hides_pill = bridge_pill.get()
                 || parked.borrow().as_ref().is_some_and(|saved| saved.hidden)
@@ -4073,7 +4140,10 @@ fn build_ui(
                     }
                 }
                 IpcCommand::Shot(shot, secs) => {
-                    if cancel_countdown() || recording_overlay_monitor().is_none() {
+                    if cancel_countdown()
+                        || recording_overlay_monitor().is_none()
+                        || (shot.interactive() && hypr::session_locked())
+                    {
                         return Duration::ZERO;
                     }
                     let start = Rc::clone(&start_shot);
@@ -4226,7 +4296,10 @@ fn build_ui(
         let last_viewport = RefCell::new(None::<(glib::GString, PillViewport)>);
         let last_notice = Rc::new(RefCell::new(None));
         let prepare = Rc::clone(&prepare_executable);
-        glib::timeout_add_local(Duration::from_millis(500), move || {
+        let source: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+        let source_c = Rc::clone(&source);
+        let sleep_slot = Rc::clone(&poll_wake);
+        let body: Rc<dyn Fn() -> glib::ControlFlow> = Rc::new(move || {
             let (is_rec, lost, stop, last_vis) = {
                 let s = st_c.borrow();
                 (
@@ -4349,35 +4422,96 @@ fn build_ui(
                 && !busy()
                 && app_c.windows().iter().all(|win| !win.is_visible())
             {
+                source_c.borrow_mut().take();
                 app_c.quit();
+                return glib::ControlFlow::Break;
+            } else if plan == PollTick::Idle
+                && should_sleep(
+                    win_c.is_visible(),
+                    parked_c.borrow().is_some(),
+                    st_c.borrow().starting,
+                    last_vis.elapsed(),
+                )
+            {
+                source_c.borrow_mut().take();
+                if let Some(wait) = idle_recheck(idle_exit_secs, last_vis.elapsed()) {
+                    let slot = Rc::clone(&sleep_slot);
+                    glib::timeout_add_local_once(wait, move || {
+                        let wake = slot.borrow().clone();
+                        if let Some(wake) = wake {
+                            wake();
+                        }
+                    });
+                }
                 return glib::ControlFlow::Break;
             }
             glib::ControlFlow::Continue
         });
+        let wake: Rc<dyn Fn()> = Rc::new(move || {
+            if source.borrow().is_some() {
+                return;
+            }
+            let body = Rc::clone(&body);
+            *source.borrow_mut() = Some(glib::timeout_add_local(POLL_EVERY, move || body()));
+        });
+        *poll_wake.borrow_mut() = Some(Rc::clone(&wake));
+        wake();
     }
-
     {
-        let mut cli = client.borrow_mut();
-        cli.refresh_token();
-        if let Ok(st) = cli.status() {
-            let mut s = state.borrow_mut();
-            s.sync_recording_status(st);
+        let wake = wake_poll.clone();
+        window.connect_visible_notify(move |win| {
+            if win.is_visible() {
+                wake();
+            }
+        });
+        let runtime = gio::File::for_path(runtime_dir());
+        if let Ok(monitor) =
+            runtime.monitor_directory(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE)
+        {
+            let wake = wake_poll.clone();
+            monitor.connect_changed(move |_, file, _, _| {
+                if file
+                    .basename()
+                    .is_some_and(|name| name == Path::new("recording.active"))
+                {
+                    wake();
+                }
+            });
+            app.connect_shutdown(move |_| {
+                monitor.cancel();
+            });
         }
     }
+
     refresh_ui();
     notify_captures_changed();
-
+    let recording_file = || runtime_dir().join("recording.active").is_file();
+    let ran_command = initial.is_some();
     if let Some(command) = initial {
         run_command(command);
-        if !state.borrow().recording {
-            return;
-        }
     }
-    if !runtime_dir().join("recording.active").is_file()
-        && (start_visible || state.borrow().recording)
-    {
+    if !ran_command && start_visible && !recording_file() {
         window.present();
     }
+    let mut bridge = client.borrow().clone();
+    let state = Rc::clone(&state);
+    let window = window.clone();
+    glib::spawn_future_local(async move {
+        let status = gio::spawn_blocking(move || {
+            bridge.refresh_token();
+            bridge.status()
+        })
+        .await;
+        let Ok(Ok(status)) = status else {
+            return;
+        };
+        let recording = status.recording;
+        state.borrow_mut().sync_recording_status(status);
+        refresh_ui();
+        if recording && !window.is_visible() && !recording_file() {
+            window.present();
+        }
+    });
 }
 
 fn main() {
@@ -4559,6 +4693,68 @@ mod tests {
         assert!(bands
             .iter()
             .any(|&(x, y, w, h)| x <= 230 && x + w >= 231 && y <= 22 && y + h >= 23));
+    }
+
+    #[test]
+    fn an_idle_hidden_overlay_sleeps_until_its_exit_is_due() {
+        let long = Duration::from_secs(10);
+        assert!(should_sleep(false, false, false, long));
+        assert!(
+            !should_sleep(true, false, false, long),
+            "a visible pill tracks its monitor"
+        );
+        assert!(
+            !should_sleep(false, true, false, long),
+            "a parked pill waits for the stop"
+        );
+        assert!(
+            !should_sleep(false, false, true, long),
+            "a recording is starting"
+        );
+        assert!(
+            !should_sleep(false, false, false, Duration::from_secs(1)),
+            "stays awake right after a command"
+        );
+        assert_eq!(
+            idle_recheck(120, Duration::from_secs(3)),
+            Some(Duration::from_secs(117)),
+            "one wakeup at the exit deadline instead of 234 polls"
+        );
+        assert_eq!(
+            idle_recheck(120, Duration::from_secs(300)),
+            Some(IDLE_RECHECK)
+        );
+        assert_eq!(
+            idle_recheck(0, Duration::from_secs(3)),
+            None,
+            "never exits: no timer at all"
+        );
+    }
+
+    #[test]
+    fn only_monitor_and_all_shots_run_while_locked() {
+        use freeze_shot::Mode;
+        for mode in [
+            Mode::Screenshot,
+            Mode::Ocr,
+            Mode::Annotate,
+            Mode::Quick,
+            Mode::Scroll,
+        ] {
+            assert!(ShotRequest::Freeze(mode).interactive());
+        }
+        assert!(ShotRequest::Direct("window").interactive());
+        assert!(!ShotRequest::Direct("screen").interactive());
+        assert!(!ShotRequest::All.interactive());
+    }
+
+    #[test]
+    fn kuwai_hosts_only_while_the_process_that_wrote_host_ui_lives() {
+        let stat = "123 (quickshell) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 129215081 20";
+        assert!(host_alive("started 129215081\ncontrols 0".lines(), stat));
+        assert!(!host_alive("started 1".lines(), stat), "a reused pid");
+        let zombie = "123 (quickshell) Z 1 2 3";
+        assert!(!host_alive("".lines(), zombie));
     }
 
     #[test]
@@ -4867,6 +5063,20 @@ mod tests {
             "a delay never applies to a non-capture"
         );
         assert_eq!(args_command(&args(&["x", "--shot-delay", "soon"])), None);
+        assert_eq!(
+            args_command(&args(&["x", "--window-shot", "--shot-delay", "5"])),
+            Some(IpcCommand::Shot(ShotRequest::Direct("window"), 5)),
+            "reaper shot delay 5 window"
+        );
+        assert_eq!(
+            args_command(&args(&["x", "--monitor-shot", "--shot-delay", "3"])),
+            Some(IpcCommand::Shot(ShotRequest::Direct("screen"), 3))
+        );
+        assert_eq!(
+            IpcCommand::parse("delay 4 window-shot"),
+            Some(IpcCommand::Shot(ShotRequest::Direct("window"), 4)),
+            "the line a running overlay gets"
+        );
         assert_eq!(args_command(&args(&["x"])), None);
     }
 }

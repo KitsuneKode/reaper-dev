@@ -17,8 +17,15 @@ same table for Rust, and `tests/markSpec.test.ts` keeps the two equal.
   `editable_annotations`, so a mark made in either one opens in the other.
 - **Tools, in toolbar and shortcut order.** Select V, Arrow A, Rectangle R,
   Ellipse O, Pen P, Highlight H, Spotlight L, Redact B, Text T, Step N.
-  Quick Annotate adds Crop C. Redact styles are Pixelate (the default), Blur
+  Quick Annotate adds Line D, Marker M, Image I and Crop C (see "Quick
+  Annotate only" below). Redact styles are Pixelate (the default), Blur
   and Solid.
+- **Freehand strokes are smoothed before they are kept.** Quick Annotate
+  draws with a lazy brush (the ink trails the pointer by 2.5 screen px), then
+  on release averages the interior points (weights 1 2 3 2 1, ends fixed) and
+  keeps the fewest points within 0.5 screen px of that path, at most 400. The
+  studio and Cairo draw the same stored points, so a stroke looks the same in
+  both.
 - **Swatches.** Amber, Red, Green, Iris, Black and White, from
   `MARK_SPEC.colors`. Quick Annotate's keys 1–6 pick them in that order.
 - **Unit.** `u = max(max(width, height) / 1440, 0.75)` of the source picture.
@@ -59,6 +66,33 @@ same table for Rust, and `tests/markSpec.test.ts` keeps the two equal.
   pixel survives at a corner (`redactionShape`, `redaction_shape`). While a
   redaction is drawn, Quick Annotate paints the real effect from cached cells,
   with a dashed outline on top.
+
+## Quick Annotate only
+
+- **Line (D)** is saved as a `pen` with exactly two points, which the studio
+  already draws as a straight stroke with the pen's width and shadow. Quick
+  Annotate loads any two-point pen back as a line, with a handle at each end.
+  Shift snaps it to 45°, like the arrow.
+- **Marker (M)** is a wide translucent freehand stroke: width 12, 18 or 26
+  units for the three sizes, the swatch colour at the highlight's alpha
+  (`MARK_SPEC.highlight.alpha`), painted as one layer so crossings don't
+  darken. **Image (I, or Ctrl+V)** places a picture, at most half the view and
+  never scaled up, its pixels capped at the screenshot's longer side; corner
+  handles keep its shape unless Shift is held.
+- The studio has no `marker` or `image` kind yet. So a save **burns both into
+  the base image** (`image_path`), above the redactions and below every
+  editable mark, and leaves them out of `annotations`. They don't set
+  `baked_redactions`. Inside one Quick Annotate session they stay movable,
+  resizable and undoable; reopened later, they are part of the picture. The
+  studio needs both kinds (and the fixture keys for their look) before they
+  can stay editable.
+- **Crop shapes:** Free, 1:1, 4:3, 3:2, 16:9 and 9:16 (Shift+C cycles). A
+  fixed shape frames the largest box of that shape at once; a drag keeps the
+  shape and stays inside the view.
+- **Magnifier:** a loupe beside the pointer at 4× the view's zoom (pixel grid
+  from 8 screen px per pixel) while drawing, cropping or resizing; Z keeps it
+  on while hovering.
+- **?** shows every key.
 
 ## How the two are kept equal
 
@@ -114,10 +148,17 @@ editor with every other mark editable. Its Marks section then says:
 moved or removed." There is no undo for them, because they are not marks any
 more. Redactions added later in the studio stay editable marks, as usual.
 
+With `annotate_keeps_raw` (the default), the shot is saved to Pictures,
+copied, and made a Studio project before Quick Annotate opens, so closing
+the editor with Esc still leaves a screenshot. Enter copies the edit.
+Ctrl+S renders the edit over the Pictures file: the Studio's base stays the
+raw shot, because the two files were one hard link until then. Ctrl+Shift+S
+leaves the raw shot alone and saves the edit as a new screenshot and project.
+
 ## Measuring Quick Annotate (sandbox only)
 
 Use `~/Projects/rice/bin/kuwai-sandbox-session`: a headless Hyprland with two
-monitors at scale 1.333 and 1.0. Never the owner's desktop. In the sandbox:
+monitors at scale 1.25 and 1.0 (`--monitors dual`). Never the owner's desktop. In the sandbox:
 
 - **hotkey → frozen selector**: from the bind's `exec` to the first committed
   frame of the selector surface (`WAYLAND_DEBUG=1` timestamps of its first
@@ -127,6 +168,20 @@ monitors at scale 1.333 and 1.0. Never the owner's desktop. In the sandbox:
 - **pointer → photon while drawing**: synthetic pointer motion *inside the
   sandbox's own seat*, timestamping each motion event against the next frame
   callback. Report p50/p95 at 60 Hz and at 144 Hz.
+
+Measured 2026-12-05 (release build, two headless monitors at 1.25 and 1.0,
+Intel render node, `WAYLAND_DEBUG` against the `exec` time):
+
+| Path | First committed frame |
+| --- | --- |
+| freeze picker, cold (no overlay running) | 132, 137, 152 ms |
+| freeze picker, warm (overlay resident) | 83–94 ms (9 runs) |
+| monitor shot, cold, to its thumbnail | 293 ms |
+| window shot, warm, to its thumbnail | 317 ms |
+
+About 40 ms of the warm path is the forwarding `reaper-overlay` process
+loading GTK before it writes one line to `overlay.sock`; a client without
+GTK would bring a warm picker to roughly 45 ms.
 
 
 ## Changing a mark's look

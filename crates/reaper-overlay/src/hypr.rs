@@ -9,6 +9,29 @@ use std::process::Command;
 use std::time::Duration;
 
 const SOCKET_TIMEOUT: Duration = Duration::from_millis(400);
+/// How long the `hyprctl` fallback may take before it is stopped.
+const HYPRCTL_BUDGET: Duration = Duration::from_secs(2);
+
+/// `hyprctl <args>`'s output, or `None` when it fails or takes longer than its budget.
+fn hyprctl(args: &[&str]) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut child = Command::new("hyprctl")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = stdout.read_to_end(&mut out);
+        out
+    });
+    let status = crate::freeze_shot::wait_within(&mut child, HYPRCTL_BUDGET).ok()?;
+    let out = reader.join().ok()?;
+    status.success().then_some(out)
+}
 
 fn socket_path() -> Option<PathBuf> {
     let sig = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
@@ -32,11 +55,7 @@ pub fn json_bytes(command: &str) -> Option<Vec<u8>> {
     if let Some(out) = via_socket(&format!("j/{command}")) {
         return Some(out);
     }
-    let output = Command::new("hyprctl")
-        .args(["-j", command])
-        .output()
-        .ok()?;
-    output.status.success().then_some(output.stdout)
+    hyprctl(&["-j", command])
 }
 
 pub fn json<T: for<'de> Deserialize<'de>>(command: &str) -> Option<T> {
@@ -50,15 +69,56 @@ pub fn option_json(name: &str) -> Option<serde_json::Value> {
             return Some(value);
         }
     }
-    let output = Command::new("hyprctl")
-        .args(["getoption", name, "-j"])
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| serde_json::from_slice(&output.stdout).ok())
-        .flatten()
+    serde_json::from_slice(&hyprctl(&["getoption", name, "-j"])?).ok()
+}
+
+/// A window property as Hyprland applies it now (window rules included), from
+/// `hyprctl getprop address:<address> <prop> -j`.
+pub fn getprop(address: &str, prop: &str) -> Option<f64> {
+    if !is_address(address) || !prop.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    let target = format!("address:{address}");
+    let raw = via_socket(&format!("j/getprop {target} {prop}"))
+        .or_else(|| hyprctl(&["getprop", &target, prop, "-j"]))?;
+    prop_value(&raw, prop)
+}
+
+/// The number in a `getprop -j` reply (`{"rounding": 18}`), or a bare number from an older
+/// Hyprland.
+pub fn prop_value(raw: &[u8], prop: &str) -> Option<f64> {
+    match serde_json::from_slice::<serde_json::Value>(raw).ok()? {
+        serde_json::Value::Object(map) => map.get(prop)?.as_f64(),
+        serde_json::Value::Number(n) => n.as_f64(),
+        _ => None,
+    }
+}
+
+/// Whether the session is locked: kuwai's lock flag for this Hyprland instance, or
+/// Hyprland's own session-lock state.
+pub fn session_locked() -> bool {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").unwrap_or_default();
+    if runtime
+        .as_deref()
+        .is_some_and(|dir| kuwai_lock_flag(dir, &sig).exists())
+    {
+        return true;
+    }
+    via_socket("j/locked")
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get("locked")?.as_bool())
+        .unwrap_or(false)
+}
+
+/// The file kuwai keeps while its lock screen is up (kuwai-shot reads the same one).
+pub fn kuwai_lock_flag(runtime: &std::path::Path, signature: &str) -> PathBuf {
+    let sig = if signature.is_empty() {
+        "session"
+    } else {
+        signature
+    };
+    runtime.join("kuwai").join(format!("locked-{sig}"))
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
@@ -144,6 +204,10 @@ pub struct WindowInfo {
     pub address: String,
     pub at: [i32; 2],
     pub size: [i32; 2],
+    #[serde(default)]
+    pub fullscreen: i32,
+    #[serde(default)]
+    pub monitor: i64,
 }
 
 impl WindowInfo {
@@ -250,10 +314,7 @@ pub fn dispatch(arg: &str) -> bool {
     if let Some(reply) = via_socket(&format!("dispatch {arg}")) {
         return is_ok(&reply);
     }
-    Command::new("hyprctl")
-        .args(["dispatch", arg])
-        .output()
-        .is_ok_and(|o| o.status.success() && is_ok(&o.stdout))
+    hyprctl(&["dispatch", arg]).is_some_and(|out| is_ok(&out))
 }
 
 /// Whether the window at `address` floats in `clients`.
@@ -295,6 +356,33 @@ pub fn float_own_window(title: &str, size: (i32, i32)) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn getprop_replies_parse_in_both_shapes() {
+        assert_eq!(prop_value(br#"{"rounding": 18}"#, "rounding"), Some(18.0));
+        assert_eq!(
+            prop_value(br#"{"rounding_power": 4.000000}"#, "rounding_power"),
+            Some(4.0)
+        );
+        assert_eq!(prop_value(b"12", "rounding"), Some(12.0));
+        assert_eq!(prop_value(br#"{"other": 1}"#, "rounding"), None);
+        assert_eq!(prop_value(b"no such window", "rounding"), None);
+        assert_eq!(getprop("not an address", "rounding"), None);
+        assert_eq!(getprop("0x1", "rounding; rm"), None);
+    }
+
+    #[test]
+    fn the_lock_flag_is_kuwais() {
+        let runtime = std::path::Path::new("/run/user/1000");
+        assert_eq!(
+            kuwai_lock_flag(runtime, "abc_123"),
+            PathBuf::from("/run/user/1000/kuwai/locked-abc_123")
+        );
+        assert_eq!(
+            kuwai_lock_flag(runtime, ""),
+            PathBuf::from("/run/user/1000/kuwai/locked-session")
+        );
+    }
 
     #[test]
     fn a_tiled_annotate_window_is_found_floated_and_centred() {

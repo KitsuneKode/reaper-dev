@@ -31,7 +31,6 @@ use std::fs::{self, DirBuilder, File};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -65,46 +64,59 @@ pub const SWATCHES: [(&str, Rgba); 6] = [
 pub enum Tool {
     Select,
     Arrow,
+    Line,
     Rect,
     Ellipse,
     Pen,
+    Marker,
     Highlight,
     Spotlight,
     Redact,
     Text,
     Step,
+    Image,
     Crop,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 11] = [
+    pub const ALL: [Tool; 14] = [
         Tool::Select,
         Tool::Arrow,
+        Tool::Line,
         Tool::Rect,
         Tool::Ellipse,
         Tool::Pen,
+        Tool::Marker,
         Tool::Highlight,
         Tool::Spotlight,
         Tool::Redact,
         Tool::Text,
         Tool::Step,
+        Tool::Image,
         Tool::Crop,
     ];
 
     pub fn from_key(key: char) -> Option<Self> {
-        match key {
-            'v' => Some(Self::Select),
-            'a' => Some(Self::Arrow),
-            'r' => Some(Self::Rect),
-            'o' => Some(Self::Ellipse),
-            'p' => Some(Self::Pen),
-            'h' => Some(Self::Highlight),
-            'l' => Some(Self::Spotlight),
-            'b' => Some(Self::Redact),
-            't' => Some(Self::Text),
-            'n' => Some(Self::Step),
-            'c' => Some(Self::Crop),
-            _ => None,
+        Self::ALL.into_iter().find(|tool| tool.key() == key)
+    }
+
+    /// The single letter that picks the tool.
+    pub fn key(self) -> char {
+        match self {
+            Self::Select => 'v',
+            Self::Arrow => 'a',
+            Self::Line => 'd',
+            Self::Rect => 'r',
+            Self::Ellipse => 'o',
+            Self::Pen => 'p',
+            Self::Marker => 'm',
+            Self::Highlight => 'h',
+            Self::Spotlight => 'l',
+            Self::Redact => 'b',
+            Self::Text => 't',
+            Self::Step => 'n',
+            Self::Image => 'i',
+            Self::Crop => 'c',
         }
     }
 
@@ -112,15 +124,37 @@ impl Tool {
         match self {
             Self::Select => Icon::Pointer,
             Self::Arrow => Icon::Arrow,
+            Self::Line => Icon::Line,
             Self::Rect => Icon::Rect,
             Self::Ellipse => Icon::Ellipse,
             Self::Pen => Icon::Pen,
+            Self::Marker => Icon::Marker,
             Self::Highlight => Icon::Highlight,
             Self::Spotlight => Icon::Spotlight,
             Self::Redact => Icon::Blur,
             Self::Text => Icon::Text,
             Self::Step => Icon::Step,
+            Self::Image => Icon::Image,
             Self::Crop => Icon::Crop,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Select => "Select",
+            Self::Arrow => "Arrow",
+            Self::Line => "Line",
+            Self::Rect => "Rectangle",
+            Self::Ellipse => "Ellipse",
+            Self::Pen => "Pen",
+            Self::Marker => "Marker",
+            Self::Highlight => "Highlight",
+            Self::Spotlight => "Spotlight",
+            Self::Redact => "Redact",
+            Self::Text => "Text",
+            Self::Step => "Step",
+            Self::Image => "Image",
+            Self::Crop => "Crop",
         }
     }
 
@@ -128,14 +162,17 @@ impl Tool {
         match self {
             Self::Select => "Select  V",
             Self::Arrow => "Arrow  A",
+            Self::Line => "Line  D",
             Self::Rect => "Rectangle  R",
             Self::Ellipse => "Ellipse  O",
             Self::Pen => "Pen  P",
+            Self::Marker => "Marker  M",
             Self::Highlight => "Highlight  H",
             Self::Spotlight => "Spotlight  L",
             Self::Redact => "Redact  B",
             Self::Text => "Text  T",
             Self::Step => "Step  N",
+            Self::Image => "Image  I",
             Self::Crop => "Crop  C",
         }
     }
@@ -144,15 +181,38 @@ impl Tool {
         match self {
             Self::Select => "Click an item to move · Del to remove",
             Self::Arrow => "Drag to draw · Hold Shift to snap to 45°",
+            Self::Line => "Drag to draw · Hold Shift to snap to 45°",
             Self::Rect => "Drag to draw · Hold Shift for a square",
             Self::Ellipse => "Drag to draw · Hold Shift for a circle",
             Self::Pen => "Drag to draw freehand",
+            Self::Marker => "Drag to mark freehand, like a highlighter",
             Self::Highlight => "Drag across what matters",
             Self::Spotlight => "Drag around what matters · the rest dims",
             Self::Redact => "Drag over anything private · gone for good on export",
             Self::Text => "Click to add text · Double-click to edit",
             Self::Step => "Click to drop the next number",
-            Self::Crop => "Drag the frame, then Enter",
+            Self::Image => "Pick a picture to place · Ctrl+V pastes one",
+            Self::Crop => "Drag the frame, then Enter · Shift+C cycles the aspect",
+        }
+    }
+
+    /// What the status pill says when the tool is picked: its name, its key, what it does.
+    pub fn status(self) -> &'static str {
+        match self {
+            Self::Select => "Select · V   Click an item to move · Del to remove",
+            Self::Arrow => "Arrow · A   Drag to draw · Shift snaps to 45°",
+            Self::Line => "Line · D   Drag to draw · Shift snaps to 45°",
+            Self::Rect => "Rectangle · R   Drag to draw · Shift for a square",
+            Self::Ellipse => "Ellipse · O   Drag to draw · Shift for a circle",
+            Self::Pen => "Pen · P   Drag to draw freehand",
+            Self::Marker => "Marker · M   Drag to mark, like a highlighter",
+            Self::Highlight => "Highlight · H   Drag across what matters",
+            Self::Spotlight => "Spotlight · L   Drag around what matters",
+            Self::Redact => "Redact · B   Gone for good on export",
+            Self::Text => "Text · T   Click to add · Double-click to edit",
+            Self::Step => "Step · N   Click to drop the next number",
+            Self::Image => "Image · I   Pick a picture · Ctrl+V pastes one",
+            Self::Crop => "Crop · C   Drag, then Enter · Shift+C cycles the aspect",
         }
     }
 
@@ -161,6 +221,7 @@ impl Tool {
             Self::Select => "default",
             Self::Text => "text",
             Self::Step => "cell",
+            Self::Image => "default",
             _ => "crosshair",
         }
     }
@@ -448,7 +509,7 @@ impl Area {
 pub fn constrain(tool: Tool, a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     match tool {
-        Tool::Arrow => {
+        Tool::Arrow | Tool::Line => {
             let step = std::f64::consts::FRAC_PI_4;
             let angle = (dy.atan2(dx) / step).round() * step;
             let len = dx.hypot(dy);
@@ -521,6 +582,216 @@ fn ellipse_edge_distance(p: (f64, f64), a: Area) -> (f64, bool) {
     (dx.hypot(dy) * (1.0 - 1.0 / k).abs(), k <= 1.0)
 }
 
+/// A picture placed on the shot, shared between undo steps: equal only to itself.
+#[derive(Clone)]
+pub struct Inserted(pub Arc<Image>);
+
+impl PartialEq for Inserted {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for Inserted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Inserted({}×{})", self.0.width, self.0.height)
+    }
+}
+
+impl Inserted {
+    /// Width over height.
+    pub fn aspect(&self) -> f64 {
+        f64::from(self.0.width.max(1)) / f64::from(self.0.height.max(1))
+    }
+}
+
+/// The box from `fixed` toward `p` with width/height `ratio`, as large as the drag reaches
+/// along either axis and shrunk to stay inside `bounds` (when given) without losing the ratio.
+pub fn aspect_area(fixed: (f64, f64), p: (f64, f64), ratio: f64, bounds: Option<Area>) -> Area {
+    let ratio = ratio.max(1e-6);
+    let (dx, dy) = (p.0 - fixed.0, p.1 - fixed.1);
+    let (mut w, mut h) = (dx.abs(), dy.abs());
+    if w / ratio >= h {
+        h = w / ratio;
+    } else {
+        w = h * ratio;
+    }
+    if let Some(b) = bounds {
+        let room_x = if dx < 0.0 {
+            fixed.0 - b.x
+        } else {
+            b.x + b.w - fixed.0
+        };
+        let room_y = if dy < 0.0 {
+            fixed.1 - b.y
+        } else {
+            b.y + b.h - fixed.1
+        };
+        let k = 1.0_f64
+            .min(if w > 0.0 { room_x.max(0.0) / w } else { 1.0 })
+            .min(if h > 0.0 { room_y.max(0.0) / h } else { 1.0 });
+        w *= k;
+        h *= k;
+    }
+    Area::between(fixed, (fixed.0 + w.copysign(dx), fixed.1 + h.copysign(dy)))
+}
+
+/// The largest box of `ratio` centred inside `within`.
+pub fn centered_aspect(within: Area, ratio: f64) -> Area {
+    let ratio = ratio.max(1e-6);
+    let (w, h) = if within.w / within.h.max(1e-6) > ratio {
+        (within.h * ratio, within.h)
+    } else {
+        (within.w, within.w / ratio)
+    };
+    Area {
+        x: within.x + (within.w - w) * 0.5,
+        y: within.y + (within.h - h) * 0.5,
+        w,
+        h,
+    }
+}
+
+/// The crop frame's shape while Crop is the tool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CropAspect {
+    #[default]
+    Free,
+    Square,
+    FourThree,
+    ThreeTwo,
+    Wide,
+    Tall,
+}
+
+impl CropAspect {
+    pub const ALL: [Self; 6] = [
+        Self::Free,
+        Self::Square,
+        Self::FourThree,
+        Self::ThreeTwo,
+        Self::Wide,
+        Self::Tall,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Free => "Free",
+            Self::Square => "1:1",
+            Self::FourThree => "4:3",
+            Self::ThreeTwo => "3:2",
+            Self::Wide => "16:9",
+            Self::Tall => "9:16",
+        }
+    }
+
+    /// Width over height, or none for a free frame.
+    pub fn ratio(self) -> Option<f64> {
+        match self {
+            Self::Free => None,
+            Self::Square => Some(1.0),
+            Self::FourThree => Some(4.0 / 3.0),
+            Self::ThreeTwo => Some(3.0 / 2.0),
+            Self::Wide => Some(16.0 / 9.0),
+            Self::Tall => Some(9.0 / 16.0),
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|a| *a == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+}
+
+/// The marker's width, in units, for each size: a broad nib, three times a pen's.
+const MARKER_WIDTHS: [f64; 3] = [12.0, 18.0, 26.0];
+/// The most points a freehand stroke keeps after smoothing.
+pub const MAX_STROKE_POINTS: usize = 400;
+/// How far the drawing point trails the pointer, in screen pixels: a lazy brush that irons
+/// out hand tremor without lagging behind a deliberate stroke.
+const LAZY_RADIUS: f64 = 2.5;
+/// How far, in screen pixels, a kept stroke may stray from the drawn one.
+const STROKE_TOLERANCE: f64 = 0.5;
+
+fn marker_width(size: Size) -> f64 {
+    match size {
+        Size::Small => MARKER_WIDTHS[0],
+        Size::Medium => MARKER_WIDTHS[1],
+        Size::Large => MARKER_WIDTHS[2],
+    }
+}
+
+/// The lazy brush: the drawn point moves toward `raw` only once the pointer is more than
+/// `radius` away, and then by just the excess.
+pub fn lazy_follow(brush: (f64, f64), raw: (f64, f64), radius: f64) -> (f64, f64) {
+    let (dx, dy) = (raw.0 - brush.0, raw.1 - brush.1);
+    let d = dx.hypot(dy);
+    if d <= radius || d <= f64::EPSILON {
+        return brush;
+    }
+    let k = (d - radius) / d;
+    (brush.0 + dx * k, brush.1 + dy * k)
+}
+
+fn rdp(points: &[(f64, f64)], epsilon: f64, out: &mut Vec<(f64, f64)>) {
+    let (Some(&first), Some(&last)) = (points.first(), points.last()) else {
+        return;
+    };
+    let mut far = (0, 0.0);
+    for (i, p) in points.iter().enumerate().take(points.len() - 1).skip(1) {
+        let d = segment_distance(*p, first, last);
+        if d > far.1 {
+            far = (i, d);
+        }
+    }
+    if far.1 > epsilon {
+        rdp(&points[..=far.0], epsilon, out);
+        out.pop();
+        rdp(&points[far.0..], epsilon, out);
+    } else {
+        out.push(first);
+        out.push(last);
+    }
+}
+
+/// A freehand stroke as it is kept: a light weighted average over its interior points
+/// (endpoints stay put), then the fewest points within `epsilon` of that path, at most
+/// `MAX_STROKE_POINTS`. The studio and Cairo both draw these points, so both see the same
+/// smooth line.
+pub fn smooth_stroke(points: &[(f64, f64)], epsilon: f64) -> Vec<(f64, f64)> {
+    if points.len() < 3 {
+        return points.to_vec();
+    }
+    let n = points.len();
+    let weights = [1.0, 2.0, 3.0, 2.0, 1.0];
+    let averaged: Vec<(f64, f64)> = (0..n)
+        .map(|i| {
+            if i == 0 || i == n - 1 {
+                return points[i];
+            }
+            let (mut sx, mut sy, mut sw) = (0.0, 0.0, 0.0);
+            for (k, w) in weights.iter().enumerate() {
+                let j = i as isize + k as isize - 2;
+                if let Some(p) = usize::try_from(j).ok().and_then(|j| points.get(j)) {
+                    sx += p.0 * w;
+                    sy += p.1 * w;
+                    sw += w;
+                }
+            }
+            (sx / sw, sy / sw)
+        })
+        .collect();
+    let mut epsilon = epsilon.max(1e-3);
+    loop {
+        let mut out = Vec::with_capacity(n.min(MAX_STROKE_POINTS));
+        rdp(&averaged, epsilon, &mut out);
+        if out.len() <= MAX_STROKE_POINTS {
+            return out;
+        }
+        epsilon *= 1.5;
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Handle {
     Corner(u8),
@@ -549,12 +820,25 @@ pub enum Shape {
         from: (f64, f64),
         to: (f64, f64),
     },
+    /// A plain stroke from `from` to `to`; saved as a two-point pen, which the studio draws
+    /// the same way.
+    Line {
+        from: (f64, f64),
+        to: (f64, f64),
+    },
     Rect(Area),
     Ellipse(Area),
     Highlight(Area),
     /// Dims everything outside the area.
     Spotlight(Area),
     Pen(Vec<(f64, f64)>),
+    /// A wide translucent freehand stroke. Quick Annotate only: burned into the base on save.
+    Marker(Vec<(f64, f64)>),
+    /// A placed picture filling `area`. Quick Annotate only: burned into the base on save.
+    Image {
+        area: Area,
+        pixels: Inserted,
+    },
     Redact {
         area: Area,
         style: Redact,
@@ -577,29 +861,34 @@ impl Shape {
     pub fn dragged(tool: Tool, a: (f64, f64), b: (f64, f64), redact: Redact) -> Option<Self> {
         match tool {
             Tool::Arrow => Some(Self::Arrow { from: a, to: b }),
+            Tool::Line => Some(Self::Line { from: a, to: b }),
             Tool::Rect => Some(Self::Rect(Area::between(a, b))),
             Tool::Ellipse => Some(Self::Ellipse(Area::between(a, b))),
             Tool::Highlight => Some(Self::Highlight(Area::between(a, b))),
             Tool::Spotlight => Some(Self::Spotlight(Area::between(a, b))),
             Tool::Pen => Some(Self::Pen(if a == b { vec![a] } else { vec![a, b] })),
+            Tool::Marker => Some(Self::Marker(if a == b { vec![a] } else { vec![a, b] })),
             Tool::Redact => Some(Self::Redact {
                 area: Area::between(a, b),
                 style: redact,
             }),
-            Tool::Select | Tool::Text | Tool::Step | Tool::Crop => None,
+            Tool::Select | Tool::Text | Tool::Step | Tool::Image | Tool::Crop => None,
         }
     }
 
     /// Whether the shape is bigger than an accidental click (`min` image pixels).
     pub fn is_meaningful(&self, min: f64) -> bool {
         match self {
-            Self::Arrow { from, to } => (to.0 - from.0).hypot(to.1 - from.1) >= min,
+            Self::Arrow { from, to } | Self::Line { from, to } => {
+                (to.0 - from.0).hypot(to.1 - from.1) >= min
+            }
             Self::Rect(a)
             | Self::Ellipse(a)
             | Self::Highlight(a)
             | Self::Spotlight(a)
+            | Self::Image { area: a, .. }
             | Self::Redact { area: a, .. } => a.w >= min && a.h >= min,
-            Self::Pen(points) => path_length(points) >= min,
+            Self::Pen(points) | Self::Marker(points) => path_length(points) >= min,
             Self::Text { text, .. } => !text.trim().is_empty(),
             Self::Step { .. } => true,
         }
@@ -611,7 +900,7 @@ impl Shape {
             p.1 += dy;
         };
         match self {
-            Self::Arrow { from, to } => {
+            Self::Arrow { from, to } | Self::Line { from, to } => {
                 shift(from);
                 shift(to);
             }
@@ -619,11 +908,12 @@ impl Shape {
             | Self::Ellipse(a)
             | Self::Highlight(a)
             | Self::Spotlight(a)
+            | Self::Image { area: a, .. }
             | Self::Redact { area: a, .. } => {
                 a.x += dx;
                 a.y += dy;
             }
-            Self::Pen(points) => points.iter_mut().for_each(shift),
+            Self::Pen(points) | Self::Marker(points) => points.iter_mut().for_each(shift),
             Self::Text { at, .. } | Self::Step { at, .. } => shift(at),
         }
     }
@@ -631,18 +921,26 @@ impl Shape {
     pub fn reshaped(&self, handle: Handle, p: (f64, f64), shift: bool) -> Self {
         let mut out = self.clone();
         match (&mut out, handle) {
-            (Self::Arrow { from, to }, Handle::From) => {
+            (Self::Arrow { from, to } | Self::Line { from, to }, Handle::From) => {
                 *from = if shift {
                     constrain(Tool::Arrow, *to, p)
                 } else {
                     p
                 };
             }
-            (Self::Arrow { from, to }, Handle::To) => {
+            (Self::Arrow { from, to } | Self::Line { from, to }, Handle::To) => {
                 *to = if shift {
                     constrain(Tool::Arrow, *from, p)
                 } else {
                     p
+                };
+            }
+            (Self::Image { area, pixels }, Handle::Corner(i)) => {
+                let fixed = area.corner(i ^ 3);
+                *area = if shift {
+                    Area::between(fixed, p)
+                } else {
+                    aspect_area(fixed, p, pixels.aspect(), None)
                 };
             }
             (Self::Rect(a) | Self::Ellipse(a), Handle::Corner(i)) => {
@@ -660,7 +958,7 @@ impl Shape {
             ) => {
                 *a = Area::between(a.corner(i ^ 3), p);
             }
-            (Self::Pen(points), Handle::Corner(i)) => {
+            (Self::Pen(points) | Self::Marker(points), Handle::Corner(i)) => {
                 if let Some(old) = Area::bbox(points) {
                     let new = Area::between(old.corner(i ^ 3), p);
                     let map = |v: f64, o: f64, ow: f64, n: f64, nw: f64| {
@@ -693,16 +991,28 @@ pub struct Mark {
 
 impl Mark {
     fn width(&self, unit: f64) -> f64 {
-        self.size.stroke() * unit
+        match self.shape {
+            Shape::Marker(_) => marker_width(self.size) * unit,
+            _ => self.size.stroke() * unit,
+        }
+    }
+
+    /// Drawn into the base on save rather than kept as a studio mark.
+    pub fn is_burned(&self) -> bool {
+        matches!(self.shape, Shape::Marker(_) | Shape::Image { .. })
     }
 
     pub fn bounds(&self, unit: f64) -> Area {
         let w = self.width(unit);
         match &self.shape {
             Shape::Arrow { from, to } => Area::between(*from, *to).inflate(w * 2.2),
+            Shape::Line { from, to } => Area::between(*from, *to).inflate(w * 0.5),
             Shape::Rect(a) | Shape::Ellipse(a) => a.inflate(w * 0.5),
-            Shape::Highlight(a) | Shape::Spotlight(a) | Shape::Redact { area: a, .. } => *a,
-            Shape::Pen(points) => Area::bbox(points)
+            Shape::Highlight(a)
+            | Shape::Spotlight(a)
+            | Shape::Image { area: a, .. }
+            | Shape::Redact { area: a, .. } => *a,
+            Shape::Pen(points) | Shape::Marker(points) => Area::bbox(points)
                 .unwrap_or(Area {
                     x: 0.0,
                     y: 0.0,
@@ -733,7 +1043,10 @@ impl Mark {
         let edge = |near: bool| near.then_some(Hit::Edge);
         match &self.shape {
             Shape::Arrow { from, to } => edge(segment_distance(p, *from, *to) <= w * 1.2 + tol),
-            Shape::Pen(points) => edge(polyline_distance(p, points) <= w * 0.5 + tol),
+            Shape::Line { from, to } => edge(segment_distance(p, *from, *to) <= w * 0.5 + tol),
+            Shape::Pen(points) | Shape::Marker(points) => {
+                edge(polyline_distance(p, points) <= w * 0.5 + tol)
+            }
             Shape::Rect(a) => {
                 if rect_edge_distance(p, *a) <= w * 0.5 + tol {
                     Some(Hit::Edge)
@@ -749,7 +1062,9 @@ impl Mark {
                     inside.then_some(Hit::Inside)
                 }
             }
-            Shape::Highlight(a) | Shape::Redact { area: a, .. } => edge(a.contains(p, tol)),
+            Shape::Highlight(a) | Shape::Image { area: a, .. } | Shape::Redact { area: a, .. } => {
+                edge(a.contains(p, tol))
+            }
             Shape::Spotlight(a) => edge(rect_edge_distance(p, *a).abs() <= w * 0.5 + tol),
             Shape::Text { .. } => edge(self.bounds(unit).contains(p, tol)),
             Shape::Step { at, .. } => {
@@ -761,13 +1076,16 @@ impl Mark {
     pub fn handles(&self) -> Vec<(Handle, (f64, f64))> {
         let corners = |a: Area| (0..4u8).map(|i| (Handle::Corner(i), a.corner(i))).collect();
         match &self.shape {
-            Shape::Arrow { from, to } => vec![(Handle::From, *from), (Handle::To, *to)],
+            Shape::Arrow { from, to } | Shape::Line { from, to } => {
+                vec![(Handle::From, *from), (Handle::To, *to)]
+            }
             Shape::Rect(a)
             | Shape::Ellipse(a)
             | Shape::Highlight(a)
             | Shape::Spotlight(a)
+            | Shape::Image { area: a, .. }
             | Shape::Redact { area: a, .. } => corners(*a),
-            Shape::Pen(points) => Area::bbox(points)
+            Shape::Pen(points) | Shape::Marker(points) => Area::bbox(points)
                 .filter(|a| a.w > 1.0 && a.h > 1.0)
                 .map_or_else(Vec::new, corners),
             Shape::Text { .. } | Shape::Step { .. } => Vec::new(),
@@ -776,7 +1094,7 @@ impl Mark {
 
     pub fn restyle(&mut self, style: Restyle) {
         match (style, &mut self.shape) {
-            (Restyle::Color(_) | Restyle::Size(_), Shape::Redact { .. }) => {}
+            (Restyle::Color(_) | Restyle::Size(_), Shape::Redact { .. } | Shape::Image { .. }) => {}
             (Restyle::Color(c), _) => self.color = c,
             (Restyle::Size(s), _) => self.size = s,
             (Restyle::Font(f), Shape::Text { font, .. }) => *font = f,
@@ -990,6 +1308,8 @@ impl History {
         };
         self.nudge_burst = None;
         self.undo.push(std::mem::replace(&mut self.now, next));
+        let excess = self.undo.len().saturating_sub(HISTORY_CAP);
+        self.undo.drain(..excess);
         true
     }
 
@@ -1605,6 +1925,21 @@ pub fn draw_mark(cr: &cairo::Context, mark: &Mark, unit: f64) -> Result<(), cair
             stroked(cr, mark, unit, |cr| ellipse_path(cr, a))?;
         }
         Shape::Pen(points) => stroked(cr, mark, unit, |cr| pen_path(cr, points))?,
+        Shape::Line { from, to } => {
+            let points = [*from, *to];
+            stroked(cr, mark, unit, |cr| pen_path(cr, &points))?;
+        }
+        Shape::Marker(points) => {
+            cr.push_group();
+            pen_path(cr, points);
+            cr.set_line_width(w);
+            let c = mark.color;
+            cr.set_source_rgb(c.r, c.g, c.b);
+            cr.stroke()?;
+            cr.pop_group_to_source()?;
+            cr.paint_with_alpha(SPEC.highlight.alpha)?;
+        }
+        Shape::Image { area, pixels } => draw_inserted(cr, *area, pixels)?,
         Shape::Highlight(a) => {
             round_rect(cr, *a, SPEC.highlight.radius * unit);
             let c = mark.color;
@@ -1635,6 +1970,55 @@ pub fn draw_mark(cr: &cairo::Context, mark: &Mark, unit: f64) -> Result<(), cair
             pill,
         } => draw_text(cr, *at, text, (*font, *pill), mark, unit)?,
     }
+    cr.restore()
+}
+
+thread_local! {
+    /// Cairo surfaces of placed pictures, made once per picture on the thread that draws it.
+    static INSERTED: RefCell<Vec<(std::sync::Weak<Image>, cairo::ImageSurface)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+fn inserted_surface(pixels: &Inserted) -> Result<cairo::ImageSurface, cairo::Error> {
+    INSERTED.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.retain(|(weak, _)| weak.strong_count() > 0);
+        if let Some((_, surface)) = cache
+            .iter()
+            .find(|(weak, _)| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(&pixels.0)))
+        {
+            return Ok(surface.clone());
+        }
+        let img = &pixels.0;
+        let surface = cairo::ImageSurface::create_for_data(
+            img.data.clone(),
+            cairo::Format::ARgb32,
+            img.width,
+            img.height,
+            i32::try_from(img.stride).map_err(|_| cairo::Error::InvalidStride)?,
+        )?;
+        cache.push((Arc::downgrade(&pixels.0), surface.clone()));
+        Ok(surface)
+    })
+}
+
+/// A placed picture stretched over `area`, smoothly filtered.
+fn draw_inserted(cr: &cairo::Context, area: Area, pixels: &Inserted) -> Result<(), cairo::Error> {
+    if area.w < 0.5 || area.h < 0.5 {
+        return Ok(());
+    }
+    let surface = inserted_surface(pixels)?;
+    cr.save()?;
+    cr.rectangle(area.x, area.y, area.w, area.h);
+    cr.clip();
+    cr.translate(area.x, area.y);
+    cr.scale(
+        area.w / f64::from(surface.width().max(1)),
+        area.h / f64::from(surface.height().max(1)),
+    );
+    cr.set_source_surface(&surface, 0.0, 0.0)?;
+    cr.source().set_filter(cairo::Filter::Good);
+    cr.paint()?;
     cr.restore()
 }
 
@@ -1720,12 +2104,14 @@ fn mark_unit(img: &Image, snap: &Snapshot) -> f64 {
     unit_for(w, h)
 }
 
+/// The pixels with redactions burned in, then every mark (`with_marks`) or only the marks
+/// the studio can't draw (markers, placed pictures), which belong to the saved base.
 fn render_pixels(img: &Image, snap: &Snapshot, with_marks: bool) -> Result<cairo::ImageSurface> {
     let full = img.redacted(&snap.redactions(), None)?;
-    if with_marks {
+    {
         let cr = cairo::Context::new(&full)?;
         let unit = mark_unit(img, snap);
-        for mark in &snap.marks {
+        for mark in snap.marks.iter().filter(|m| with_marks || m.is_burned()) {
             draw_mark(&cr, mark, unit)?;
         }
     }
@@ -1778,8 +2164,12 @@ fn editable_annotations(snap: &Snapshot, [ox, oy, w, h]: [i32; 4]) -> Vec<Annota
             };
             let area = |a: Area| (a.corner(0), a.corner(3));
             let (kind, (a, b)) = match &mark.shape {
-                Shape::Redact { .. } => return None,
+                Shape::Redact { .. } | Shape::Marker(_) | Shape::Image { .. } => return None,
                 Shape::Arrow { from, to } => ("arrow", (*from, *to)),
+                Shape::Line { from, to } => {
+                    item.points = Some(vec![norm(*from), norm(*to)]);
+                    ("pen", area(Area::between(*from, *to)))
+                }
                 Shape::Rect(a) => ("rect", area(*a)),
                 Shape::Ellipse(a) => ("ellipse", area(*a)),
                 Shape::Highlight(a) => ("highlight", area(*a)),
@@ -1830,13 +2220,13 @@ fn load_mark(item: &AnnotationItem, (w, h): (i32, i32)) -> Option<Mark> {
         "ellipse" => Shape::Ellipse(bounds),
         "highlight" => Shape::Highlight(bounds),
         "spotlight" => Shape::Spotlight(bounds),
-        "pen" => Shape::Pen(
-            item.points
-                .as_ref()?
-                .iter()
-                .map(|point| px(point.x, point.y))
-                .collect(),
-        ),
+        "pen" => match item.points.as_deref()? {
+            [from, to] => Shape::Line {
+                from: px(from.x, from.y),
+                to: px(to.x, to.y),
+            },
+            points => Shape::Pen(points.iter().map(|point| px(point.x, point.y)).collect()),
+        },
         "step" => Shape::Step {
             at: a,
             n: item.step_number.unwrap_or(1),
@@ -2196,7 +2586,7 @@ fn commit_store(
     };
     let picture = match known(&source.picture) {
         Some(path) => path,
-        None => available_png(&folders.pictures, &format!("Reaper_{stamp}"))?,
+        None => available_png(&folders.pictures, &format!("Screenshot_{stamp}"))?,
     };
     let project_id = source
         .project_id
@@ -2264,7 +2654,10 @@ pub fn discard_draft(source: &Source, drafts: &Path) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Commit {
     Copy,
+    /// Saves the edit over the shot it opened on.
     Save,
+    /// Saves the edit as a new screenshot and leaves the one it opened on as it was.
+    SaveBeside,
     Pin,
     Studio,
 }
@@ -2338,6 +2731,13 @@ fn export(
         pins_tray::copy_image(&png)?;
         return Ok(Exported::Clipboard);
     }
+    let beside;
+    let (source, project) = if kind == Commit::SaveBeside {
+        beside = Source::draft(source.path.clone());
+        (&beside, None)
+    } else {
+        (source, project)
+    };
     let now = glib::DateTime::now_local()?;
     let stamp = now.format("%Y%m%d_%H%M%S")?;
     let id = format!("shot-{}{:06}", now.to_unix(), now.microsecond());
@@ -2405,22 +2805,9 @@ fn tesseract(png: &[u8]) -> Result<Option<String>> {
         },
         png,
     )?;
-    let output = Command::new("tesseract")
-        .arg(&path)
-        .args(["stdout", "--psm", "3"])
-        .stdin(Stdio::null())
-        .output();
+    let text = crate::ocr::read_text(&path, &crate::ocr::preferred_language());
     let _ = fs::remove_file(&path);
-    let output = match output {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        other => other.context("start tesseract")?,
-    };
-    if !output.status.success() {
-        bail!("tesseract failed");
-    }
-    Ok(Some(
-        String::from_utf8_lossy(&output.stdout).trim().to_owned(),
-    ))
+    text
 }
 
 /// Reads the words in the *flattened* shot — crop applied, redactions burned in — so no
@@ -2653,6 +3040,14 @@ struct Editor {
     exporting: Cell<bool>,
     framed: Cell<bool>,
     frame_btn: Button,
+    crop_aspect: Cell<CropAspect>,
+    aspects: Vec<(CropAspect, Button)>,
+    aspect_row: Revealer,
+    /// The magnifier follows the pointer even when nothing is being dragged (Z).
+    loupe: Cell<bool>,
+    /// Where a freehand stroke's ink actually is: the lazy brush, trailing the pointer.
+    brush: Cell<Option<(f64, f64)>>,
+    keys_sheet: Revealer,
 }
 
 impl Editor {
@@ -2824,7 +3219,7 @@ impl Editor {
         let hint = match self.selected_shape(|s| matches!(s, Shape::Text { .. })) {
             Some(true) => "F2 edits text · Tab cycles marks · Del removes",
             Some(false) => "Arrows move · Alt+arrows resize · Tab cycles marks",
-            None => self.tool.get().hint(),
+            None => self.tool.get().status(),
         };
         if self.last_hint.replace(hint) != hint {
             self.say(hint, Some(HINT_MS));
@@ -2895,7 +3290,7 @@ impl Editor {
                 }
                 _ => {}
             }
-            if !matches!(mark.shape, Shape::Redact { .. }) {
+            if !matches!(mark.shape, Shape::Redact { .. } | Shape::Image { .. }) {
                 if let Some(c) = SWATCHES.iter().position(|s| s.1 == mark.color) {
                     self.color.set(c);
                 }
@@ -3072,6 +3467,10 @@ impl Editor {
         let context = picked.flatten().unwrap_or(tool);
         self.font_row.set_reveal_child(context == Tool::Text);
         self.redact_row.set_reveal_child(context == Tool::Redact);
+        self.aspect_row.set_reveal_child(context == Tool::Crop);
+        for (a, btn) in &self.aspects {
+            mark_active(btn, *a == self.crop_aspect.get());
+        }
         for s in &self.swatches {
             s.queue_draw();
         }
@@ -3096,7 +3495,11 @@ impl Editor {
         self.canvas.queue_draw();
     }
 
-    fn set_tool(&self, tool: Tool) {
+    fn set_tool(self: &Rc<Self>, tool: Tool) {
+        if tool == Tool::Image {
+            self.choose_image();
+            return;
+        }
         if tool != Tool::Crop {
             self.pending_crop.set(None);
         }
@@ -3132,6 +3535,273 @@ impl Editor {
             self.say_dims();
         }
         self.sync();
+    }
+
+    /// Picks a crop shape; a fixed one frames the largest box of that shape at once, inside
+    /// the frame already drawn or the whole view.
+    fn set_aspect(self: &Rc<Self>, aspect: CropAspect) {
+        self.crop_aspect.set(aspect);
+        if self.tool.get() != Tool::Crop {
+            self.set_tool(Tool::Crop);
+        }
+        if let (Some(ratio), true) = (aspect.ratio(), self.image.borrow().is_some()) {
+            let within = self.pending_crop.get().unwrap_or_else(|| self.view());
+            self.pending_crop.set(Some(centered_aspect(within, ratio)));
+        }
+        self.say(
+            &format!("Crop {} · Enter applies · Shift+C cycles", aspect.label()),
+            Some(HINT_MS),
+        );
+        self.sync();
+    }
+
+    /// The crop frame a drag from `a` to `b` draws, in the current aspect, inside the view.
+    fn crop_drag(&self, a: (f64, f64), b: (f64, f64)) -> Area {
+        match self.crop_aspect.get().ratio() {
+            Some(ratio) => aspect_area(a, b, ratio, Some(self.view())),
+            None => Area::between(a, b),
+        }
+    }
+
+    fn toggle_loupe(&self) {
+        let on = !self.loupe.get();
+        self.loupe.set(on);
+        self.say(
+            if on {
+                "Magnifier on · Z hides it"
+            } else {
+                "Magnifier off · it still shows while you draw"
+            },
+            Some(1800),
+        );
+        self.canvas.queue_draw();
+    }
+
+    fn toggle_keys(&self) {
+        let show = !self.keys_sheet.reveals_child();
+        self.keys_sheet.set_reveal_child(show);
+        self.keys_sheet.set_can_target(show);
+    }
+
+    /// Opens a picture from disk and places it on the shot.
+    fn choose_image(self: &Rc<Self>) {
+        if self.image.borrow().is_none() {
+            return;
+        }
+        let filter = gtk4::FileFilter::new();
+        filter.set_name(Some("Images"));
+        for mime in ["image/png", "image/jpeg", "image/webp"] {
+            filter.add_mime_type(mime);
+        }
+        let filters = gio::ListStore::new::<gtk4::FileFilter>();
+        filters.append(&filter);
+        let dialog = gtk4::FileDialog::builder()
+            .title("Insert Image")
+            .modal(true)
+            .filters(&filters)
+            .default_filter(&filter)
+            .build();
+        let weak = Rc::downgrade(self);
+        let token = self.live.get();
+        dialog.open(Some(&self.win), gio::Cancellable::NONE, move |picked| {
+            let Some(path) = picked.ok().and_then(|file| file.path()) else {
+                return;
+            };
+            let Some(ed) = weak.upgrade().filter(|ed| ed.alive(token)) else {
+                return;
+            };
+            let max_side = ed.max_inserted_side();
+            ed.place_from(move || load_inserted(&Image::load(&path)?, max_side));
+        });
+    }
+
+    /// Ctrl+V: the image on the clipboard, placed on the shot.
+    fn paste_image(self: &Rc<Self>) {
+        if self.image.borrow().is_none() {
+            return;
+        }
+        let clipboard = WidgetExt::display(&self.win).clipboard();
+        let weak = Rc::downgrade(self);
+        let token = self.live.get();
+        glib::spawn_future_local(async move {
+            let texture = clipboard.read_texture_future().await;
+            let Some(ed) = weak.upgrade().filter(|ed| ed.alive(token)) else {
+                return;
+            };
+            let Ok(Some(texture)) = texture else {
+                ed.say("Nothing to paste · copy an image first", Some(2400));
+                return;
+            };
+            let png = texture.save_to_png_bytes();
+            let max_side = ed.max_inserted_side();
+            ed.place_from(move || {
+                let surface =
+                    cairo::ImageSurface::create_from_png(&mut io::Cursor::new(png.as_ref()))?;
+                load_inserted(&Image::from_surface(&surface)?, max_side)
+            });
+        });
+    }
+
+    fn max_inserted_side(&self) -> i32 {
+        let (w, h) = self.dims.get();
+        w.max(h).max(64)
+    }
+
+    /// Decodes a picture off the main thread, then places it centred in the view at no more
+    /// than half the view, selected so it can be moved and sized at once.
+    fn place_from(self: &Rc<Self>, decode: impl FnOnce() -> Result<Image> + Send + 'static) {
+        let weak = Rc::downgrade(self);
+        let token = self.live.get();
+        let busy = crate::BusyGuard::new();
+        glib::spawn_future_local(async move {
+            let decoded = gio::spawn_blocking(decode).await;
+            drop(busy);
+            let Some(ed) = weak.upgrade().filter(|ed| ed.alive(token)) else {
+                return;
+            };
+            let Ok(Ok(img)) = decoded else {
+                ed.say("Couldn't read that image", Some(2400));
+                return;
+            };
+            let area = placed_area(&img, ed.view());
+            let mark = Mark {
+                shape: Shape::Image {
+                    area,
+                    pixels: Inserted(Arc::new(img)),
+                },
+                color: ed.color(),
+                size: ed.size.get(),
+            };
+            ed.tool.set(Tool::Select);
+            ed.edit(|h| {
+                h.push(mark);
+                true
+            });
+            let last = ed.history.borrow().current().marks.len().checked_sub(1);
+            ed.select(last);
+            ed.say(
+                "Drag to move · corners resize · Shift frees the shape",
+                Some(HINT_MS),
+            );
+        });
+    }
+
+    /// The magnifier: a round loupe beside the pointer showing the pixels under it, with a
+    /// pixel grid once each pixel is big enough to see.
+    fn draw_loupe(
+        &self,
+        cr: &cairo::Context,
+        img: &Image,
+        f: &Fit,
+        (cw, ch): (f64, f64),
+    ) -> Result<()> {
+        let (px, py) = self.pointer.get();
+        if px < 0.0 || py < 0.0 || px > cw || py > ch {
+            return Ok(());
+        }
+        let at = self.to_image(px, py);
+        let view = self.view();
+        if !view.contains(at, 0.0) {
+            return Ok(());
+        }
+        let r = LOUPE_RADIUS;
+        let gap = r + LOUPE_GAP;
+        let cx = if px + gap + r > cw - 6.0 {
+            px - gap
+        } else {
+            px + gap
+        };
+        let cy = if py - gap - r < 6.0 {
+            py + gap
+        } else {
+            py - gap
+        };
+        let zoom = (f.scale * LOUPE_ZOOM).clamp(2.0, 48.0);
+        let base = self.redacted_base(img, &self.base_redactions())?;
+        cr.save()?;
+        cr.new_sub_path();
+        cr.arc(cx, cy + 2.0, r + 1.5, 0.0, TAU);
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.22);
+        cr.fill()?;
+        cr.new_sub_path();
+        cr.arc(cx, cy, r, 0.0, TAU);
+        cr.clip();
+        cr.set_source_rgb(0.08, 0.08, 0.1);
+        cr.paint()?;
+        cr.save()?;
+        cr.translate(cx, cy);
+        cr.scale(zoom, zoom);
+        cr.translate(-at.0, -at.1);
+        cr.set_source_surface(&base, 0.0, 0.0)?;
+        cr.source().set_filter(cairo::Filter::Nearest);
+        cr.paint()?;
+        let unit = self.unit();
+        for mark in &self.history.borrow().current().marks {
+            if !matches!(mark.shape, Shape::Redact { .. }) {
+                draw_mark(cr, mark, unit)?;
+            }
+        }
+        if let Some(mark) = self.draft.borrow().as_ref() {
+            draw_mark(cr, mark, unit)?;
+        }
+        if zoom >= LOUPE_GRID_FROM {
+            let reach = r / zoom + 1.0;
+            cr.set_line_width(1.0 / zoom);
+            cr.set_source_rgba(0.5, 0.5, 0.5, 0.22);
+            let (x0, x1) = ((at.0 - reach).floor(), (at.0 + reach).ceil());
+            let (y0, y1) = ((at.1 - reach).floor(), (at.1 + reach).ceil());
+            let mut x = x0;
+            while x <= x1 {
+                cr.move_to(x, y0);
+                cr.line_to(x, y1);
+                x += 1.0;
+            }
+            let mut y = y0;
+            while y <= y1 {
+                cr.move_to(x0, y);
+                cr.line_to(x1, y);
+                y += 1.0;
+            }
+            cr.stroke()?;
+        }
+        cr.restore()?;
+        for (width, alpha, grey) in [(3.0, 0.45, 0.0), (1.0, 0.95, 1.0)] {
+            cr.set_line_width(width);
+            cr.set_source_rgba(grey, grey, grey, alpha);
+            for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                cr.move_to(cx + dx * 4.0, cy + dy * 4.0);
+                cr.line_to(cx + dx * 14.0, cy + dy * 14.0);
+            }
+            cr.stroke()?;
+        }
+        cr.reset_clip();
+        cr.new_sub_path();
+        cr.arc(cx, cy, r, 0.0, TAU);
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.35);
+        cr.set_line_width(2.0);
+        cr.stroke()?;
+        cr.new_sub_path();
+        cr.arc(cx, cy, r - 0.5, 0.0, TAU);
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.9);
+        cr.set_line_width(1.0);
+        cr.stroke()?;
+        cr.restore()?;
+        Ok(())
+    }
+
+    /// The loupe shows while a drawing tool, the crop frame or a handle is being dragged,
+    /// and on hover when Z turned it on.
+    fn wants_loupe(&self) -> bool {
+        if self.typing.get() || self.space_down.get() || self.pan_from.get().is_some() {
+            return false;
+        }
+        let drawing = self.drag_from.get().is_some() && self.tool.get() != Tool::Select;
+        let resizing = self
+            .grab
+            .borrow()
+            .as_ref()
+            .is_some_and(|grab| grab.handle.is_some());
+        drawing || resizing || self.loupe.get()
     }
 
     fn apply_crop(&self) {
@@ -3290,6 +3960,9 @@ impl Editor {
                 (_, Some(Exported::Clipboard)) => {
                     sfx::play(Sound::Copy);
                     crate::show_shot_status(&app, "Annotated shot copied");
+                }
+                (Commit::SaveBeside, Some(Exported::Saved(_))) => {
+                    crate::show_shot_status(&app, "Saved as a new screenshot");
                 }
                 (_, Some(Exported::Saved(_))) => {
                     crate::show_shot_status(&app, "Annotated shot saved");
@@ -3677,6 +4350,9 @@ impl Editor {
             if let Some(c) = self.pending_crop.get() {
                 draw_crop_frame(cr, &f, c, (cw, ch))?;
             }
+            if self.wants_loupe() {
+                self.draw_loupe(cr, &img, &f, (cw, ch))?;
+            }
         }
         cr.restore()?;
         glass::rounded_rect(cr, 0.5, 0.5, cw - 1.0, ch - 1.0, WELL_RADIUS);
@@ -3688,6 +4364,51 @@ impl Editor {
         cr.set_line_width(1.0);
         cr.stroke()?;
         Ok(())
+    }
+}
+
+/// The loupe's radius and its distance from the pointer, in screen pixels.
+const LOUPE_RADIUS: f64 = 58.0;
+const LOUPE_GAP: f64 = 22.0;
+/// How much closer the loupe looks than the view does.
+const LOUPE_ZOOM: f64 = 4.0;
+/// Screen pixels per image pixel from which the loupe draws the pixel grid.
+const LOUPE_GRID_FROM: f64 = 8.0;
+
+/// A placed picture's pixels, scaled down so its longer side is at most `max_side`.
+fn load_inserted(img: &Image, max_side: i32) -> Result<Image> {
+    let long = img.width.max(img.height);
+    if long <= max_side {
+        return Ok(img.clone());
+    }
+    let k = f64::from(max_side) / f64::from(long);
+    let (w, h) = (
+        ((f64::from(img.width) * k).round() as i32).max(1),
+        ((f64::from(img.height) * k).round() as i32).max(1),
+    );
+    let src = img.surface_from(img.data.clone())?;
+    let out = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h)?;
+    {
+        let cr = cairo::Context::new(&out)?;
+        cr.scale(k, k);
+        cr.set_source_surface(&src, 0.0, 0.0)?;
+        cr.source().set_filter(cairo::Filter::Good);
+        cr.paint()?;
+    }
+    Image::from_surface(&out)
+}
+
+/// Where a new picture lands: centred in `view`, at its own size or half the view,
+/// whichever is smaller, its shape kept.
+pub fn placed_area(img: &Image, view: Area) -> Area {
+    let (w, h) = (f64::from(img.width.max(1)), f64::from(img.height.max(1)));
+    let k = (view.w * 0.5 / w).min(view.h * 0.5 / h).min(1.0);
+    let (w, h) = (w * k, h * k);
+    Area {
+        x: view.x + (view.w - w) * 0.5,
+        y: view.y + (view.h - h) * 0.5,
+        w,
+        h,
     }
 }
 
@@ -3743,6 +4464,67 @@ fn draw_crop_frame(cr: &cairo::Context, f: &Fit, c: Area, (cw, ch): (f64, f64)) 
     cr.stroke()?;
     cr.restore()?;
     Ok(())
+}
+
+/// Every key Quick Annotate answers to, in three short columns.
+fn shortcut_sheet() -> GtkBox {
+    let tools: Vec<(String, &str)> = Tool::ALL
+        .into_iter()
+        .map(|t| (t.key().to_ascii_uppercase().to_string(), t.name()))
+        .collect();
+    let style: Vec<(String, &str)> = [
+        ("1–6", "Colour"),
+        ("S", "Size"),
+        ("G", "Frame"),
+        ("⇧C", "Crop shape"),
+        ("Z", "Magnifier"),
+        ("⇧", "Snap · square"),
+        ("F", "Expand"),
+        ("+ −", "Zoom"),
+        ("0", "Fit"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v))
+    .collect();
+    let edit: Vec<(String, &str)> = [
+        ("↵", "Copy"),
+        ("Ctrl S", "Save over"),
+        ("Ctrl ⇧S", "Save as new"),
+        ("Ctrl Z", "Undo"),
+        ("Ctrl ⇧Z", "Redo"),
+        ("Ctrl V", "Paste image"),
+        ("Del", "Remove"),
+        ("Tab", "Next mark"),
+        ("Space", "Pan"),
+        ("Esc", "Close"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v))
+    .collect();
+    let sheet = GtkBox::new(Orientation::Horizontal, 28);
+    sheet.add_css_class("qa-keys");
+    for (heading, rows) in [("Tools", tools), ("Style", style), ("Edit", edit)] {
+        let column = gtk4::Grid::new();
+        column.set_row_spacing(5);
+        column.set_column_spacing(10);
+        let title = Label::new(Some(heading));
+        title.add_css_class("qa-keys-title");
+        title.set_halign(Align::Start);
+        column.attach(&title, 0, 0, 2, 1);
+        for (row, (key, name)) in rows.iter().enumerate() {
+            let row = i32::try_from(row).unwrap_or(0) + 1;
+            let cap = Label::new(Some(key));
+            cap.add_css_class("qa-key");
+            cap.set_halign(Align::End);
+            let label = Label::new(Some(name));
+            label.add_css_class("qa-keys-name");
+            label.set_halign(Align::Start);
+            column.attach(&cap, 0, row, 1, 1);
+            column.attach(&label, 1, row, 1, 1);
+        }
+        sheet.append(&column);
+    }
+    sheet
 }
 
 fn chip(label: &str, tip: &str) -> Button {
@@ -4069,7 +4851,11 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
         top.append(b);
     }
     let save_btn = icon_chip(Icon::Save, "Save", "qa-save");
-    crate::attach_custom_tooltip(&save_btn, "Save", "Ctrl+S · keeps it in Recent captures");
+    crate::attach_custom_tooltip(
+        &save_btn,
+        "Save",
+        "Ctrl+S over the shot · Ctrl+Shift+S as a new one",
+    );
     let copy_btn = icon_chip(Icon::Copy, "Copy", "qa-copy");
     crate::attach_custom_tooltip(&copy_btn, "Copy", "Enter · Ctrl+C · full resolution");
     top.append(&save_btn);
@@ -4106,6 +4892,16 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
     let well = Overlay::new();
     well.set_child(Some(&canvas));
     well.add_overlay(&status_pill);
+    let keys_sheet = Revealer::builder()
+        .transition_type(RevealerTransitionType::Crossfade)
+        .transition_duration(160)
+        .child(&shortcut_sheet())
+        .reveal_child(false)
+        .halign(Align::Center)
+        .valign(Align::Center)
+        .can_target(false)
+        .build();
+    well.add_overlay(&keys_sheet);
     body.append(&well);
 
     let bar = GtkBox::new(Orientation::Horizontal, 2);
@@ -4181,11 +4977,35 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
         .reveal_child(false)
         .build();
     bar.append(&redact_row);
+    let aspect_box = GtkBox::new(Orientation::Horizontal, 3);
+    aspect_box.add_css_class("qa-fonts");
+    aspect_box.set_valign(Align::Center);
+    let mut aspects = Vec::new();
+    for aspect in CropAspect::ALL {
+        let btn = Button::with_label(aspect.label());
+        btn.add_css_class("qa-font");
+        btn.set_tooltip_text(Some("Crop shape · Shift+C cycles"));
+        aspect_box.append(&btn);
+        aspects.push((aspect, btn));
+    }
+    let aspect_row = Revealer::builder()
+        .transition_type(RevealerTransitionType::SlideRight)
+        .transition_duration(160)
+        .child(&aspect_box)
+        .reveal_child(false)
+        .build();
+    bar.append(&aspect_row);
     bar.append(&crate::divider());
     let (undo_btn, _) = crate::pill_button(Icon::Undo, "Undo", "Ctrl+Z");
     let (redo_btn, _) = crate::pill_button(Icon::Redo, "Redo", "Ctrl+Shift+Z · Ctrl+Y");
     bar.append(&undo_btn);
     bar.append(&redo_btn);
+    let keys_btn = Button::with_label("?");
+    keys_btn.add_css_class("pill-btn");
+    keys_btn.add_css_class("qa-size");
+    keys_btn.update_property(&[A11y::Label("Keyboard shortcuts")]);
+    crate::attach_custom_tooltip(&keys_btn, "Keyboard shortcuts", "?");
+    bar.append(&keys_btn);
     let bar_end = GtkBox::new(Orientation::Horizontal, 0);
     bar_end.set_hexpand(true);
     bar.append(&bar_end);
@@ -4282,6 +5102,12 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
         exporting: Cell::new(false),
         framed: Cell::new(false),
         frame_btn: frame_btn.clone(),
+        crop_aspect: Cell::new(CropAspect::default()),
+        aspects,
+        aspect_row,
+        loupe: Cell::new(false),
+        brush: Cell::new(None),
+        keys_sheet,
         nudging: Cell::new(None),
         nudge_gen: Cell::new(0),
     });
@@ -4314,6 +5140,7 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
         ed.set_zoom(if actual { None } else { Some(1.0) }, None);
     }));
     size_btn.connect_clicked(with(|ed| ed.apply(Restyle::Size(ed.size.get().next()))));
+    keys_btn.connect_clicked(with(|ed| ed.toggle_keys()));
 
     {
         let weak = Rc::downgrade(&ed);
@@ -4346,6 +5173,15 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
         btn.connect_clicked(move |_| {
             if let Some(ed) = weak.upgrade() {
                 ed.apply(Restyle::Font(font));
+            }
+        });
+    }
+    for (aspect, btn) in &ed.aspects {
+        let weak = Rc::downgrade(&ed);
+        let aspect = *aspect;
+        btn.connect_clicked(move |_| {
+            if let Some(ed) = weak.upgrade() {
+                ed.set_aspect(aspect);
             }
         });
     }
@@ -4417,6 +5253,9 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
             if let Some(ed) = weak.upgrade() {
                 ed.pointer.set((x, y));
                 ed.hover_at(x, y);
+                if ed.loupe.get() {
+                    ed.canvas.queue_draw();
+                }
             }
         });
         let weak = Rc::downgrade(&ed);
@@ -4460,6 +5299,7 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
                 }
                 tool => {
                     ed.drag_from.set(Some(p));
+                    ed.brush.set(Some(p));
                     *ed.draft.borrow_mut() =
                         Shape::dragged(tool, p, p, ed.redact.get()).map(|shape| Mark {
                             shape,
@@ -4486,6 +5326,7 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
                 .current_event_state()
                 .contains(gdk::ModifierType::SHIFT_MASK);
             let raw = ed.to_image(sx + dx, sy + dy);
+            ed.pointer.set((sx + dx, sy + dy));
             let moved = ed.grab.borrow().as_ref().map(|grab| {
                 let mut mark = grab.original.clone();
                 match grab.handle {
@@ -4513,16 +5354,18 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
             let tool = ed.tool.get();
             let b = if shift { constrain(tool, a, raw) } else { raw };
             if tool == Tool::Crop {
-                ed.pending_crop.set(Some(Area::between(a, b)));
+                ed.pending_crop.set(Some(ed.crop_drag(a, raw)));
                 ed.apply_btn.set_visible(true);
             } else if let Some(mark) = ed.draft.borrow_mut().as_mut() {
-                if let Shape::Pen(points) = &mut mark.shape {
-                    let step = 1.5 / ed.fit().scale;
+                if let Shape::Pen(points) | Shape::Marker(points) = &mut mark.shape {
+                    let scale = ed.fit().scale;
+                    let brush = lazy_follow(ed.brush.get().unwrap_or(a), raw, LAZY_RADIUS / scale);
+                    ed.brush.set(Some(brush));
                     if points
                         .last()
-                        .is_none_or(|l| (l.0 - raw.0).hypot(l.1 - raw.1) >= step)
+                        .is_none_or(|l| (l.0 - brush.0).hypot(l.1 - brush.1) >= 1.5 / scale)
                     {
-                        points.push(raw);
+                        points.push(brush);
                     }
                 } else if let Some(shape) = Shape::dragged(tool, a, b, ed.redact.get()) {
                     mark.shape = shape;
@@ -4574,7 +5417,19 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
                     ed.pending_crop.set(None);
                 }
             }
-            let draft = ed.draft.borrow_mut().take();
+            let mut draft = ed.draft.borrow_mut().take();
+            ed.brush.set(None);
+            if let Some(Shape::Pen(points) | Shape::Marker(points)) =
+                draft.as_mut().map(|mark| &mut mark.shape)
+            {
+                if let Some((sx, sy)) = gesture.start_point() {
+                    let end = ed.to_image(sx + dx, sy + dy);
+                    if points.last() != Some(&end) && points.len() > 1 {
+                        points.push(end);
+                    }
+                }
+                *points = smooth_stroke(points, STROKE_TOLERANCE / ed.fit().scale);
+            }
             match draft {
                 Some(mark) if mark.shape.is_meaningful(min) => ed.edit(|h| {
                     h.push(mark);
@@ -4697,6 +5552,14 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
             let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
             let alt = mods.contains(gdk::ModifierType::ALT_MASK);
             match key {
+                gdk::Key::Escape if ed.keys_sheet.reveals_child() => {
+                    ed.toggle_keys();
+                    return glib::Propagation::Stop;
+                }
+                gdk::Key::question => {
+                    ed.toggle_keys();
+                    return glib::Propagation::Stop;
+                }
                 gdk::Key::Escape => {
                     if ed.pending_crop.take().is_some() {
                         ed.sync();
@@ -4835,6 +5698,8 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
                 (true, 'z') => ed.step_history(false),
                 (true, 'y') => ed.step_history(true),
                 (true, 'c') => ed.finish(Commit::Copy),
+                (true, 's') if shift => ed.finish(Commit::SaveBeside),
+                (true, 'v') => ed.paste_image(),
                 (true, 's') => ed.finish(Commit::Save),
                 (true, '0') => ed.set_zoom(None, None),
                 (true, '1') => ed.set_zoom(Some(1.0), None),
@@ -4848,6 +5713,8 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
                 (false, 'f') if !alt => ed.toggle_maximized(),
                 (false, 'g') if !alt => ed.toggle_frame(),
                 (false, 's') if !alt => ed.apply(Restyle::Size(ed.size.get().next())),
+                (false, 'c') if shift && !alt => ed.set_aspect(ed.crop_aspect.get().next()),
+                (false, 'z') if !alt => ed.toggle_loupe(),
                 (false, c) if !alt => match Tool::from_key(c) {
                     Some(tool) => ed.set_tool(tool),
                     None => return glib::Propagation::Proceed,
@@ -5273,17 +6140,22 @@ mod tests {
 
     #[test]
     fn shortcuts_and_tools_round_trip() {
-        for (tool, key) in Tool::ALL
-            .into_iter()
-            .zip(['v', 'a', 'r', 'o', 'p', 'h', 'l', 'b', 't', 'n', 'c'])
-        {
+        for (tool, key) in Tool::ALL.into_iter().zip([
+            'v', 'a', 'd', 'r', 'o', 'p', 'm', 'h', 'l', 'b', 't', 'n', 'i', 'c',
+        ]) {
             assert_eq!(Tool::from_key(key), Some(tool));
             assert!(tool.title().ends_with(key.to_ascii_uppercase()));
         }
         assert_eq!(Tool::from_key('x'), None);
         assert_eq!(Size::Small.next().next().next(), Size::Small);
         let px = Redact::default();
-        for tool in [Tool::Select, Tool::Text, Tool::Step, Tool::Crop] {
+        for tool in [
+            Tool::Select,
+            Tool::Text,
+            Tool::Step,
+            Tool::Image,
+            Tool::Crop,
+        ] {
             assert!(Shape::dragged(tool, (0.0, 0.0), (9.0, 9.0), px).is_none());
         }
         assert!(Tool::Step.is_click() && Tool::Text.is_click() && !Tool::Crop.is_click());
@@ -5301,6 +6173,399 @@ mod tests {
         assert!(dot.is_some_and(|s| !s.is_meaningful(3.0)));
         assert!(Tool::Text.hint().contains("Double-click to edit"));
         assert!(!Tool::Text.hint().contains("label goes"));
+    }
+
+    #[test]
+    fn every_tool_has_its_own_key_and_says_it_on_switch() {
+        let keys: std::collections::HashSet<char> = Tool::ALL.iter().map(|t| t.key()).collect();
+        assert_eq!(keys.len(), Tool::ALL.len());
+        for taken in ['f', 'g', 's', 'z'] {
+            assert!(!keys.contains(&taken), "{taken} is a command key");
+        }
+        for tool in Tool::ALL {
+            let key = tool.key().to_ascii_uppercase();
+            assert!(tool
+                .status()
+                .starts_with(&format!("{} · {key}", tool.name())));
+            assert!(tool.title().starts_with(tool.name()));
+        }
+    }
+
+    #[test]
+    fn shift_snaps_lines_to_45_degrees() {
+        let near =
+            |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9;
+        assert!(near(
+            constrain(Tool::Line, (0.0, 0.0), (10.0, 1.0)),
+            (10.0f64.hypot(1.0), 0.0)
+        ));
+        let d = constrain(Tool::Line, (0.0, 0.0), (10.0, 9.0));
+        assert!((d.0 - d.1).abs() < 1e-9 && d.0 > 0.0);
+        let line = Shape::Line {
+            from: (0.0, 0.0),
+            to: (10.0, 0.0),
+        };
+        let bent = line.reshaped(Handle::To, (8.0, 7.0), true);
+        assert!(matches!(bent, Shape::Line { to, .. } if (to.0 - to.1).abs() < 1e-9));
+    }
+
+    #[test]
+    fn a_line_saves_as_a_two_point_pen_and_loads_back_as_a_line() {
+        let line = mark(
+            Shape::Line {
+                from: (8.0, 6.0),
+                to: (40.0, 30.0),
+            },
+            SWATCHES[1].1,
+        );
+        let snap = Snapshot {
+            marks: vec![line.clone()],
+            crop: None,
+        };
+        let items = editable_annotations(&snap, [0, 0, 64, 48]);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, "pen");
+        assert_eq!(items[0].points.as_ref().map(Vec::len), Some(2));
+        let back = load_mark(&items[0], (64, 48)).map(|m| m.shape);
+        assert_eq!(back, Some(line.shape));
+        let mut longer = items[0].clone();
+        if let Some(points) = longer.points.as_mut() {
+            points.push(AnnotationPoint { x: 0.9, y: 0.9 });
+        }
+        assert!(matches!(
+            load_mark(&longer, (64, 48)).map(|m| m.shape),
+            Some(Shape::Pen(p)) if p.len() == 3
+        ));
+    }
+
+    #[test]
+    fn the_lazy_brush_waits_inside_its_radius_and_follows_by_the_excess() {
+        assert_eq!(lazy_follow((0.0, 0.0), (2.0, 0.0), 2.5), (0.0, 0.0));
+        let p = lazy_follow((0.0, 0.0), (10.0, 0.0), 2.5);
+        assert!((p.0 - 7.5).abs() < 1e-9 && p.1.abs() < 1e-9);
+    }
+
+    #[test]
+    fn smoothing_keeps_the_ends_irons_out_jitter_and_bounds_the_points() {
+        let jittery: Vec<(f64, f64)> = (0..=200)
+            .map(|i| {
+                let x = f64::from(i);
+                (x, if i % 2 == 0 { 0.6 } else { -0.6 })
+            })
+            .collect();
+        let smooth = smooth_stroke(&jittery, 0.5);
+        assert_eq!(smooth.first(), jittery.first());
+        assert_eq!(smooth.last(), jittery.last());
+        assert!(smooth.len() < 20, "{} points", smooth.len());
+        let worst = smooth[1..smooth.len() - 1]
+            .iter()
+            .map(|p| p.1.abs())
+            .fold(0.0, f64::max);
+        assert!(worst < 0.6, "jitter left: {worst}");
+        let spiral: Vec<(f64, f64)> = (0..20_000)
+            .map(|i| {
+                let t = f64::from(i) * 0.01;
+                (t * t.cos() * 10.0, t * t.sin() * 10.0)
+            })
+            .collect();
+        let kept = smooth_stroke(&spiral, 0.01);
+        assert!(kept.len() <= MAX_STROKE_POINTS, "{}", kept.len());
+        assert_eq!(kept.first(), spiral.first());
+        assert_eq!(kept.last(), spiral.last());
+        assert_eq!(smooth_stroke(&[(1.0, 1.0), (2.0, 2.0)], 0.5).len(), 2);
+    }
+
+    #[test]
+    fn crop_aspects_hold_their_ratio_inside_the_view() {
+        let view = Area::full(400, 300);
+        for aspect in CropAspect::ALL {
+            let Some(ratio) = aspect.ratio() else {
+                continue;
+            };
+            for (a, b) in [
+                ((50.0, 50.0), (390.0, 120.0)),
+                ((350.0, 250.0), (10.0, 240.0)),
+                ((200.0, 150.0), (900.0, 900.0)),
+            ] {
+                let r = aspect_area(a, b, ratio, Some(view));
+                assert!((r.w / r.h - ratio).abs() < 1e-6, "{aspect:?} {r:?}");
+                assert!(r.x >= -1e-9 && r.y >= -1e-9, "{r:?}");
+                assert!(
+                    r.x + r.w <= 400.0 + 1e-9 && r.y + r.h <= 300.0 + 1e-9,
+                    "{r:?}"
+                );
+                assert!(r.contains(a, 1e-6), "the press point stays a corner");
+            }
+            let c = centered_aspect(view, ratio);
+            assert!((c.w / c.h - ratio).abs() < 1e-6);
+            assert!(c.w <= 400.0 + 1e-9 && c.h <= 300.0 + 1e-9);
+            assert!(
+                (c.x + c.w * 0.5 - 200.0).abs() < 1e-9 && (c.y + c.h * 0.5 - 150.0).abs() < 1e-9
+            );
+        }
+        let mut aspect = CropAspect::Free;
+        for _ in 0..CropAspect::ALL.len() {
+            aspect = aspect.next();
+        }
+        assert_eq!(aspect, CropAspect::Free);
+    }
+
+    fn solid(w: i32, h: i32, argb: u32) -> Image {
+        let stride = usize::try_from(w).unwrap_or(0) * 4;
+        let data = std::iter::repeat_n(argb.to_ne_bytes(), usize::try_from(w * h).unwrap_or(0))
+            .flatten()
+            .collect();
+        Image {
+            width: w,
+            height: h,
+            stride,
+            data,
+        }
+    }
+
+    #[test]
+    fn a_placed_picture_keeps_its_shape_unless_shift_frees_it() {
+        let picture = Inserted(Arc::new(solid(40, 20, 0xff00_ff00)));
+        let shape = Shape::Image {
+            area: Area {
+                x: 10.0,
+                y: 10.0,
+                w: 40.0,
+                h: 20.0,
+            },
+            pixels: picture.clone(),
+        };
+        let area_of = |shift| match shape.reshaped(Handle::Corner(3), (90.0, 22.0), shift) {
+            Shape::Image { area, .. } => Some(area),
+            _ => None,
+        };
+        assert!(area_of(false).is_some_and(|a| (a.w / a.h - 2.0).abs() < 1e-9));
+        assert!(area_of(true).is_some_and(|a| (a.w, a.h) == (80.0, 12.0)));
+        let placed = placed_area(&picture.0, Area::full(200, 100));
+        assert!(placed.w <= 100.0 && placed.h <= 50.0);
+        assert!((placed.x + placed.w * 0.5 - 100.0).abs() < 1e-9);
+        let small = placed_area(&solid(10, 10, 0), Area::full(200, 100));
+        assert_eq!((small.w, small.h), (10.0, 10.0), "never scaled up");
+        assert_ne!(picture, Inserted(Arc::new(solid(40, 20, 0xff00_ff00))));
+        assert_eq!(picture, picture.clone());
+    }
+
+    #[test]
+    fn markers_and_pictures_burn_into_the_base_and_stay_out_of_the_studio_marks() -> Res {
+        let img = solid(64, 48, 0xffff_ffff);
+        let snap = Snapshot {
+            marks: vec![
+                mark(Shape::Marker(vec![(4.0, 8.0), (30.0, 8.0)]), SWATCHES[0].1),
+                mark(
+                    Shape::Image {
+                        area: Area {
+                            x: 40.0,
+                            y: 30.0,
+                            w: 16.0,
+                            h: 12.0,
+                        },
+                        pixels: Inserted(Arc::new(solid(8, 6, 0xff00_00ff))),
+                    },
+                    SWATCHES[0].1,
+                ),
+                mark(
+                    Shape::Arrow {
+                        from: (10.0, 40.0),
+                        to: (30.0, 40.0),
+                    },
+                    SWATCHES[1].1,
+                ),
+            ],
+            crop: None,
+        };
+        let items = editable_annotations(&snap, [0, 0, 64, 48]);
+        assert_eq!(
+            items.iter().map(|i| i.kind.as_str()).collect::<Vec<_>>(),
+            ["arrow"]
+        );
+        let mut base = render_pixels(&img, &snap, false)?;
+        assert_eq!(
+            pixel(&mut base, 48, 36),
+            0xff00_00ff,
+            "the picture is in the base"
+        );
+        let marked = pixel(&mut base, 16, 8);
+        assert_ne!(marked, 0xffff_ffff, "the marker is in the base");
+        assert_eq!(
+            pixel(&mut base, 20, 40),
+            0xffff_ffff,
+            "the arrow stays editable"
+        );
+        let mut flat = render_pixels(&img, &snap, true)?;
+        assert_ne!(pixel(&mut flat, 20, 40), 0xffff_ffff);
+        assert!(
+            snap.redactions().is_empty(),
+            "no baked-redaction flag for burns"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_marker_is_translucent_and_even_where_it_crosses_itself() -> Res {
+        let img = solid(64, 48, 0xffff_ffff);
+        let snap = Snapshot {
+            marks: vec![mark(
+                Shape::Marker(vec![(4.0, 20.0), (60.0, 20.0), (60.0, 21.0), (4.0, 21.0)]),
+                SWATCHES[4].1,
+            )],
+            crop: None,
+        };
+        let mut out = render_pixels(&img, &snap, true)?;
+        let p = pixel(&mut out, 30, 20);
+        let g = (p >> 8) & 0xff;
+        assert!(g > 100 && g < 230, "see-through ink, got {p:08x}");
+        assert_eq!(pixel(&mut out, 50, 20), p, "an overlap doesn't darken");
+        Ok(())
+    }
+
+    #[test]
+    fn history_never_drops_the_current_picture_or_the_redo_branch() {
+        let dot = |i: usize| {
+            mark(
+                Shape::Step {
+                    at: (i as f64, 0.0),
+                    n: 1,
+                },
+                SWATCHES[0].1,
+            )
+        };
+        let mut h = History::default();
+        for i in 0..HISTORY_CAP + 40 {
+            h.push(dot(i));
+        }
+        assert_eq!(h.current().marks.len(), HISTORY_CAP + 40);
+        let mut undone = 0;
+        while h.undo() {
+            undone += 1;
+        }
+        assert_eq!(undone, HISTORY_CAP);
+        assert_eq!(
+            h.current().marks.len(),
+            40,
+            "the oldest steps go, never the newest"
+        );
+        let mut redone = 0;
+        while h.redo() {
+            redone += 1;
+        }
+        assert_eq!(redone, HISTORY_CAP);
+        assert_eq!(h.current().marks.len(), HISTORY_CAP + 40);
+        h.undo();
+        h.undo();
+        let before = h.current().clone();
+        let same = h.current().marks[0].clone();
+        assert!(!h.replace(0, same), "a no-op isn't an edit");
+        assert!(!h.restyle(usize::MAX, Restyle::Size(Size::Large)));
+        assert!(!h.remove(usize::MAX));
+        assert!(h.can_redo(), "a no-op keeps the redo branch");
+        assert_eq!(*h.current(), before);
+        assert!(h.redo() && h.redo() && !h.redo());
+        for _ in 0..HISTORY_CAP {
+            h.undo();
+        }
+        for _ in 0..HISTORY_CAP {
+            h.redo();
+        }
+        assert!(h.undo.len() <= HISTORY_CAP);
+    }
+
+    /// Headless pictures of the new marks for review (`REAPER_PROOF_DIR`).
+    mod proof {
+        use super::*;
+
+        fn page(
+            w: i32,
+            h: i32,
+            dark: bool,
+        ) -> std::result::Result<Image, Box<dyn std::error::Error>> {
+            let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h)?;
+            {
+                let cr = cairo::Context::new(&surface)?;
+                let (bg, ink) = if dark { (0.09, 0.78) } else { (0.97, 0.22) };
+                cr.set_source_rgb(bg, bg, bg + 0.01);
+                cr.paint()?;
+                cr.set_source_rgb(ink, ink, ink);
+                for row in 0..9 {
+                    let y = 36.0 + f64::from(row) * 34.0;
+                    let len = 260.0 + f64::from((row * 97) % 300);
+                    glass::rounded_rect(&cr, 40.0, y, len, 10.0, 5.0);
+                    cr.fill()?;
+                }
+            }
+            surface.flush();
+            Ok(Image::from_surface(&surface)?)
+        }
+
+        #[test]
+        fn new_marks_render_on_light_and_dark() -> Res {
+            let Some(dir) = std::env::var_os("REAPER_PROOF_DIR").map(PathBuf::from) else {
+                return Ok(());
+            };
+            fs::create_dir_all(&dir)?;
+            for dark in [false, true] {
+                let img = page(760, 360, dark)?;
+                let picture = Image::from_surface(&{
+                    let s = cairo::ImageSurface::create(cairo::Format::ARgb32, 160, 100)?;
+                    {
+                        let cr = cairo::Context::new(&s)?;
+                        let g = cairo::LinearGradient::new(0.0, 0.0, 160.0, 100.0);
+                        g.add_color_stop_rgb(0.0, 0.36, 0.42, 0.95);
+                        g.add_color_stop_rgb(1.0, 0.95, 0.45, 0.62);
+                        cr.set_source(&g)?;
+                        cr.paint()?;
+                    }
+                    s
+                })?;
+                let wobble: Vec<(f64, f64)> = (0..120)
+                    .map(|i| {
+                        let t = f64::from(i);
+                        (
+                            60.0 + t * 2.6,
+                            108.0 + (t * 0.37).sin() * 1.6 + (t * 2.1).cos() * 0.9,
+                        )
+                    })
+                    .collect();
+                let marks = vec![
+                    mark(Shape::Marker(smooth_stroke(&wobble, 0.5)), SWATCHES[0].1),
+                    mark(
+                        Shape::Line {
+                            from: (40.0, 300.0),
+                            to: constrain(Tool::Line, (40.0, 300.0), (330.0, 210.0)),
+                        },
+                        SWATCHES[1].1,
+                    ),
+                    mark(
+                        Shape::Arrow {
+                            from: (420.0, 300.0),
+                            to: (520.0, 200.0),
+                        },
+                        SWATCHES[3].1,
+                    ),
+                    mark(
+                        Shape::Image {
+                            area: placed_area(&picture, Area::full(760, 360)).inflate(-8.0),
+                            pixels: Inserted(Arc::new(picture.clone())),
+                        },
+                        SWATCHES[0].1,
+                    ),
+                ];
+                let snap = Snapshot { marks, crop: None };
+                let out = flatten(&img, &snap)?;
+                let name = if dark {
+                    "qa-new-marks-dark.png"
+                } else {
+                    "qa-new-marks-light.png"
+                };
+                let mut file = File::create(dir.join(name))?;
+                out.write_to_png(&mut file)?;
+            }
+            Ok(())
+        }
     }
 
     #[test]
@@ -5539,14 +6804,69 @@ mod tests {
             "files outside Reaper are left alone"
         );
         assert_eq!(
-            fs::read(folders.pictures.join("Reaper_20270101_000010.png"))?,
+            fs::read(folders.pictures.join("Screenshot_20270101_000010.png"))?,
             b"fresh"
         );
         assert_eq!(
-            mode(&folders.pictures.join("Reaper_20270101_000010.png"))?,
+            mode(&folders.pictures.join("Screenshot_20270101_000010.png"))?,
             0o644
         );
         assert_eq!(mode(&stored.media)?, 0o600);
+        Ok(())
+    }
+
+    #[test]
+    fn annotate_keeps_the_raw_shot_and_saves_the_edit_over_it_or_beside_it() -> Res {
+        let root = TempDir::new("raw-kept")?;
+        let shot = crate::freeze_shot::tests::shot_folders(&root.0);
+        let folders = Folders {
+            media: shot.media.clone(),
+            pictures: shot.pictures.clone(),
+            umask: 0o022,
+        };
+        let raw = encode_png(&cairo::ImageSurface::create(cairo::Format::ARgb32, 6, 4)?)?;
+        let now = glib::DateTime::from_local(2027, 3, 4, 5, 6, 7.0)?;
+        let source = crate::freeze_shot::store_in(
+            &shot,
+            &raw,
+            &now,
+            crate::freeze_shot::Keep { studio: true },
+        )?;
+        let picture = source.picture.clone().ok_or("picture")?;
+        let media = source.media.clone().ok_or("media")?;
+        assert!(!source.draft, "the raw shot is a real capture");
+        assert!(
+            !discard_draft(&source, &runtime_dir()),
+            "closing the editor keeps the raw shot"
+        );
+        assert_eq!(fs::read(&picture)?, raw);
+
+        let beside = commit_store(
+            b"edit beside",
+            &Source::draft(source.path.clone()),
+            &folders,
+            "20270304_050608",
+            "shot-beside",
+            None,
+        )?;
+        assert!(beside.fresh);
+        assert_ne!(beside.picture, picture);
+        assert_eq!(fs::read(&beside.picture)?, b"edit beside");
+        assert_eq!(fs::read(&picture)?, raw, "Ctrl+Shift+S leaves the raw shot");
+
+        let over = commit_store(
+            b"edit over",
+            &source,
+            &folders,
+            "20270304_050609",
+            "shot-over",
+            None,
+        )?;
+        assert!(!over.fresh);
+        assert_eq!(over.picture, picture, "Ctrl+S saves over the raw shot");
+        assert_eq!(over.media, media);
+        assert_eq!(fs::read(&picture)?, b"edit over");
+        assert_eq!(fs::read(&media)?, b"edit over");
         Ok(())
     }
 

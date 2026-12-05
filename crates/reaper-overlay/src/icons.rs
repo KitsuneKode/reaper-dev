@@ -49,11 +49,14 @@ pub enum Icon {
     Pen,
     TextPill,
     Spotlight,
+    Line,
+    Marker,
+    Image,
 }
 
 #[cfg(test)]
 impl Icon {
-    pub const ALL: [Icon; 37] = [
+    pub const ALL: [Icon; 40] = [
         Icon::GripDots,
         Icon::SourceArea,
         Icon::SourceWindow,
@@ -91,6 +94,9 @@ impl Icon {
         Icon::Pen,
         Icon::TextPill,
         Icon::Spotlight,
+        Icon::Line,
+        Icon::Marker,
+        Icon::Image,
     ];
 }
 
@@ -499,6 +505,35 @@ fn draw_glyph(cr: &cairo::Context, icon: Icon, color: Rgba) -> Result<(), cairo:
             line(cr, 6.25, 7.4, 11.75, 7.4);
             line(cr, 9.0, 7.4, 9.0, 10.85);
             cr.stroke()?;
+        }
+        Icon::Line => {
+            cr.move_to(4.25, 13.75);
+            cr.line_to(13.75, 4.25);
+            cr.stroke()?;
+            dot(cr, 4.0, 14.0, 1.6)?;
+            dot(cr, 14.0, 4.0, 1.6)?;
+        }
+        Icon::Marker => {
+            cr.save()?;
+            cr.set_line_width(3.25);
+            cr.move_to(3.25, 12.25);
+            cr.curve_to(5.5, 8.0, 7.75, 7.75, 8.75, 10.0);
+            cr.curve_to(9.75, 12.25, 12.0, 11.5, 14.75, 6.25);
+            cr.stroke()?;
+            cr.restore()?;
+            line(cr, 3.0, 15.75, 15.0, 15.75);
+            cr.stroke()?;
+        }
+        Icon::Image => {
+            rounded_rect(cr, 2.25, 3.25, 13.5, 11.5, 2.5);
+            cr.stroke()?;
+            cr.move_to(4.75, 12.25);
+            cr.line_to(8.0, 8.75);
+            cr.line_to(10.25, 11.0);
+            cr.line_to(11.75, 9.5);
+            cr.line_to(13.5, 11.5);
+            cr.stroke()?;
+            dot(cr, 11.75, 6.5, 1.3)?;
         }
     }
     Ok(())
