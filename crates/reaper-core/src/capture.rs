@@ -1683,7 +1683,7 @@ fn ffmpeg_encoders(
     found
 }
 
-fn stop_orphaned_recorder(pid: u32) {
+fn stop_orphaned_recorder(pid: u32, identity: Option<&ProcessIdentity>) {
     let signal = |sig: &str| {
         let _ = Command::new("kill")
             .args([sig, &pid.to_string()])
@@ -1693,13 +1693,13 @@ fn stop_orphaned_recorder(pid: u32) {
     };
     signal("-INT");
     let deadline = Instant::now() + Duration::from_secs(10);
-    while is_gsr_pid_alive(pid) && Instant::now() < deadline {
+    while journal_recorder_alive(pid, identity) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(100));
     }
-    if is_gsr_pid_alive(pid) {
+    if journal_recorder_alive(pid, identity) {
         signal("-KILL");
         let deadline = Instant::now() + Duration::from_secs(2);
-        while is_gsr_pid_alive(pid) && Instant::now() < deadline {
+        while journal_recorder_alive(pid, identity) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(50));
         }
     }
@@ -1812,7 +1812,7 @@ fn stop_journal_recorders(meta: &ActiveRecordingSidecar, reclaim_live: bool) -> 
     }
     for (pid, identity) in &live {
         if journal_recorder_alive(*pid, identity.as_ref()) {
-            stop_orphaned_recorder(*pid);
+            stop_orphaned_recorder(*pid, identity.as_ref());
         }
     }
     live.iter()
