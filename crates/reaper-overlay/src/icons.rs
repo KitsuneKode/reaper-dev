@@ -54,11 +54,14 @@ pub enum Icon {
     Image,
     Lock,
     Unlock,
+    ScrollDown,
+    ScrollUp,
+    Check,
 }
 
 #[cfg(test)]
 impl Icon {
-    pub const ALL: [Icon; 42] = [
+    pub const ALL: [Icon; 45] = [
         Icon::GripDots,
         Icon::SourceArea,
         Icon::SourceWindow,
@@ -101,6 +104,9 @@ impl Icon {
         Icon::Image,
         Icon::Lock,
         Icon::Unlock,
+        Icon::ScrollDown,
+        Icon::ScrollUp,
+        Icon::Check,
     ];
 }
 
@@ -559,6 +565,32 @@ fn draw_glyph(cr: &cairo::Context, icon: Icon, color: Rgba) -> Result<(), cairo:
             cr.line_to(6.25, 8.25);
             cr.stroke()?;
             dot(cr, 9.0, 11.85, 1.0)?;
+        }
+        Icon::ScrollDown => {
+            line(cr, 9.0, 3.0, 9.0, 12.25);
+            cr.stroke()?;
+            cr.move_to(5.25, 8.75);
+            cr.line_to(9.0, 12.5);
+            cr.line_to(12.75, 8.75);
+            cr.stroke()?;
+            line(cr, 4.25, 15.25, 13.75, 15.25);
+            cr.stroke()?;
+        }
+        Icon::ScrollUp => {
+            line(cr, 4.25, 2.75, 13.75, 2.75);
+            cr.stroke()?;
+            line(cr, 9.0, 5.75, 9.0, 15.0);
+            cr.stroke()?;
+            cr.move_to(5.25, 9.25);
+            cr.line_to(9.0, 5.5);
+            cr.line_to(12.75, 9.25);
+            cr.stroke()?;
+        }
+        Icon::Check => {
+            cr.move_to(3.75, 9.25);
+            cr.line_to(7.5, 13.0);
+            cr.line_to(14.5, 5.25);
+            cr.stroke()?;
         }
     }
     Ok(())

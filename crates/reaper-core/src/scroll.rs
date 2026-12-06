@@ -13,71 +13,309 @@ pub const MAX_SCROLL_FRAMES: usize = 32;
 pub const MAX_FRAME_EDGE: u32 = 8192;
 pub const MAX_STITCHED_PIXELS: u64 = 128 * 1024 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChromeMask {
+    top: usize,
+    bottom: usize,
+    left: usize,
+    right: usize,
+}
+
+impl ChromeMask {
+    fn full(w: usize, h: usize) -> Self {
+        Self {
+            top: 0,
+            bottom: 0,
+            left: 0,
+            right: w,
+        }
+        .clamped(w, h)
+    }
+
+    fn clamped(self, w: usize, h: usize) -> Self {
+        let max_side = (w * 3) / 8;
+        let left = self.left.min(max_side);
+        let right = self.right.clamp(left + (w / 4).max(1), w);
+        let max_top = (h * 3) / 8;
+        let top = self.top.min(max_top);
+        let max_bot = h.saturating_sub(top).saturating_sub((h / 4).max(16));
+        let bottom = self.bottom.min(max_bot);
+        Self {
+            top,
+            bottom,
+            left,
+            right,
+        }
+    }
+}
+
+fn row_mad(a: &[u8], b: &[u8], w: usize, y: usize, x0: usize, x1: usize) -> f64 {
+    let step = ((x1.saturating_sub(x0)) / 64).max(1);
+    let row = y * w * 4;
+    let mut sum = 0u64;
+    let mut n = 0u64;
+    let mut x = x0;
+    while x < x1 {
+        let i = row + x * 4;
+        if i + 2 < a.len() && i + 2 < b.len() {
+            sum += u64::from(a[i].abs_diff(b[i]))
+                + u64::from(a[i + 1].abs_diff(b[i + 1]))
+                + u64::from(a[i + 2].abs_diff(b[i + 2]));
+            n += 3;
+        }
+        x += step;
+    }
+    if n == 0 {
+        255.0
+    } else {
+        sum as f64 / n as f64
+    }
+}
+
+fn col_mad(a: &[u8], b: &[u8], w: usize, h: usize, x: usize, y0: usize, y1: usize) -> f64 {
+    let step = ((y1.saturating_sub(y0)) / 64).max(1);
+    let mut sum = 0u64;
+    let mut n = 0u64;
+    let mut y = y0;
+    while y < y1 && y < h {
+        let i = (y * w + x) * 4;
+        if i + 2 < a.len() && i + 2 < b.len() {
+            sum += u64::from(a[i].abs_diff(b[i]))
+                + u64::from(a[i + 1].abs_diff(b[i + 1]))
+                + u64::from(a[i + 2].abs_diff(b[i + 2]));
+            n += 3;
+        }
+        y += step;
+    }
+    if n == 0 {
+        255.0
+    } else {
+        sum as f64 / n as f64
+    }
+}
+
+/// Detects static sticky headers, bottom composers/footers, and fixed sidebars
+/// across a sequence of equal-sized frames so overlap matching runs strictly on
+/// the moving scroll viewport (crucial for T3 Code, Electron apps, and modern web pages).
+fn detect_static_chrome(frames: &[RgbaImage]) -> ChromeMask {
+    let Some(first) = frames.first() else {
+        return ChromeMask {
+            top: 0,
+            bottom: 0,
+            left: 0,
+            right: 0,
+        };
+    };
+    let w = first.width as usize;
+    let h = first.height as usize;
+    if frames.len() < 2 || w < 32 || h < 32 {
+        return ChromeMask::full(w, h);
+    }
+    let pairs: Vec<(&RgbaImage, &RgbaImage)> = frames
+        .windows(2)
+        .filter(|pair| pair[0].width == first.width && pair[0].height == first.height
+            && pair[1].width == first.width && pair[1].height == first.height
+            && !frames_nearly_identical(&pair[0].pixels, &pair[1].pixels, first.width, first.height))
+        .take(4)
+        .map(|pair| (&pair[0], &pair[1]))
+        .collect();
+    if pairs.is_empty() {
+        return ChromeMask::full(w, h);
+    }
+
+    let x_mid0 = w / 6;
+    let x_mid1 = (w - x_mid0).max(x_mid0 + 1);
+    let static_thresh = 1.6;
+    let max_top = (h * 3) / 8;
+    let mut top = 0usize;
+    while top < max_top
+        && pairs
+            .iter()
+            .all(|(a, b)| row_mad(&a.pixels, &b.pixels, w, top, x_mid0, x_mid1) < static_thresh)
+    {
+        top += 1;
+    }
+
+    let mut bottom = 0usize;
+    let max_bot = (h * 3) / 8;
+    while bottom < max_bot
+        && top + bottom + 32 < h
+        && pairs.iter().all(|(a, b)| {
+            row_mad(&a.pixels, &b.pixels, w, h - 1 - bottom, x_mid0, x_mid1) < static_thresh
+        })
+    {
+        bottom += 1;
+    }
+
+    let y0 = top;
+    let y1 = h.saturating_sub(bottom);
+    let max_side = (w * 3) / 8;
+    let mut left = 0usize;
+    while left < max_side
+        && pairs
+            .iter()
+            .all(|(a, b)| col_mad(&a.pixels, &b.pixels, w, h, left, y0, y1) < static_thresh)
+    {
+        left += 1;
+    }
+    let mut right_margin = 0usize;
+    while right_margin < max_side
+        && left + right_margin + (w / 4).max(16) < w
+        && pairs.iter().all(|(a, b)| {
+            col_mad(&a.pixels, &b.pixels, w, h, w - 1 - right_margin, y0, y1) < static_thresh
+        })
+    {
+        right_margin += 1;
+    }
+    let mut mask = ChromeMask {
+        top,
+        bottom,
+        left: left.max(w / 20),
+        right: (w - right_margin).min(w.saturating_sub(w / 20)),
+    }
+    .clamped(w, h);
+    // Avoid mistaking blank top/bottom padding on a pure scrolling canvas for sticky chrome
+    // unless there is actual horizontal variation inside the band.
+    if mask.top > 0 && !band_has_structure(&first.pixels, w, 0, mask.top, mask.left, mask.right) {
+        mask.top = 0;
+    }
+    if mask.bottom > 0
+        && !band_has_structure(&first.pixels, w, h - mask.bottom, h, mask.left, mask.right)
+    {
+        mask.bottom = 0;
+    }
+    mask
+}
+
+fn band_has_structure(pixels: &[u8], w: usize, y0: usize, y1: usize, x0: usize, x1: usize) -> bool {
+    if y1 <= y0 + 2 || x1 <= x0 + 2 {
+        return false;
+    }
+    let x_step = ((x1 - x0) / 48).max(1);
+    let y_step = ((y1 - y0) / 16).max(1);
+    let mut edge_sum = 0u64;
+    let mut count = 0u64;
+    let mut y = y0;
+    while y + 1 < y1 {
+        let mut x = x0;
+        while x + 1 < x1 {
+            let i = (y * w + x) * 4;
+            let right = i + 4;
+            let down = ((y + 1) * w + x) * 4;
+            if down + 2 < pixels.len() && right + 2 < pixels.len() {
+                edge_sum += u64::from(pixels[i].abs_diff(pixels[right]))
+                    + u64::from(pixels[i + 1].abs_diff(pixels[right + 1]))
+                    + u64::from(pixels[i].abs_diff(pixels[down]));
+                count += 3;
+            }
+            x += x_step;
+        }
+        y += y_step;
+    }
+    count > 0 && (edge_sum as f64 / count as f64) >= 1.5
+}
+
 /// Finds the vertical overlap (in pixels) between the bottom of `top` and the top of `bottom`
-/// using center-band mean absolute pixel difference (ignoring 10% left/right scrollbar margins).
+/// using gradient-weighted matching inside the scrollable content ROI.
 pub fn find_vertical_overlap(top: &RgbaImage, bottom: &RgbaImage) -> Option<u32> {
     if top.width != bottom.width {
         return None;
     }
-    overlap_rows(
+    let w = top.width as usize;
+    let x0 = (w / 10).min(w.saturating_sub(1));
+    let x1 = (w - x0).max(x0 + 1);
+    overlap_rows_roi(
         &top.pixels,
-        top.height,
+        top.height as usize,
         &bottom.pixels,
-        bottom.height,
-        top.width,
+        bottom.height as usize,
+        w,
+        x0,
+        x1,
+        0,
+        top.height as usize,
+        0,
+        bottom.height as usize,
     )
 }
 
-fn overlap_rows(top: &[u8], top_h: u32, bottom: &[u8], bottom_h: u32, width: u32) -> Option<u32> {
-    if width == 0 || top_h < 16 || bottom_h < 16 {
+#[allow(clippy::too_many_arguments)]
+fn overlap_rows_roi(
+    top: &[u8],
+    top_h: usize,
+    bottom: &[u8],
+    bottom_h: usize,
+    w: usize,
+    x0: usize,
+    x1: usize,
+    top_y0: usize,
+    top_y1: usize,
+    bot_y0: usize,
+    bot_y1: usize,
+) -> Option<u32> {
+    let th = top_y1.saturating_sub(top_y0).min(top_h.saturating_sub(top_y0));
+    let bh = bot_y1.saturating_sub(bot_y0).min(bottom_h.saturating_sub(bot_y0));
+    if w == 0 || th < 16 || bh < 16 || x1 <= x0 {
         return None;
     }
-    let w = width as usize;
-    let th = top_h as usize;
-    let bh = bottom_h as usize;
-    let min_overlap = 24usize.min(th / 2).min(bh / 2);
-    let max_overlap = (th.min(bh) * 9 / 10).max(min_overlap);
+    let min_overlap = 20usize.min(th / 2).min(bh / 2);
+    let max_overlap = th.min(bh).saturating_sub(4).max(min_overlap);
     if min_overlap == 0 || max_overlap < min_overlap {
         return None;
     }
-    // Skip outer 10% margins so moving scrollbars don't confuse overlap matching.
-    let x0 = (w / 10).min(w.saturating_sub(1));
-    let x1 = (w - x0).max(x0 + 1);
-    let x_step = ((x1 - x0) / 64).max(1);
+    let x_step = ((x1 - x0) / 72).max(1);
 
+    // Prefer high-texture matches; score blends raw MAD with gradient-weighted MAD so
+    // flat dark/white margins cannot steal the match from real text lines.
     let mut best_overlap: Option<(usize, f64)> = None;
     for overlap in min_overlap..=max_overlap {
-        let band_rows = overlap.min(48);
+        let band_rows = overlap.min(56);
         let row_step = (overlap / band_rows).max(1);
         let mut diff_sum: u64 = 0;
         let mut samples: u64 = 0;
-        let top_start = th - overlap;
+        let mut w_diff_sum: u64 = 0;
+        let mut w_sum: u64 = 0;
+        let top_start = top_y1 - overlap;
         let mut r = 0usize;
         while r < overlap {
             let tr = (top_start + r) * w * 4;
-            let br = r * w * 4;
+            let br = (bot_y0 + r) * w * 4;
             let mut x = x0;
-            while x < x1 {
+            while x + 1 < x1 {
                 let ti = tr + x * 4;
                 let bi = br + x * 4;
-                if ti + 2 < top.len() && bi + 2 < bottom.len() {
-                    diff_sum += u64::from(top[ti].abs_diff(bottom[bi]))
+                if ti + 6 < top.len() && bi + 6 < bottom.len() {
+                    let d = u64::from(top[ti].abs_diff(bottom[bi]))
                         + u64::from(top[ti + 1].abs_diff(bottom[bi + 1]))
                         + u64::from(top[ti + 2].abs_diff(bottom[bi + 2]));
+                    let g_top = u64::from(top[ti].abs_diff(top[ti + 4]))
+                        + u64::from(top[ti + 1].abs_diff(top[ti + 5]))
+                        + u64::from(top[ti + 2].abs_diff(top[ti + 6]));
+                    let g_bot = u64::from(bottom[bi].abs_diff(bottom[bi + 4]))
+                        + u64::from(bottom[bi + 1].abs_diff(bottom[bi + 5]))
+                        + u64::from(bottom[bi + 2].abs_diff(bottom[bi + 6]));
+                    let weight = 1 + (g_top.max(g_bot) / 24).min(6);
+                    diff_sum += d;
                     samples += 3;
+                    w_diff_sum += d * weight;
+                    w_sum += 3 * weight;
                 }
                 x += x_step;
             }
             r += row_step;
         }
-        if samples == 0 {
+        if samples == 0 || w_sum == 0 {
             continue;
         }
         let mad = diff_sum as f64 / samples as f64;
-        if mad < 8.5 {
+        let wmad = w_diff_sum as f64 / w_sum as f64;
+        if mad < 9.0 && wmad < 12.0 {
+            let score = mad * 0.45 + wmad * 0.55;
             match best_overlap {
-                None => best_overlap = Some((overlap, mad)),
-                Some((_, best_mad)) if mad <= best_mad => best_overlap = Some((overlap, mad)),
+                None => best_overlap = Some((overlap, score)),
+                Some((_, best_score)) if score < best_score - 0.05 => {
+                    best_overlap = Some((overlap, score));
+                }
                 _ => {}
             }
         }
@@ -90,23 +328,43 @@ struct Stitcher {
     height: u32,
     pixels: Vec<u8>,
     max_pixels: u64,
+    chrome: ChromeMask,
+    footer: Option<Vec<u8>>,
 }
 
 impl Stitcher {
-    fn new(first: RgbaImage) -> Result<Self, String> {
-        Self::with_limit(first, MAX_STITCHED_PIXELS)
+    #[cfg(test)]
+    fn with_limit(first: RgbaImage, max_pixels: u64) -> Result<Self, String> {
+        let chrome = ChromeMask::full(first.width as usize, first.height as usize);
+        Self::with_limit_and_chrome(first, max_pixels, chrome)
     }
 
-    fn with_limit(first: RgbaImage, max_pixels: u64) -> Result<Self, String> {
+    fn with_limit_and_chrome(
+        mut first: RgbaImage,
+        max_pixels: u64,
+        chrome: ChromeMask,
+    ) -> Result<Self, String> {
         if first.width == 0 || first.height == 0 {
             return Err("empty frame dimensions".into());
         }
         check_frame_buffer(&first)?;
+        let chrome = chrome.clamped(first.width as usize, first.height as usize);
+        let row_bytes = first.width as usize * 4;
+        let footer = if chrome.bottom > 0 && (first.height as usize) > chrome.bottom {
+            let keep_h = first.height as usize - chrome.bottom;
+            let tail = first.pixels.split_off(keep_h * row_bytes);
+            first.height = keep_h as u32;
+            Some(tail)
+        } else {
+            None
+        };
         Ok(Self {
             width: first.width,
             height: first.height,
             pixels: first.pixels,
             max_pixels,
+            chrome,
+            footer,
         })
     }
 
@@ -118,44 +376,77 @@ impl Stitcher {
             ));
         }
         check_frame_buffer(next)?;
-        let row_bytes = self.width as usize * 4;
-        let tail_rows = self.height.min(next.height);
-        let tail_start = (self.height - tail_rows) as usize * row_bytes;
-        if tail_rows == next.height
-            && frames_nearly_identical(
+        let w = self.width as usize;
+        let row_bytes = w * 4;
+        let nh = next.height as usize;
+        let top_cut = self.chrome.top.min(nh.saturating_sub(1));
+        let bot_cut = self.chrome.bottom.min(nh.saturating_sub(top_cut + 1));
+        let content_end = nh - bot_cut;
+        let content_h = content_end.saturating_sub(top_cut);
+        if content_h == 0 {
+            return Ok(());
+        }
+        if bot_cut > 0 {
+            self.footer = Some(next.pixels[content_end * row_bytes..].to_vec());
+        }
+        let tail_rows = (self.height as usize).min(content_h);
+        let tail_start = (self.height as usize - tail_rows) * row_bytes;
+        let next_slice = &next.pixels[top_cut * row_bytes..content_end * row_bytes];
+        if tail_rows == content_h
+            && frames_nearly_identical_roi(
                 &self.pixels[tail_start..],
-                &next.pixels,
-                self.width,
-                next.height,
+                next_slice,
+                w,
+                content_h,
+                self.chrome.left,
+                self.chrome.right,
             )
         {
             return Ok(());
         }
-        let overlap = overlap_rows(
+        let overlap = overlap_rows_roi(
             &self.pixels[tail_start..],
             tail_rows,
-            &next.pixels,
-            next.height,
-            self.width,
+            next_slice,
+            content_h,
+            w,
+            self.chrome.left,
+            self.chrome.right,
+            0,
+            tail_rows,
+            0,
+            content_h,
         )
-        .unwrap_or(0);
-        if overlap >= next.height {
+        .unwrap_or(0) as usize;
+        if overlap >= content_h {
             return Ok(());
         }
-        let append_rows = next.height - overlap;
-        let new_height = self.height.saturating_add(append_rows);
-        if u64::from(new_height) * u64::from(self.width) > self.max_pixels {
+        let append_rows = content_h - overlap;
+        let footer_rows = self
+            .footer
+            .as_ref()
+            .map_or(0, |f| f.len() / row_bytes) as u32;
+        let new_height = self.height.saturating_add(append_rows as u32);
+        if u64::from(new_height.saturating_add(footer_rows)) * u64::from(self.width)
+            > self.max_pixels
+        {
             return Err("stitched screenshot is too large".into());
         }
-        let start_byte = overlap as usize * row_bytes;
-        let end_byte = start_byte + append_rows as usize * row_bytes;
-        self.pixels
-            .extend_from_slice(&next.pixels[start_byte..end_byte]);
+        let start_byte = overlap * row_bytes;
+        let end_byte = start_byte + append_rows * row_bytes;
+        self.pixels.extend_from_slice(&next_slice[start_byte..end_byte]);
         self.height = new_height;
         Ok(())
     }
 
-    fn finish(self) -> RgbaImage {
+    fn finish(mut self) -> RgbaImage {
+        if let Some(footer) = self.footer.take() {
+            let row_bytes = self.width as usize * 4;
+            if row_bytes > 0 {
+                self.height = self.height.saturating_add((footer.len() / row_bytes) as u32);
+                self.pixels.extend_from_slice(&footer);
+            }
+        }
         RgbaImage {
             width: self.width,
             height: self.height,
@@ -165,13 +456,23 @@ impl Stitcher {
 }
 
 fn frames_nearly_identical(a: &[u8], b: &[u8], width: u32, height: u32) -> bool {
-    if a.len() != b.len() || width == 0 || height == 0 {
-        return false;
-    }
     let w = width as usize;
-    let h = height as usize;
     let x0 = (w / 10).min(w.saturating_sub(1));
     let x1 = (w - x0).max(x0 + 1);
+    frames_nearly_identical_roi(a, b, w, height as usize, x0, x1)
+}
+
+fn frames_nearly_identical_roi(
+    a: &[u8],
+    b: &[u8],
+    w: usize,
+    h: usize,
+    x0: usize,
+    x1: usize,
+) -> bool {
+    if a.len() != b.len() || w == 0 || h == 0 || x1 <= x0 {
+        return false;
+    }
     let x_step = ((x1 - x0) / 48).max(1);
     let y_step = (h / 48).max(1);
     let mut diff_sum: u64 = 0;
@@ -192,7 +493,7 @@ fn frames_nearly_identical(a: &[u8], b: &[u8], width: u32, height: u32) -> bool 
         }
         y += y_step;
     }
-    samples > 0 && (diff_sum as f64 / samples as f64) < 3.0
+    samples > 0 && (diff_sum as f64 / samples as f64) < 2.2
 }
 
 fn check_frame_buffer(img: &RgbaImage) -> Result<(), String> {
@@ -208,7 +509,9 @@ pub fn stitch_vertical_frames(frames: &[RgbaImage]) -> Result<RgbaImage, String>
     let Some(first) = frames.first() else {
         return Err("at least one frame is required to stitch".into());
     };
-    let mut stitcher = Stitcher::new(first.clone())?;
+    let chrome = detect_static_chrome(frames);
+    let mut stitcher =
+        Stitcher::with_limit_and_chrome(first.clone(), MAX_STITCHED_PIXELS, chrome)?;
     for next in &frames[1..] {
         stitcher.push(next)?;
     }
@@ -327,7 +630,8 @@ fn encode_png_rgba(img: &RgbaImage, out_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Decodes an ordered list of screenshot files, stitches vertical overlaps, and writes a PNG.
+/// Decodes an ordered list of screenshot files in parallel, stitches vertical overlaps
+/// (masking sticky headers, footers, and fixed sidebars), and writes a PNG.
 pub fn stitch_png_files(
     inputs: &[impl AsRef<Path>],
     out_path: &Path,
@@ -340,17 +644,27 @@ pub fn stitch_png_files(
             "at most {MAX_SCROLL_FRAMES} scroll frames can be stitched"
         ));
     }
-    let mut stitcher: Option<Stitcher> = None;
-    for path in inputs {
-        let frame = decode_png_rgba(path.as_ref())?;
-        match stitcher.as_mut() {
-            Some(s) => s.push(&frame)?,
-            None => stitcher = Some(Stitcher::new(frame)?),
+    let paths: Vec<&Path> = inputs.iter().map(AsRef::as_ref).collect();
+    let mut frames: Vec<RgbaImage> = Vec::with_capacity(paths.len());
+    for chunk in paths.chunks(8) {
+        let decoded: Vec<Result<RgbaImage, String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|path| scope.spawn(move || decode_png_rgba(path)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| match h.join() {
+                    Ok(res) => res,
+                    Err(_) => Err("scroll frame decoder thread panicked".into()),
+                })
+                .collect()
+        });
+        for res in decoded {
+            frames.push(res?);
         }
     }
-    let stitched = stitcher
-        .ok_or_else(|| "no screenshot frames provided".to_string())?
-        .finish();
+    let stitched = stitch_vertical_frames(&frames)?;
     encode_png_rgba(&stitched, out_path)?;
     Ok((stitched.width, stitched.height))
 }
@@ -436,5 +750,58 @@ mod tests {
         let many = vec!["/nonexistent.png"; MAX_SCROLL_FRAMES + 1];
         assert!(stitch_png_files(&many, Path::new("/nonexistent/out.png"))
             .is_err_and(|e| e.contains("at most")));
+    }
+
+    #[test]
+    fn stitcher_masks_sticky_header_composer_footer_and_wide_sidebar() {
+        let width = 120u32;
+        let frame_h = 120u32;
+        let header_h = 18u32;
+        let footer_h = 20u32;
+        let sidebar_w = 30u32; // 25% wide, like T3 Code's left thread list
+        let content_h = frame_h - header_h - footer_h; // 82
+        let page = synthetic_stripe_page(width, 260);
+
+        let build_frame = |scroll_y: u32| -> RgbaImage {
+            let mut px = vec![0u8; width as usize * frame_h as usize * 4];
+            for y in 0..frame_h {
+                for x in 0..width {
+                    let dst = (y as usize * width as usize + x as usize) * 4;
+                    if y < header_h {
+                        px[dst] = ((x * 5 + 30) % 250) as u8;
+                        px[dst + 1] = 40;
+                        px[dst + 2] = 60;
+                        px[dst + 3] = 255;
+                    } else if y >= frame_h - footer_h {
+                        px[dst] = 28;
+                        px[dst + 1] = ((x * 3 + 50) % 240) as u8;
+                        px[dst + 2] = 45;
+                        px[dst + 3] = 255;
+                    } else if x < sidebar_w {
+                        px[dst] = 20;
+                        px[dst + 1] = 24;
+                        px[dst + 2] = ((y * 3) % 200) as u8;
+                        px[dst + 3] = 255;
+                    } else {
+                        let py = scroll_y + (y - header_h);
+                        let src = (py as usize * width as usize + x as usize) * 4;
+                        px[dst..dst + 4].copy_from_slice(&page[src..src + 4]);
+                    }
+                }
+            }
+            RgbaImage {
+                width,
+                height: frame_h,
+                pixels: px,
+            }
+        };
+
+        // Small scroll (6 px, <10% of frame) and normal scroll (40 px)
+        let f1 = build_frame(0);
+        let f2 = build_frame(6);
+        let f3 = build_frame(46);
+        let stitched = stitch_vertical_frames(&[f1, f2, f3]).unwrap();
+        // Expected height = header (18) + content (82 + 6 + 40 = 128) + footer (20) = 166
+        assert_eq!(stitched.height, header_h + content_h + 46 + footer_h);
     }
 }

@@ -55,7 +55,9 @@ pub fn links_path(media: &Path) -> PathBuf {
 pub fn write_links(media: &Path, links: &Links) -> io::Result<()> {
     let path = links_path(media);
     let text = serde_json::to_vec(links).map_err(io::Error::other)?;
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp{}-{seq}", std::process::id()));
     let written = (|| {
         let mut file = File::options()
             .write(true)

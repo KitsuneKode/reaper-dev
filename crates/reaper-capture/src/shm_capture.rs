@@ -280,6 +280,8 @@ fn pick_shm_format(supported: &[wl_shm::Format]) -> Option<wl_shm::Format> {
 }
 
 fn create_shm_file(byte_len: usize) -> Result<fs::File> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
@@ -288,18 +290,30 @@ fn create_shm_file(byte_len: usize) -> Result<fs::File> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let path = base.join(format!(".reaper-shm-{pid}-{nanos}"));
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .with_context(|| format!("create shm backing file {}", path.display()))?;
-    let _ = fs::remove_file(&path);
-    file.set_len(byte_len as u64)
-        .context("size shm backing file")?;
-    Ok(file)
+    for _ in 0..8 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = base.join(format!(".reaper-shm-{pid}-{nanos}-{seq}"));
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(file) => {
+                let _ = fs::remove_file(&path);
+                file.set_len(byte_len as u64)
+                    .context("size shm backing file")?;
+                return Ok(file);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("create shm backing file {}", path.display()))
+            }
+        }
+    }
+    bail!("could not allocate unique shm backing file")
 }
 
 #[inline]

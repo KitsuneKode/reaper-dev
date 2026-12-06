@@ -1,5 +1,6 @@
 pub mod dmabuf_probe;
 pub mod shm_capture;
+pub mod virtual_scroll;
 pub mod wayland_probe;
 
 use serde::{Deserialize, Serialize};

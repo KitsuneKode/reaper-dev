@@ -1825,20 +1825,29 @@ pub(crate) fn store_in(
 const CLIPBOARD_BUDGET: Duration = Duration::from_secs(3);
 
 fn copy_bytes(mime: &str, bytes: &[u8]) -> Result<()> {
+    // Write to an unlinked temp fd instead of a 64 KB pipe so a slow or hung
+    // `wl-copy` can never block `write_all` before `wait_within` enforces the budget.
+    let mut temp = TempCapture::new()?;
+    let tmp_file = temp.0.join("clip.bin");
+    {
+        let mut f = fs::File::options()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp_file)
+            .context("create wl-copy staging file")?;
+        f.write_all(bytes).context("stage wl-copy input")?;
+    }
+    let reader = fs::File::open(&tmp_file).context("open wl-copy staging file")?;
     let mut child = Command::new("wl-copy")
         .args(["--type", mime])
-        .stdin(Stdio::piped())
+        .stdin(Stdio::from(reader))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .context("start wl-copy")?;
-    let written = child
-        .stdin
-        .take()
-        .ok_or_else(|| anyhow!("wl-copy has no input pipe"))
-        .and_then(|mut stdin| stdin.write_all(bytes).context("write wl-copy input"));
     let status = wait_within(&mut child, CLIPBOARD_BUDGET);
-    written?;
+    let _ = &mut temp;
     if !status?.success() {
         bail!("wl-copy failed");
     }
@@ -2126,7 +2135,8 @@ impl ScrollRegion {
 }
 
 const SCROLL_HUD_BAND: i32 = 96;
-const SCROLL_SETTLE: Duration = Duration::from_millis(150);
+const SCROLL_SETTLE: Duration = Duration::from_millis(180);
+const SCROLL_AUTO_SETTLE: Duration = Duration::from_millis(290);
 const SCROLL_MAX_FRAMES: usize = 32;
 
 fn scroll_hud_placement(region: ScrollRegion, monitor: (i32, i32, i32, i32)) -> (Edge, bool) {
@@ -2163,6 +2173,78 @@ fn grim_scroll_frame(region: ScrollRegion, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Places the pointer inside the scrollable content area (slightly right of center
+/// to dodge left sidebars like T3 Code's thread list or docs navs) and emits native
+/// Wayland wheel ticks via `zwlr_virtual_pointer_v1`.
+fn auto_scroll_step(region: ScrollRegion, down: bool) -> Result<()> {
+    let cx = region.x + (region.w * 58) / 100;
+    let cy = region.y + region.h / 2;
+    let _ = Command::new("hyprctl")
+        .args(["dispatch", "movecursor", &cx.to_string(), &cy.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    std::thread::sleep(Duration::from_millis(12));
+    reaper_capture::virtual_scroll::inject_vertical_wheel(down, 5)
+}
+
+/// Fast byte-level check on two captured PNGs to detect when auto-scroll reaches
+/// the true top or bottom of a page/thread without waiting on ffmpeg.
+fn scroll_frames_same(prev: &Path, curr: &Path) -> bool {
+    let (Ok(a), Ok(b)) = (fs::read(prev), fs::read(curr)) else {
+        return false;
+    };
+    if a == b {
+        return true;
+    }
+    let (Ok(mut sa), Ok(mut sb)) = (
+        fs::File::open(prev).and_then(|mut f| {
+            cairo::ImageSurface::create_from_png(&mut f).map_err(std::io::Error::other)
+        }),
+        fs::File::open(curr).and_then(|mut f| {
+            cairo::ImageSurface::create_from_png(&mut f).map_err(std::io::Error::other)
+        }),
+    ) else {
+        return false;
+    };
+    if sa.width() != sb.width() || sa.height() != sb.height() {
+        return false;
+    }
+    let w = sa.width() as usize;
+    let h = sa.height() as usize;
+    let stride_a = sa.stride() as usize;
+    let stride_b = sb.stride() as usize;
+    let (Ok(bytes_a), Ok(bytes_b)) = (sa.data(), sb.data()) else {
+        return false;
+    };
+    let x0 = w / 5;
+    let x1 = (w - x0).max(x0 + 1);
+    let y0 = h / 5;
+    let y1 = (h - y0).max(y0 + 1);
+    let xs = ((x1 - x0) / 36).max(1);
+    let ys = ((y1 - y0) / 36).max(1);
+    let mut sum = 0u64;
+    let mut count = 0u64;
+    let mut y = y0;
+    while y < y1 {
+        let mut x = x0;
+        while x < x1 {
+            let ia = y * stride_a + x * 4;
+            let ib = y * stride_b + x * 4;
+            if ia + 2 < bytes_a.len() && ib + 2 < bytes_b.len() {
+                sum += u64::from(bytes_a[ia].abs_diff(bytes_b[ib]))
+                    + u64::from(bytes_a[ia + 1].abs_diff(bytes_b[ib + 1]))
+                    + u64::from(bytes_a[ia + 2].abs_diff(bytes_b[ib + 2]));
+                count += 3;
+            }
+            x += xs;
+        }
+        y += ys;
+    }
+    count > 0 && (sum as f64 / count as f64) < 1.8
+}
+
 async fn capture_scroll_frame(
     win: &ApplicationWindow,
     hide_hud: bool,
@@ -2170,7 +2252,7 @@ async fn capture_scroll_frame(
     dest: PathBuf,
 ) -> Result<PathBuf> {
     if hide_hud {
-        win.set_opacity(0.0);
+        win.set_visible(false);
         glib::timeout_future(SCROLL_SETTLE).await;
     }
     let out = dest.clone();
@@ -2179,7 +2261,7 @@ async fn capture_scroll_frame(
         .map_err(|_| anyhow!("scroll capture worker stopped"))
         .and_then(|r| r);
     if hide_hud {
-        win.set_opacity(1.0);
+        win.set_visible(true);
     }
     res.map(|()| dest)
 }
@@ -2208,6 +2290,7 @@ fn open_scroll_hud(
         .resizable(false)
         .build();
     win.add_css_class("reaper-window");
+    win.add_css_class("reaper-scroll-window");
     crate::current_theme().apply_class(&win);
     win.init_layer_shell();
     win.set_monitor(Some(monitor));
@@ -2218,36 +2301,86 @@ fn open_scroll_hud(
     win.set_exclusive_zone(-1);
     win.set_keyboard_mode(KeyboardMode::None);
 
-    let bar = GtkBox::new(Orientation::Horizontal, 8);
-    bar.add_css_class("toast-card");
-    bar.set_margin_top(6);
-    bar.set_margin_bottom(6);
-    bar.set_margin_start(10);
-    bar.set_margin_end(10);
+    let bar = GtkBox::new(Orientation::Horizontal, 2);
+    bar.add_css_class("pill-body");
+    bar.set_valign(Align::Center);
 
-    let status_lbl = Label::new(Some("Scroll · 1 frame"));
+    let live = GtkBox::new(Orientation::Horizontal, 7);
+    live.add_css_class("pill-live");
+    let live_dot = GtkBox::new(Orientation::Horizontal, 0);
+    live_dot.add_css_class("pill-live-dot");
+    live_dot.add_css_class("is-paused");
+    live_dot.set_valign(Align::Center);
+    let status_lbl = Label::new(Some("1 frame"));
     status_lbl.add_css_class("pill-timer");
-    let capture_btn = Button::with_label("+ Capture frame");
-    capture_btn.add_css_class("pill-btn");
-    let done_btn = Button::with_label("Done");
-    done_btn.add_css_class("pill-cta");
-    let cancel_btn = Button::with_label("Cancel");
-    cancel_btn.add_css_class("pill-btn");
+    live.append(&live_dot);
+    live.append(&status_lbl);
 
-    bar.append(&status_lbl);
+    let (auto_down_btn, _) = crate::pill_button(
+        crate::icons::Icon::ScrollDown,
+        "Auto-scroll down",
+        "Scrolls to the bottom automatically and captures each screen",
+    );
+    let (auto_up_btn, _) = crate::pill_button(
+        crate::icons::Icon::ScrollUp,
+        "Auto-scroll up",
+        "Scrolls to the top automatically (stitched top-to-bottom)",
+    );
+    let (pause_btn, _) = crate::pill_button(
+        crate::icons::Icon::Pause,
+        "Pause auto-scroll",
+        "Stop scrolling here so you can review or click Done",
+    );
+    pause_btn.set_visible(false);
+    let (capture_btn, _) = crate::pill_button(
+        crate::icons::Icon::Screenshot,
+        "Capture frame",
+        "Manually add the current view (+1 frame)",
+    );
+    let (cancel_btn, _) = crate::pill_button(
+        crate::icons::Icon::Close,
+        "Cancel",
+        "Discard this scroll capture",
+    );
+    cancel_btn.add_css_class("pill-fold");
+
+    let done_icon = crate::icons::IconView::new(crate::icons::Icon::Check);
+    let done_lbl = Label::new(Some("Done"));
+    done_lbl.add_css_class("pill-cta-label");
+    let done_btn = crate::cta_button(&crate::theme_cell(), done_icon.widget(), &done_lbl);
+    done_btn.update_property(&[gtk4::accessible::Property::Label("Done")]);
+    crate::attach_custom_tooltip(
+        &done_btn,
+        "Stitch & copy",
+        "Stitches all captured frames, copies to clipboard, and saves",
+    );
+
+    bar.append(&live);
+    bar.append(&crate::divider());
+    bar.append(&auto_down_btn);
+    bar.append(&auto_up_btn);
+    bar.append(&pause_btn);
     bar.append(&capture_btn);
+    bar.append(&crate::divider());
     bar.append(&done_btn);
     bar.append(&cancel_btn);
-    win.set_child(Some(&bar));
+
+    let surface = crate::glass::glass_surface(&bar, crate::glass::PILL_HEIGHT / 2.0, &crate::theme_cell());
+    win.set_child(Some(&surface));
 
     let frames: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
     let working = Rc::new(Cell::new(true));
+    let auto_running = Rc::new(Cell::new(false));
+    let reversed_order = Rc::new(Cell::new(false));
+    let stitching = Rc::new(Cell::new(false));
     let temp_dir = Rc::new(dir);
     let cleanup: Rc<dyn Fn()> = {
         let busy = RefCell::new(Some(crate::BusyGuard::new()));
         let pending = Rc::clone(pending);
         let temp_dir = Rc::clone(&temp_dir);
+        let auto_running = Rc::clone(&auto_running);
         Rc::new(move || {
+            auto_running.set(false);
             if busy.borrow_mut().take().is_some() {
                 let _ = fs::remove_dir_all(temp_dir.as_ref());
                 pending.set(false);
@@ -2255,11 +2388,145 @@ fn open_scroll_hud(
         })
     };
 
+    let set_auto_ui: Rc<dyn Fn(bool)> = {
+        let live_dot = live_dot.clone();
+        let auto_down_btn = auto_down_btn.clone();
+        let auto_up_btn = auto_up_btn.clone();
+        let pause_btn = pause_btn.clone();
+        let capture_btn = capture_btn.clone();
+        let done_btn = done_btn.clone();
+        let frames = Rc::clone(&frames);
+        Rc::new(move |running| {
+            if running {
+                live_dot.remove_css_class("is-paused");
+            } else {
+                live_dot.add_css_class("is-paused");
+            }
+            auto_down_btn.set_visible(!running);
+            auto_up_btn.set_visible(!running);
+            pause_btn.set_visible(running);
+            let under_cap = frames.borrow().len() < SCROLL_MAX_FRAMES;
+            auto_down_btn.set_sensitive(!running && under_cap);
+            auto_up_btn.set_sensitive(!running && under_cap);
+            capture_btn.set_sensitive(!running && under_cap);
+            done_btn.set_sensitive(!running);
+        })
+    };
+
+    {
+        let auto_running = Rc::clone(&auto_running);
+        let status_lbl = status_lbl.clone();
+        let frames = Rc::clone(&frames);
+        pause_btn.connect_clicked(move |_| {
+            auto_running.set(false);
+            let n = frames.borrow().len();
+            status_lbl.set_text(&format!("{n} frames · paused"));
+        });
+    }
+
+    for (btn, down) in [(&auto_down_btn, true), (&auto_up_btn, false)] {
+        let frames = Rc::clone(&frames);
+        let working = Rc::clone(&working);
+        let auto_running = Rc::clone(&auto_running);
+        let reversed_order = Rc::clone(&reversed_order);
+        let temp_dir = Rc::clone(&temp_dir);
+        let status_lbl = status_lbl.clone();
+        let set_auto_ui = Rc::clone(&set_auto_ui);
+        let win_w = win.downgrade();
+        btn.connect_clicked(move |_| {
+            if working.get() || auto_running.get() || frames.borrow().len() >= SCROLL_MAX_FRAMES {
+                return;
+            }
+            auto_running.set(true);
+            working.set(true);
+            if !down {
+                reversed_order.set(true);
+            }
+            set_auto_ui(true);
+            let arrow = if down { "↓" } else { "↑" };
+            let frames = Rc::clone(&frames);
+            let working = Rc::clone(&working);
+            let auto_running = Rc::clone(&auto_running);
+            let temp_dir = Rc::clone(&temp_dir);
+            let status_lbl = status_lbl.clone();
+            let set_auto_ui = Rc::clone(&set_auto_ui);
+            let win_w = win_w.clone();
+            glib::spawn_future_local(async move {
+                let mut same_streak = 0u8;
+                while auto_running.get() && frames.borrow().len() < SCROLL_MAX_FRAMES {
+                    let Some(win) = win_w.upgrade() else {
+                        break;
+                    };
+                    let n = frames.borrow().len();
+                    status_lbl.set_text(&format!("{n} · auto {arrow}"));
+                    let scrolled = gio::spawn_blocking(move || auto_scroll_step(region, down))
+                        .await
+                        .map_err(|_| anyhow!("scroll injector stopped"))
+                        .and_then(|r| r);
+                    if let Err(err) = scrolled {
+                        eprintln!("reaper-overlay: auto-scroll failed: {err:#}");
+                        status_lbl.set_text("Scroll manually, then +1");
+                        break;
+                    }
+                    glib::timeout_future(SCROLL_AUTO_SETTLE).await;
+                    if !auto_running.get() {
+                        break;
+                    }
+                    let next_idx = frames.borrow().len() + 1;
+                    let dest = temp_dir.join(format!("frame-{next_idx:02}.png"));
+                    let cap = capture_scroll_frame(&win, hide_hud, region, dest).await;
+                    match cap {
+                        Ok(path) => {
+                            let prev = frames.borrow().last().cloned();
+                            let same = match prev {
+                                Some(prev_path) => {
+                                    let curr_path = path.clone();
+                                    gio::spawn_blocking(move || {
+                                        scroll_frames_same(&prev_path, &curr_path)
+                                    })
+                                    .await
+                                    .unwrap_or(false)
+                                }
+                                None => false,
+                            };
+                            if same {
+                                let _ = fs::remove_file(&path);
+                                same_streak = same_streak.saturating_add(1);
+                                if same_streak >= 2 {
+                                    let total = frames.borrow().len();
+                                    status_lbl.set_text(&format!(
+                                        "{total} frames · reached {}",
+                                        if down { "bottom" } else { "top" }
+                                    ));
+                                    break;
+                                }
+                            } else {
+                                same_streak = 0;
+                                sfx::play(Sound::Shutter);
+                                frames.borrow_mut().push(path);
+                                let total = frames.borrow().len();
+                                status_lbl.set_text(&format!("{total} · auto {arrow}"));
+                            }
+                        }
+                        Err(_) => {
+                            status_lbl.set_text("Capture failed · stopped");
+                            break;
+                        }
+                    }
+                }
+                auto_running.set(false);
+                working.set(false);
+                set_auto_ui(false);
+            });
+        });
+    }
+
     {
         let frames = Rc::clone(&frames);
         let working = Rc::clone(&working);
         let temp_dir = Rc::clone(&temp_dir);
         let status_lbl = status_lbl.clone();
+        let set_auto_ui = Rc::clone(&set_auto_ui);
         let capture_btn_c = capture_btn.clone();
         let done_btn_c = done_btn.clone();
         let win_w = win.downgrade();
@@ -2278,8 +2545,7 @@ fn open_scroll_hud(
             let frames = Rc::clone(&frames);
             let working = Rc::clone(&working);
             let status_lbl = status_lbl.clone();
-            let capture_btn = capture_btn_c.clone();
-            let done_btn = done_btn_c.clone();
+            let set_auto_ui = Rc::clone(&set_auto_ui);
             glib::spawn_future_local(async move {
                 let res = capture_scroll_frame(&win, hide_hud, region, dest).await;
                 working.set(false);
@@ -2288,15 +2554,13 @@ fn open_scroll_hud(
                         sfx::play(Sound::Shutter);
                         frames.borrow_mut().push(path);
                         let n = frames.borrow().len();
-                        status_lbl.set_text(&format!("Scroll · {n} frames"));
-                        capture_btn.set_sensitive(n < SCROLL_MAX_FRAMES);
+                        status_lbl.set_text(&format!("{n} frames"));
                     }
                     Err(_) => {
-                        capture_btn.set_sensitive(true);
                         status_lbl.set_text("Capture failed · try again");
                     }
                 }
-                done_btn.set_sensitive(true);
+                set_auto_ui(false);
             });
         });
     }
@@ -2306,34 +2570,42 @@ fn open_scroll_hud(
         let client = Rc::clone(client);
         let frames = Rc::clone(&frames);
         let working = Rc::clone(&working);
+        let auto_running = Rc::clone(&auto_running);
+        let reversed_order = Rc::clone(&reversed_order);
+        let stitching = Rc::clone(&stitching);
         let status_lbl = status_lbl.clone();
-        let capture_btn_c = capture_btn.clone();
-        let done_btn_c = done_btn.clone();
+        let set_auto_ui = Rc::clone(&set_auto_ui);
         let cancel_btn_c = cancel_btn.clone();
+        let done_btn_c = done_btn.clone();
+        let capture_btn_c = capture_btn.clone();
         let cleanup = Rc::clone(&cleanup);
         let win_w = win.downgrade();
         done_btn.connect_clicked(move |_| {
-            if working.get() {
+            if working.get() || auto_running.get() {
                 return;
             }
             working.set(true);
+            stitching.set(true);
             capture_btn_c.set_sensitive(false);
             done_btn_c.set_sensitive(false);
             cancel_btn_c.set_sensitive(false);
             status_lbl.set_text("Stitching…");
-            let list: Vec<String> = frames
+            let mut list: Vec<String> = frames
                 .borrow()
                 .iter()
                 .filter_map(|p| p.to_str().map(str::to_owned))
                 .collect();
+            if reversed_order.get() {
+                list.reverse();
+            }
             let mut bridge = client.borrow().clone();
             let app = app.clone();
             let client = Rc::clone(&client);
             let cleanup = Rc::clone(&cleanup);
             let win_w = win_w.clone();
             let working_done = Rc::clone(&working);
-            let capture_btn_done = capture_btn_c.clone();
-            let done_btn_done = done_btn_c.clone();
+            let stitching_done = Rc::clone(&stitching);
+            let set_auto_ui = Rc::clone(&set_auto_ui);
             let cancel_btn_done = cancel_btn_c.clone();
             let status_done = status_lbl.clone();
             glib::spawn_future_local(async move {
@@ -2350,19 +2622,42 @@ fn open_scroll_hud(
                         .get("image_path")
                         .and_then(|v| v.as_str())
                         .context("scroll stitch did not return an image path")?;
+                    let stitched_path = Path::new(path);
+                    let bytes = fs::read(stitched_path).context("read stitched scroll PNG")?;
+                    let copied = copy_bytes("image/png", &bytes).is_ok();
+                    let folders = ShotFolders::current();
+                    let now = glib::DateTime::now_local()?;
+                    let stamp = now.format("%Y%m%d_%H%M%S")?;
+                    let picture = save_picture_in(&folders.pictures, &bytes, &stamp, folders.umask)
+                        .ok();
+                    if let Some(ref pic) = picture {
+                        let links = provenance::Links {
+                            picture: Some(pic.clone()),
+                            project_id: resp
+                                .get("project_id")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_owned),
+                        };
+                        let _ = provenance::write_links(stitched_path, &links);
+                    }
                     let source = provenance::resolve(
-                        Path::new(path),
+                        stitched_path,
                         &crate::pins_tray::media_dir(),
                         &crate::pins_tray::pictures_dir(),
                     );
                     Ok(ShotResult::Screenshot {
                         source,
-                        status: "Scroll capture stitched",
+                        status: if copied {
+                            "Scroll capture stitched & copied"
+                        } else {
+                            "Scroll capture stitched"
+                        },
                     })
                 })
                 .await
                 .map_err(|_| anyhow!("stitch worker stopped"))
                 .and_then(|r| r);
+                stitching_done.set(false);
                 match res {
                     Ok(ok) => {
                         cleanup();
@@ -2373,9 +2668,8 @@ fn open_scroll_hud(
                     }
                     Err(err) => {
                         working_done.set(false);
-                        capture_btn_done.set_sensitive(true);
-                        done_btn_done.set_sensitive(true);
                         cancel_btn_done.set_sensitive(true);
+                        set_auto_ui(false);
                         status_done.set_text(&format!("Stitch failed: {err}"));
                     }
                 }
@@ -2385,12 +2679,13 @@ fn open_scroll_hud(
 
     {
         let win_w = win.downgrade();
-        let working = Rc::clone(&working);
-        let frames = Rc::clone(&frames);
+        let stitching = Rc::clone(&stitching);
+        let auto_running = Rc::clone(&auto_running);
         cancel_btn.connect_clicked(move |_| {
-            if working.get() && !frames.borrow().is_empty() {
+            if stitching.get() {
                 return;
             }
+            auto_running.set(false);
             if let Some(w) = win_w.upgrade() {
                 w.close();
             }
@@ -2399,7 +2694,11 @@ fn open_scroll_hud(
 
     {
         let cleanup = Rc::clone(&cleanup);
+        let stitching = Rc::clone(&stitching);
         win.connect_close_request(move |_| {
+            if stitching.get() {
+                return glib::Propagation::Stop;
+            }
             cleanup();
             glib::Propagation::Proceed
         });
@@ -2418,6 +2717,7 @@ fn open_scroll_hud(
             Ok(()) => {
                 frames.borrow_mut().push(first);
                 working.set(false);
+                set_auto_ui(false);
                 win.present();
             }
             Err(error) => {

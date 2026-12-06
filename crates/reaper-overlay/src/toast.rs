@@ -361,11 +361,16 @@ pub fn show_thumbnail(
         let p = path.clone();
         let note = note_ref.clone();
         let client = Rc::clone(client);
+        let busy = Rc::clone(&busy);
         ocr_b.connect_clicked(move |_| {
+            if busy.replace(true) {
+                return;
+            }
             flash(&note, "Reading text…");
             let p = p.clone();
             let note = note.clone();
             let mut bridge = client.borrow().clone();
+            let busy = Rc::clone(&busy);
             glib::spawn_future_local(async move {
                 let result = gio::spawn_blocking(move || match local_ocr(&p)? {
                     Some(text) if text.is_empty() => Ok(0),
@@ -383,6 +388,7 @@ pub fn show_thumbnail(
                     }
                 })
                 .await;
+                busy.set(false);
                 match result {
                     Ok(Ok(0)) => flash(&note, "No text found"),
                     Ok(Ok(n)) => {
@@ -453,8 +459,11 @@ pub fn show_thumbnail(
         let h = Rc::clone(&hovered);
         let c = canvas.downgrade();
         let r = root.downgrade();
+        let started_leave = Rc::new(Cell::new(Instant::now()));
+        let started_for_leave = Rc::clone(&started_leave);
         motion.connect_leave(move |_| {
             h.set(false);
+            started_for_leave.set(Instant::now());
             if let Some(r) = r.upgrade() {
                 r.remove_css_class("is-hovered");
             }
@@ -462,34 +471,37 @@ pub fn show_thumbnail(
                 c.queue_draw();
             }
         });
-    }
-    win.add_controller(motion);
-    {
-        let image = Rc::clone(&image);
-        let texture = Rc::clone(&texture);
-        win.connect_close_request(move |_| {
-            image.borrow_mut().take();
-            texture.borrow_mut().take();
-            glib::Propagation::Proceed
+        let weak = win.downgrade();
+        let started_for_timer = Rc::clone(&started_leave);
+        win.add_controller(motion);
+        {
+            let image = Rc::clone(&image);
+            let texture = Rc::clone(&texture);
+            win.connect_close_request(move |_| {
+                image.borrow_mut().take();
+                texture.borrow_mut().take();
+                glib::Propagation::Proceed
+            });
+        }
+        win.present();
+        if !status.is_empty() {
+            flash(&note_ref, status);
+        }
+        glib::timeout_add_local(Duration::from_millis(500), move || {
+            let Some(w) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if started_for_timer.get().elapsed() >= AUTO_DISMISS
+                && !hovered.get()
+                && !busy.get()
+                && !dragging.get()
+            {
+                w.close();
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
         });
     }
-    win.present();
-    if !status.is_empty() {
-        flash(&note_ref, status);
-    }
-
-    let weak = win.downgrade();
-    let started = Instant::now();
-    glib::timeout_add_local(Duration::from_millis(500), move || {
-        let Some(w) = weak.upgrade() else {
-            return glib::ControlFlow::Break;
-        };
-        if started.elapsed() >= AUTO_DISMISS && !hovered.get() && !busy.get() && !dragging.get() {
-            w.close();
-            return glib::ControlFlow::Break;
-        }
-        glib::ControlFlow::Continue
-    });
 }
 
 /// Pills sit in a row on a wide thumbnail and in a column on a narrow (tall) one.

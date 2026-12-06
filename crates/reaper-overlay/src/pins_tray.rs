@@ -80,7 +80,9 @@ pub fn write_private_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()
         DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     }
     let text = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp{}-{seq}", std::process::id()));
     {
         let mut file = File::options()
             .create(true)

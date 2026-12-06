@@ -2337,7 +2337,11 @@ fn on_secondary_click(widget: &impl IsA<Widget>, action: impl Fn() + 'static) {
 }
 
 /// The `( ● Record )` pill-in-pill, painted in Cairo so it nests exactly in the glass.
-fn cta_button(theme: &Rc<Cell<GlassTheme>>, lead: &impl IsA<Widget>, label: &Label) -> Button {
+pub(crate) fn cta_button(
+    theme: &Rc<Cell<GlassTheme>>,
+    lead: &impl IsA<Widget>,
+    label: &Label,
+) -> Button {
     let btn = Button::new();
     btn.add_css_class("pill-cta");
     let overlay = Overlay::new();
