@@ -3062,6 +3062,7 @@ struct Editor {
     redo_btn: Button,
     apply_btn: Button,
     expand_view: IconView,
+    expanded: Cell<bool>,
     text_pop: Popover,
     text_entry: TextView,
     /// Matches the token the window was opened with until it closes; late decodes check it.
@@ -3574,7 +3575,7 @@ impl Editor {
         } else {
             tool.cursor()
         });
-        self.expand_view.set_icon(if self.win.is_maximized() {
+        self.expand_view.set_icon(if self.win.is_maximized() || self.expanded.get() {
             Icon::Restore
         } else {
             Icon::Maximize
@@ -3922,11 +3923,21 @@ impl Editor {
     }
 
     fn toggle_maximized(&self) {
+        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+            if let Some(is_max) = hypr::toggle_maximize_own_window(WINDOW_TITLE) {
+                self.expanded.set(is_max);
+                self.sync();
+                return;
+            }
+        }
         if self.win.is_maximized() {
+            self.expanded.set(false);
             self.win.unmaximize();
         } else {
+            self.expanded.set(true);
             self.win.maximize();
         }
+        self.sync();
     }
 
     fn close(&self) {
@@ -5207,6 +5218,7 @@ pub fn open_from_corner(
         redo_btn: redo_btn.clone(),
         apply_btn: apply_btn.clone(),
         expand_view,
+        expanded: Cell::new(false),
         text_pop: text_pop.clone(),
         text_entry: entry.clone(),
         live: Cell::new(token),

@@ -353,6 +353,28 @@ pub fn float_own_window(title: &str, size: (i32, i32)) -> Option<bool> {
     Some(true)
 }
 
+/// Toggles Hyprland maximized fullscreen (`mode = "maximized"`, keeping bar/gaps) for this
+/// process's floating window titled `title`, because Hyprland ignores GTK's xdg `maximize()`
+/// on floating undecorated windows. Returns the new maximized state when Hyprland answered.
+pub fn toggle_maximize_own_window(title: &str) -> Option<bool> {
+    socket_path()?;
+    let clients: Vec<ClientInfo> = json("clients")?;
+    let pid = i64::from(std::process::id());
+    let win = clients
+        .iter()
+        .find(|c| c.pid == pid && c.title == title && is_address(&c.address))?;
+    let addr = win.address.clone();
+    let _ = dispatch(&format!("hl.dsp.focus({{ window = \"address:{addr}\" }})"))
+        || dispatch(&format!("focuswindow address:{addr}"));
+    let ok = dispatch("hl.dsp.window.fullscreen({ mode = \"maximized\" })")
+        || dispatch("fullscreen 1");
+    if !ok {
+        return None;
+    }
+    let now_full = window(&addr).is_some_and(|w| w.fullscreen != 0);
+    Some(now_full)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
