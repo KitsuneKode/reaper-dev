@@ -273,6 +273,7 @@ export function useVideoPlayer({
   const videoRef = useRef<HTMLVideoElement>(null);
   const mixAudioRef = useRef<HTMLAudioElement>(null);
   const mixRateRef = useRef(1);
+  const lastMixAdjustRef = useRef(0);
   const webcamVideoRef = useRef<HTMLVideoElement>(null);
   const pipVideoRef = useRef<HTMLVideoElement>(null);
   const monitorVideosRef = useRef<MonitorVideos>({});
@@ -342,9 +343,20 @@ export function useVideoPlayer({
     if (!a || !mixActiveRef.current || a.readyState < 1) return;
     const target = sourceToOutputMs(sourceMs, projectRef.current.trim) / 1000;
     const { reseek, factor } = mixDriftCorrection((a.currentTime - target) * 1000);
-    if (force || reseek) a.currentTime = target;
-    const rate = mixRateRef.current * (force || reseek ? 1 : factor);
-    if (Math.abs(a.playbackRate - rate) > 1e-4) a.playbackRate = rate;
+    const now = performance.now();
+    if (!force && (reseek || factor !== 1) && now - lastMixAdjustRef.current < 350) return;
+    if (force || reseek) {
+      a.currentTime = target;
+      lastMixAdjustRef.current = now;
+    }
+    const baseRate = mixRateRef.current;
+    const rate = baseRate * (force || reseek ? 1 : factor);
+    const wantPitch = Math.abs(baseRate - 1) > 0.02;
+    if ("preservesPitch" in a && a.preservesPitch !== wantPitch) a.preservesPitch = wantPitch;
+    if (Math.abs(a.playbackRate - rate) > 1e-3) {
+      a.playbackRate = rate;
+      if (!force) lastMixAdjustRef.current = now;
+    }
   }, []);
 
   const setPlayingBoth = useCallback((next: boolean) => {
@@ -433,7 +445,11 @@ export function useVideoPlayer({
       const mix = mixAudioRef.current;
       if (mix) {
         mixRateRef.current = rate / Math.max(0.25, speed);
-        mix.playbackRate = mixRateRef.current;
+        const wantPitch = Math.abs(mixRateRef.current - 1) > 0.02;
+        if ("preservesPitch" in mix && mix.preservesPitch !== wantPitch)
+          mix.preservesPitch = wantPitch;
+        if (Math.abs(mix.playbackRate - mixRateRef.current) > 1e-3)
+          mix.playbackRate = mixRateRef.current;
         mix.volume = volumeRef.current;
         mix.muted = mutedRef.current || !mixActiveRef.current || voiceMuteRef.current;
       }

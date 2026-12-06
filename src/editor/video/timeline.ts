@@ -215,9 +215,9 @@ export function mediaPlaybackRate(
   return Math.min(MAX_MEDIA_RATE, shuttle.dir > 0 ? base * shuttle.rate : base);
 }
 
-export const MIX_NUDGE_MS = 15;
-export const MIX_RESEEK_MS = 80;
-export const MIX_NUDGE = 0.02;
+export const MIX_NUDGE_MS = 60;
+export const MIX_RESEEK_MS = 220;
+export const MIX_NUDGE = 0.015;
 
 /** How the voice-over mix catches up when it drifts from the picture (`driftMs` = mix − picture). */
 export function mixDriftCorrection(driftMs: number): { reseek: boolean; factor: number } {

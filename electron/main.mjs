@@ -23,6 +23,7 @@ app.commandLine.appendSwitch(
   "enable-features",
   `UseOzonePlatform,WaylandWindowDecorations${vaapiDecode ? ",VaapiVideoDecodeLinuxGL" : ""}`,
 );
+app.commandLine.appendSwitch("disable-features", "HardwareMediaKeyHandling,MediaSessionService");
 app.commandLine.appendSwitch("enable-gpu-rasterization");
 app.commandLine.appendSwitch("enable-zero-copy");
 if (vaapiDecode) app.commandLine.appendSwitch("ignore-gpu-blocklist");

@@ -47,17 +47,17 @@ describe("reverse shuttle", () => {
 describe("voice-over mix drift", () => {
   test("leaves small drift alone", () => {
     expect(mixDriftCorrection(0)).toEqual({ reseek: false, factor: 1 });
-    expect(mixDriftCorrection(-15)).toEqual({ reseek: false, factor: 1 });
+    expect(mixDriftCorrection(-60)).toEqual({ reseek: false, factor: 1 });
   });
 
-  test("nudges the rate by 2% between 15 and 80 ms, toward the picture", () => {
-    expect(mixDriftCorrection(40)).toEqual({ reseek: false, factor: 0.98 });
-    expect(mixDriftCorrection(-40)).toEqual({ reseek: false, factor: 1.02 });
-    expect(mixDriftCorrection(80)).toEqual({ reseek: false, factor: 0.98 });
+  test("nudges the rate by 1.5% between 60 and 220 ms, toward the picture", () => {
+    expect(mixDriftCorrection(120)).toEqual({ reseek: false, factor: 0.985 });
+    expect(mixDriftCorrection(-120)).toEqual({ reseek: false, factor: 1.015 });
+    expect(mixDriftCorrection(220)).toEqual({ reseek: false, factor: 0.985 });
   });
 
-  test("reseeks only past 80 ms", () => {
-    expect(mixDriftCorrection(81)).toEqual({ reseek: true, factor: 1 });
+  test("reseeks only past 220 ms", () => {
+    expect(mixDriftCorrection(221)).toEqual({ reseek: true, factor: 1 });
     expect(mixDriftCorrection(-500)).toEqual({ reseek: true, factor: 1 });
   });
 });
