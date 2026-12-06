@@ -904,6 +904,10 @@ fn render_video_gpu(
                 frame_pitch_deg: proj.frame.pitch as f32,
                 frame_yaw_deg: proj.frame.yaw as f32,
                 frame_roll_deg: proj.frame.roll as f32,
+                frame_dof: proj.frame.dof as f32,
+                frame_grain: proj.frame.grain as f32,
+                frame_vignette: proj.frame.vignette as f32,
+                webcam_cutout: proj.webcam.bg_mode == "cutout",
                 backdrop_kind,
                 backdrop_image: None,
                 backdrop_blur: if backdrop_preblurred {

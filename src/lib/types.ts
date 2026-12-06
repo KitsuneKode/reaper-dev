@@ -166,6 +166,9 @@ export interface FrameStyle {
   pitch?: number;
   yaw?: number;
   roll?: number;
+  dof?: number;
+  grain?: number;
+  vignette?: number;
   reframe?: Reframe;
 }
 
@@ -184,6 +187,7 @@ export interface WebcamConfig {
   crop_x?: number;
   crop_y?: number;
   bg_blur?: number;
+  bg_mode?: "none" | "blur" | "cutout" | "backdrop";
   keyframes?: WebcamKeyframe[];
   layout?: WebcamPlacement;
 }
@@ -338,7 +342,16 @@ export interface AudioMixConfig {
 /** The camera's look in a style preset: no keyframes, crop, or whether the take has one. */
 export type WebcamLook = Pick<
   WebcamConfig,
-  "shape" | "x" | "y" | "size" | "mirror" | "auto_shrink_on_zoom" | "border" | "bg_blur" | "layout"
+  | "shape"
+  | "x"
+  | "y"
+  | "size"
+  | "mirror"
+  | "auto_shrink_on_zoom"
+  | "border"
+  | "bg_blur"
+  | "bg_mode"
+  | "layout"
 >;
 
 /** How the mix is processed in a style preset: no narration, no music file. */

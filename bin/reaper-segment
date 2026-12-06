@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Local ONNX / rembg webcam person segmentation for Reaper Studio cutout mode.
+
+Converts an input webcam video into a VP9+alpha WebM (yuva420p) where the background
+is matted out cleanly so Reaper's `bg_mode: "cutout"` composites the speaker directly
+over the screen/backdrop without a box.
+"""
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def check_deps():
+    if not shutil.which("ffmpeg"):
+        raise SystemExit("reaper-segment: ffmpeg is required")
+    try:
+        import onnxruntime  # noqa: F401
+        import PIL  # noqa: F401
+        import numpy  # noqa: F401
+    except ImportError as exc:
+        raise SystemExit(
+            f"reaper-segment: missing Python dependency ({exc.name}). "
+            "Install with: pip install --user onnxruntime pillow numpy rembg"
+        )
+
+
+def segment_frames(frames_dir: Path, out_dir: Path, model: str):
+    try:
+        from rembg import new_session, remove
+        from PIL import Image
+    except ImportError:
+        raise SystemExit(
+            "reaper-segment: rembg is required for local ONNX person matting. "
+            "Install with: pip install --user rembg onnxruntime"
+        )
+    cache_dir = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "reaper" / "models"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    os.environ.setdefault("U2NET_HOME", str(cache_dir))
+    session = new_session(model)
+    pngs = sorted(frames_dir.glob("frame_*.png"))
+    for idx, src in enumerate(pngs, 1):
+        with Image.open(src) as img:
+            matted = remove(img, session=session)
+            matted.save(out_dir / src.name)
+        if idx % 30 == 0 or idx == len(pngs):
+            print(f"reaper-segment: {idx}/{len(pngs)} frames", file=sys.stderr)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Mat webcam video into VP9+alpha cutout for Reaper Studio")
+    ap.add_argument("input", help="Input webcam video (mp4/mkv/webm)")
+    ap.add_argument("output", help="Output VP9+alpha webm path")
+    ap.add_argument("--fps", type=int, default=30)
+    ap.add_argument("--model", default="u2net_human_seg", help="ONNX segmentation model (default: u2net_human_seg)")
+    ns = ap.parse_args()
+    check_deps()
+    inp = Path(ns.input).resolve()
+    out = Path(ns.output).resolve()
+    if not inp.is_file():
+        raise SystemExit(f"reaper-segment: input not found: {inp}")
+    with tempfile.TemporaryDirectory(prefix="reaper-seg-") as td:
+        td_path = Path(td)
+        raw_dir = td_path / "raw"
+        mat_dir = td_path / "mat"
+        raw_dir.mkdir()
+        mat_dir.mkdir()
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", str(inp), "-vf", f"fps={ns.fps}", str(raw_dir / "frame_%06d.png")],
+            check=True,
+        )
+        segment_frames(raw_dir, mat_dir, ns.model)
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-framerate", str(ns.fps),
+                "-i", str(mat_dir / "frame_%06d.png"),
+                "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-b:v", "2M", "-auto-alt-ref", "0",
+                str(out),
+            ],
+            check=True,
+        )
+    print(str(out))
+
+
+if __name__ == "__main__":
+    main()

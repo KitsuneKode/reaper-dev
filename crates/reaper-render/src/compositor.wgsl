@@ -24,6 +24,7 @@ struct Uniforms {
     view_rect: vec4<f32>,       // crop of the source the frame shows: left, top, width, height (0..1)
     wm_rect: vec4<f32>,         // watermark x, y, w, h in output pixels
     wm_params: vec4<f32>,       // enabled (0/1), pitch_deg (-35..35), yaw_deg (-35..35), roll_deg (-20..20)
+    film_params: vec4<f32>,     // dof (0..1), grain (0..1), vignette (0..1), webcam_cutout (0/1)
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -389,6 +390,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let roll_deg = clamp(u.wm_params.w, -20.0, 20.0);
     let persp_mag = max(tilt, clamp((abs(pitch_deg) + abs(yaw_deg) + abs(roll_deg)) / 24.0, 0.0, 1.0));
     var eval_px = px;
+    var depth_blur = 0.0;
     if (abs(pitch_deg) > 0.05 || abs(yaw_deg) > 0.05 || abs(roll_deg) > 0.05) {
         let unit_h = max(f_half.y, 1.0);
         var p = (px - f_center) / unit_h;
@@ -412,6 +414,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let denom = dot(rd, normal);
         if (abs(denom) > 0.08) {
             let t_hit = -z_cam * normal.z / denom;
+            depth_blur = clamp(abs(t_hit - 1.0) * 2.4, 0.0, 1.0);
             let hit = vec3<f32>(0.0, 0.0, z_cam) + rd * t_hit;
             eval_px = f_center + vec2<f32>(dot(hit, u_axis), dot(hit, v_axis)) * unit_h;
         }
@@ -439,6 +442,20 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         color = mix(color, vec3<f32>(0.0), frame_alpha * u.scene_alpha);
         let local_uv = (eval_px - u.frame_rect.xy) / u.frame_rect.zw;
         var screen_col = sample_screen_zoomed(local_uv, eval_px);
+        let dof_amt = clamp(u.film_params.x, 0.0, 1.0) * depth_blur;
+        if (dof_amt > 0.015) {
+            let dof_r = vec2<f32>(dof_amt * 10.0) / max(u.frame_rect.zw, vec2<f32>(1.0));
+            let base_ang = ign(px, u.backdrop_params.w) * 6.2831853;
+            var dacc = screen_col;
+            let cam_dof = camera_at(0.0);
+            for (var di = 0; di < 8; di = di + 1) {
+                let da = base_ang + f32(di) * 0.78539816;
+                let dr = select(0.55, 1.0, (di % 2) == 1);
+                let duv = clamp(local_uv + vec2<f32>(cos(da), sin(da)) * dof_r * dr, vec2<f32>(0.0), vec2<f32>(1.0));
+                dacc = dacc + textureSampleLevel(frame_tex, frame_samp, source_uv(duv, cam_dof), 0.0).rgb;
+            }
+            screen_col = dacc / 9.0;
+        }
 
         // Cursor position and size in zoomed frame space; the preview draws both under the camera transform.
         let cam = camera_at(0.0);
@@ -521,10 +538,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 }
             }
             let face_alpha = coverage * u.scene_alpha * wc_opacity;
-            color = mix(color, vec3<f32>(21.0, 21.0, 23.0) / 255.0, face_alpha);
+            let cutout_mode = u.film_params.w > 0.5;
+            if (!cutout_mode) {
+                color = mix(color, vec3<f32>(21.0, 21.0, 23.0) / 255.0, face_alpha);
+            }
             color = mix(color, camera.rgb, camera.a * face_alpha);
-            let rim = coverage - clamp(0.5 - (dist + 1.5 * k), 0.0, 1.0);
-            color = mix(color, vec3<f32>(1.0), rim * 0.22 * u.webcam_flags.z * u.scene_alpha * wc_opacity);
+            if (!cutout_mode) {
+                let rim = coverage - clamp(0.5 - (dist + 1.5 * k), 0.0, 1.0);
+                color = mix(color, vec3<f32>(1.0), rim * 0.22 * u.webcam_flags.z * u.scene_alpha * wc_opacity);
+            }
         }
     }
     let dip_black = clamp(u.webcam_fx.z, 0.0, 1.0);
@@ -555,6 +577,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let mark = textureSampleLevel(watermark_tex, frame_samp, wm_uv, 0.0);
             color = mix(color, mark.rgb, mark.a);
         }
+    }
+    let vig_amt = clamp(u.film_params.z, 0.0, 1.0);
+    if (vig_amt > 0.001) {
+        let vuv = (px / max(u.out_size, vec2<f32>(1.0))) * 2.0 - vec2<f32>(1.0);
+        let vr2 = dot(vuv, vuv);
+        color = color * (1.0 - smoothstep(0.45, 2.1, vr2) * vig_amt * 0.45);
+    }
+    let grain_amt = clamp(u.film_params.y, 0.0, 1.0);
+    if (grain_amt > 0.001) {
+        let f24 = floor(u.backdrop_params.w / 2.5);
+        let g = (ign(px, f24) + ign(px + vec2<f32>(37.0, 13.0), f24) - 1.0) * grain_amt * 0.085;
+        color = clamp(color + vec3<f32>(g), vec3<f32>(0.0), vec3<f32>(1.0));
     }
     return vec4<f32>(color, 1.0);
 }

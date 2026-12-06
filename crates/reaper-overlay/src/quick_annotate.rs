@@ -3383,6 +3383,61 @@ impl Editor {
         self.select(Some(next));
     }
 
+    fn auto_redact_secrets(&self) {
+        let path = &self.source.path;
+        if !path.is_file() {
+            self.say("Source image unavailable for auto-redact", Some(HINT_MS));
+            return;
+        }
+        let output = std::process::Command::new("tesseract")
+            .arg(path)
+            .arg("stdout")
+            .arg("--psm")
+            .arg("6")
+            .arg("tsv")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output();
+        let Ok(out) = output else {
+            self.say("Install tesseract for one-click secret redaction", Some(HINT_MS));
+            return;
+        };
+        if !out.status.success() {
+            self.say("Could not scan image text for secrets", Some(HINT_MS));
+            return;
+        }
+        let tsv = String::from_utf8_lossy(&out.stdout);
+        let boxes = parse_tesseract_secret_boxes(&tsv, 6.0);
+        if boxes.is_empty() {
+            self.say("No secrets detected", Some(HINT_MS));
+            return;
+        }
+        let style = self.redact.get();
+        let color = SWATCHES
+            .get(self.color.get())
+            .map_or(SWATCHES[0].1, |s| s.1);
+        let size = self.size.get();
+        let count = boxes.len();
+        self.edit(|h| {
+            h.commit(|s| {
+                for area in boxes {
+                    s.marks.push(Mark {
+                        shape: Shape::Redact { area, style },
+                        color,
+                        size,
+                    });
+                }
+            })
+        });
+        self.say(
+            &format!(
+                "Redacted {count} secret{} · Ctrl+Z to undo",
+                if count == 1 { "" } else { "s" }
+            ),
+            Some(HINT_MS),
+        );
+    }
+
     fn toggle_tool_lock(&self) {
         let locked = !self.tool_locked.get();
         self.tool_locked.set(locked);
@@ -5854,6 +5909,7 @@ pub fn open_from_corner(
                 (false, '[') if !alt => ed.apply(Restyle::Size(ed.size.get().prev())),
                 (false, ']') if !alt => ed.apply(Restyle::Size(ed.size.get().step_up())),
                 (false, 'q') if !alt => ed.toggle_tool_lock(),
+                (false, 'b') if shift && !alt => ed.auto_redact_secrets(),
                 (false, 'c') if shift && !alt => ed.set_aspect(ed.crop_aspect.get().next()),
                 (false, 'z') if !alt => ed.toggle_loupe(),
                 (false, c) if !alt => match Tool::from_key(c) {
@@ -6001,6 +6057,70 @@ pub fn open_from_corner(
             }
         }
     });
+}
+
+fn looks_like_secret_token(raw: &str) -> bool {
+    let w = raw.trim_matches(|c: char| {
+        matches!(c, '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}')
+    });
+    if w.len() < 12 {
+        return false;
+    }
+    let prefixes = [
+        "sk-", "gsk_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "AKIA", "AIza", "xoxb-", "xoxp-",
+        "xoxa-", "eyJ",
+    ];
+    if prefixes.iter().any(|p| w.starts_with(p)) && w.len() >= 16 {
+        return true;
+    }
+    let digits: usize = w.bytes().filter(u8::is_ascii_digit).count();
+    if digits == 16 && w.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+        return true;
+    }
+    if w.len() >= 28 && !w.contains('/') && !w.contains('.') {
+        let has_upper = w.bytes().any(|b| b.is_ascii_uppercase());
+        let has_lower = w.bytes().any(|b| b.is_ascii_lowercase());
+        let has_digit = w.bytes().any(|b| b.is_ascii_digit());
+        let all_tok = w
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+        if all_tok && has_upper && has_lower && has_digit {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_tesseract_secret_boxes(tsv: &str, pad: f64) -> Vec<Area> {
+    let mut out = Vec::new();
+    for line in tsv.lines().skip(1) {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 12 || cols[0] != "5" {
+            continue;
+        }
+        let text = cols[11].trim();
+        if !looks_like_secret_token(text) {
+            continue;
+        }
+        let (Ok(x), Ok(y), Ok(w), Ok(h)) = (
+            cols[6].parse::<f64>(),
+            cols[7].parse::<f64>(),
+            cols[8].parse::<f64>(),
+            cols[9].parse::<f64>(),
+        ) else {
+            continue;
+        };
+        if w <= 1.0 || h <= 1.0 {
+            continue;
+        }
+        out.push(Area {
+            x: (x - pad).max(0.0),
+            y: (y - pad).max(0.0),
+            w: w + pad * 2.0,
+            h: h + pad * 2.0,
+        });
+    }
+    out
 }
 
 #[cfg(test)]
@@ -6320,6 +6440,21 @@ mod tests {
             n += 1;
         }
         assert_eq!(n, HISTORY_CAP);
+    }
+
+    #[test]
+    fn auto_redact_detects_secret_word_boxes() {
+        let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+5\t1\t1\t1\t1\t1\t10\t20\t40\t16\t95\tHello\n\
+5\t1\t1\t1\t1\t2\t100\t200\t240\t18\t92\tsk-proj-AbCdEf1234567890XyZ\n\
+5\t1\t1\t1\t1\t3\t100\t240\t180\t18\t91\tAKIAIOSFODNN7EXAMPLE\n\
+5\t1\t1\t1\t1\t4\t100\t280\t140\t18\t94\thttps://example.com/docs\n";
+        let boxes = parse_tesseract_secret_boxes(tsv, 4.0);
+        assert_eq!(boxes.len(), 2);
+        assert_eq!(boxes[0].x, 96.0);
+        assert_eq!(boxes[0].y, 196.0);
+        assert_eq!(boxes[0].w, 248.0);
+        assert_eq!(boxes[0].h, 26.0);
     }
 
     #[test]

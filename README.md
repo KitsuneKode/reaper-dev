@@ -8,6 +8,18 @@ Native screen-recording, screenshot annotation, and video-editing studio for Lin
 
 Linux creators and engineers have had to glue together five disconnected tools (`grim`, `slurp`, `satty`, `gpu-screen-recorder`, `kdenlive`/`ffmpeg`) and still missed smooth cursor rendering, click-triggered auto-zooms, automatic silence removal, local captions, vertical reframing, and a capture pill that hides itself during recordings. Reaper replaces that chain with one native Wayland studio.
 
+## Highlights
+
+| Capability | Measured / Spec | Notes |
+| --- | --- | --- |
+| **GPU Compositor** | **10-bit Vulkan / wgpu** | 3D perspective (`pitch`/`yaw`/`roll`), optical DoF, 24 fps film grain, 16-tap motion blur |
+| **Cursor Telemetry** | **60 Hz Hyprland IPC** | Fractional-scale & rotation aware; 4 SDF vector shapes with velocity blur |
+| **Quick Annotate** | **Excalidraw keys + `Shift+B`** | Single-key tools, `Space`-pan, one-click Tesseract Auto-Redact Secrets |
+| **Webcam AI Cutout** | **Local ONNX (`reaper-segment`)** | VP9+alpha matting into `bg_mode: "cutout"` — zero cloud uploads |
+| **HTML / Canvas Capture** | **60 fps (`reaper-capture-url`)** | Deterministic virtual-clock capture straight into 3D camera + DoF + grain |
+| **Agent Automation** | **MCP + Local HTTP API** | `reaper mcp` & `reaper agent` edit, silence-cut, and export end-to-end |
+| **Automated Suite** | **580+ tests** | Rust (`reaper-core`, `reaper-render`, `reaper-overlay`, `reaper-capture`) + Bun TS |
+
 ## The Demo, as a Conversation
 
 [The demo](https://youtu.be/UCUYPITcQ_k) is structured as a two-voice exchange between a skeptic who has sat through a hundred launch videos and a builder letting the footage answer. Everything below happened during the cut:
@@ -126,6 +138,8 @@ corner thumbnail).
 - [iPhone as Camera on Linux](docs/IPHONE-CAMERA.md) — Use an iPhone over USB (`iproxy`) or Wi-Fi (`v4l2loopback` / RTSP) as a webcam source.
 - [Troubleshooting & Platform Notes](docs/TROUBLESHOOTING.md) — Wayland, Hyprland, NVIDIA, PipeWire, and FFmpeg edge cases and how Reaper handles them.
 
-## License
+## License & Credits
 
-MIT — see [LICENSE](LICENSE).
+Reaper is free software under the **GNU General Public License v3.0 or later** — see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
+
+Design craft, ergonomics, and studio presentation take inspiration from [Screen Studio](https://www.screen.studio/), [Excalidraw](https://excalidraw.com/), [Rex](https://rex.sh/), [Sonner](https://sonner.emilkowal.ski/), [gyotaku](https://github.com/dmmulroy/gyotaku), [Omarchy](https://omarchy.org/), [pocket-dots](https://github.com/pocket-dots), and Panacea.

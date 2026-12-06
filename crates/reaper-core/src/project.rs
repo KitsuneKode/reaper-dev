@@ -80,6 +80,12 @@ pub struct FrameStyle {
     pub yaw: f64,
     #[serde(default)]
     pub roll: f64,
+    #[serde(default)]
+    pub dof: f64,
+    #[serde(default)]
+    pub grain: f64,
+    #[serde(default)]
+    pub vignette: f64,
     /// `"follow"` crops a window of the recording that tracks the cursor and zooms;
     /// anything else fits the whole recording inside the canvas.
     #[serde(default)]
@@ -105,6 +111,12 @@ struct FrameStyleWire {
     #[serde(default)]
     roll: f64,
     #[serde(default)]
+    dof: f64,
+    #[serde(default)]
+    grain: f64,
+    #[serde(default)]
+    vignette: f64,
+    #[serde(default)]
     reframe: String,
     #[serde(default)]
     fit: Option<String>,
@@ -128,6 +140,9 @@ impl From<FrameStyleWire> for FrameStyle {
             pitch: w.pitch,
             yaw: w.yaw,
             roll: w.roll,
+            dof: w.dof,
+            grain: w.grain,
+            vignette: w.vignette,
             reframe,
         }
     }
@@ -146,6 +161,9 @@ impl Default for FrameStyle {
             pitch: 0.0,
             yaw: 0.0,
             roll: 0.0,
+            dof: 0.0,
+            grain: 0.0,
+            vignette: 0.0,
             reframe: String::new(),
         }
     }
@@ -200,6 +218,8 @@ pub struct WebcamConfig {
     #[serde(default)]
     pub bg_blur: f64,
     #[serde(default)]
+    pub bg_mode: String,
+    #[serde(default)]
     pub keyframes: Vec<WebcamKeyframe>,
     /// `"stack"` puts the camera in a panel above the screen; anything else is a bubble.
     #[serde(default)]
@@ -237,6 +257,7 @@ impl Default for WebcamConfig {
             crop_x: 0.0,
             crop_y: 0.0,
             bg_blur: 0.0,
+            bg_mode: String::new(),
             keyframes: Vec::new(),
             layout: String::new(),
         }

@@ -40,6 +40,7 @@ pub struct CompositorUniforms {
     pub view_rect: [f32; 4],
     pub wm_rect: [f32; 4],
     pub wm_params: [f32; 4],
+    pub film_params: [f32; 4],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -122,6 +123,10 @@ pub struct FrameRenderParams<'a> {
     pub frame_pitch_deg: f32,
     pub frame_yaw_deg: f32,
     pub frame_roll_deg: f32,
+    pub frame_dof: f32,
+    pub frame_grain: f32,
+    pub frame_vignette: f32,
+    pub webcam_cutout: bool,
     pub backdrop_kind: BackdropKind,
     pub backdrop_image: Option<RgbaFrame<'a>>,
     pub backdrop_blur: f32,
@@ -1418,6 +1423,12 @@ impl GpuCompositor {
                 params.frame_yaw_deg.clamp(-35.0, 35.0),
                 params.frame_roll_deg.clamp(-20.0, 20.0),
             ],
+            film_params: [
+                params.frame_dof.clamp(0.0, 1.0),
+                params.frame_grain.clamp(0.0, 1.0),
+                params.frame_vignette.clamp(0.0, 1.0),
+                if params.webcam_cutout { 1.0 } else { 0.0 },
+            ],
             frame_rect: [fx, fy, fw, fh],
             cam_params: [
                 params.scale,
@@ -1724,6 +1735,10 @@ mod tests {
             frame_pitch_deg: 0.0,
             frame_yaw_deg: 0.0,
             frame_roll_deg: 0.0,
+            frame_dof: 0.0,
+            frame_grain: 0.0,
+            frame_vignette: 0.0,
+            webcam_cutout: false,
             backdrop_kind: BackdropKind::Gradient,
             backdrop_image: None,
             backdrop_blur: 0.0,

@@ -1,0 +1,44 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: oven-sh/setup-bun@v2
+      - name: Install GTK4 and layer-shell build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libgtk4-layer-shell-dev pkg-config
+      - name: Build Studio frontend
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+      - name: Build Rust binaries
+        run: |
+          cargo build --release --locked -p reaper-bridge -p reaper-overlay -p reaper-render -p reaper-mcp
+      - name: Package tarball and checksums
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          PKG="reaper-studio-${TAG}-linux-x86_64"
+          mkdir -p "${PKG}/bin" "${PKG}/share/reaper"
+          cp target/release/reaper-bridge target/release/reaper-overlay target/release/reaper-render target/release/reaper-mcp "${PKG}/bin/"
+          cp bin/reaper bin/reaper-segment bin/reaper-capture-url "${PKG}/bin/"
+          cp -r dist adapters LICENSE NOTICE.md "${PKG}/share/reaper/"
+          tar -czf "${PKG}.tar.gz" "${PKG}"
+          sha256sum "${PKG}.tar.gz" > SHA256SUMS
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            reaper-studio-*-linux-x86_64.tar.gz
+            SHA256SUMS

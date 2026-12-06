@@ -5,7 +5,7 @@ pkgrel=1
 pkgdesc='Native Liquid Glass screen recorder, screenshot annotator, and GPU studio for Hyprland/Wayland'
 arch=('x86_64')
 url='https://github.com/kitsunekode/reaper'
-license=('MIT')
+license=('GPL-3.0-or-later')
 depends=(
   'gtk4'
   'gtk4-layer-shell'
