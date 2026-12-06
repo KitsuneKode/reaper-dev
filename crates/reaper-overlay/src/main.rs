@@ -406,8 +406,10 @@ fn window_pill_viewport(win: &ApplicationWindow) -> Option<PillViewport> {
 }
 
 fn pill_monitor(win: &ApplicationWindow) -> Option<gdk::Monitor> {
-    let surface = win.surface()?;
-    WidgetExt::display(win).monitor_at_surface(&surface)
+    LayerShell::monitor(win).or_else(|| {
+        let surface = win.surface()?;
+        WidgetExt::display(win).monitor_at_surface(&surface)
+    })
 }
 
 fn monitor_size(win: &ApplicationWindow) -> Option<(i32, i32)> {
@@ -2197,13 +2199,15 @@ fn rebuild_ear_popover(
     pos: &Rc<Cell<Option<PillPos>>>,
     pos_path: &Path,
     recording: bool,
+    user_shown_while_recording: &Rc<Cell<bool>>,
     recenter: &Rc<dyn Fn()>,
     on_refresh: &Rc<dyn Fn()>,
 ) {
     clear_box(box_w);
     box_w.append(&make_pop_heading("Pill"));
-    if !recording {
+    if !recording || kuwai_hosts_recording() {
         let win = window.downgrade();
+        let user_shown = Rc::clone(user_shown_while_recording);
         pick(
             box_w,
             pop,
@@ -2215,6 +2219,7 @@ fn rebuild_ear_popover(
                 false,
             ),
             move || {
+                user_shown.set(false);
                 if let Some(w) = win.upgrade() {
                     w.set_visible(false);
                 }
@@ -2226,7 +2231,7 @@ fn rebuild_ear_popover(
         let Some(conn) = mon.connector() else {
             continue;
         };
-        if recording || cur_conn.as_deref() == Some(conn.as_str()) {
+        if cur_conn.as_deref() == Some(conn.as_str()) {
             continue;
         }
         let label = format!("Move to {conn}");
@@ -2539,6 +2544,7 @@ fn build_ui(
     let state = Rc::new(RefCell::new(pill));
     let client = Rc::new(RefCell::new(BridgeClient::from_env()));
     let shot_pending = Rc::new(Cell::new(false));
+    let user_shown_while_recording = Rc::new(Cell::new(false));
 
     let window = ApplicationWindow::builder()
         .application(app)
@@ -2771,6 +2777,8 @@ fn build_ui(
     rec_box.set_valign(Align::Center);
     let live = GtkBox::new(Orientation::Horizontal, 7);
     live.add_css_class("pill-live");
+    live.set_cursor_from_name(Some("grab"));
+    live.update_property(&[A11y::Label("Move recording pill (right-click for menu)")]);
     let live_dot = GtkBox::new(Orientation::Horizontal, 0);
     live_dot.add_css_class("pill-live-dot");
     live_dot.set_valign(Align::Center);
@@ -3192,6 +3200,7 @@ fn build_ui(
         let pos_c = Rc::clone(&pos);
         let path_c = pos_path.clone();
         let st_c = Rc::clone(&state);
+        let user_shown = Rc::clone(&user_shown_while_recording);
         let recenter = Rc::clone(&recenter);
         let refresh = Rc::clone(&refresh_ui);
         let pop_c = pop.clone();
@@ -3206,6 +3215,7 @@ fn build_ui(
                     &pos_c,
                     &path_c,
                     st_c.borrow().recording,
+                    &user_shown,
                     &recenter,
                     &refresh,
                 );
@@ -3213,12 +3223,15 @@ fn build_ui(
         );
         let pop_open = pop.clone();
         on_secondary_click(&ear_box, move || pop_open.popup());
+        let pop_live = pop.clone();
+        on_secondary_click(&live, move || pop_live.popup());
         Rc::new(move || pop.popup())
     };
 
     let cancel_drag = pill_drag::connect(
         &window,
         &ear_box,
+        &[live.upcast_ref()],
         &glass_overlay,
         &pos,
         &pos_path,
@@ -3596,6 +3609,7 @@ fn build_ui(
         let cli = Rc::clone(&client);
         let pending = Rc::clone(&shot_pending);
         let st = Rc::clone(&state);
+        let user_shown = Rc::clone(&user_shown_while_recording);
         let hide_surfaces = Rc::clone(&hide_transient_surfaces);
         let prepare = Rc::clone(&prepare_executable);
         Rc::new(move |shot: ShotRequest| {
@@ -3640,6 +3654,7 @@ fn build_ui(
             let app = app.clone();
             let cli = Rc::clone(&cli);
             let pending = Rc::clone(&pending);
+            let user_shown = Rc::clone(&user_shown);
             let run = move || {
                 shot.start(&app, &cli, &pending);
                 let capture_pending = Rc::clone(&pending);
@@ -3667,6 +3682,7 @@ fn build_ui(
                             return glib::ControlFlow::Continue;
                         }
                         if !runtime_dir().join("recording.active").is_file()
+                            || user_shown.get()
                             || (!kuwai_hosts_recording()
                                 && LayerShell::monitor(&window)
                                     .zip(recording_overlay_monitor())
@@ -3726,6 +3742,7 @@ fn build_ui(
         let parked_c = Rc::clone(&parked);
         let pins_c = Rc::clone(&record_pins);
         let prefs_c = Rc::clone(&prefs);
+        let user_shown_c = Rc::clone(&user_shown_while_recording);
         let hide_surfaces = Rc::clone(&hide_transient_surfaces);
         Rc::new(move |hotkey| {
             if cancel_countdown() {
@@ -3744,6 +3761,7 @@ fn build_ui(
                 return;
             }
             pending.set(true);
+            user_shown_c.set(false);
             let mut snap = {
                 let mut state = st_c.borrow_mut();
                 state.last_visible_at = Instant::now();
@@ -4052,6 +4070,7 @@ fn build_ui(
         let pos_c = Rc::clone(&pos);
         let parked_c = Rc::clone(&parked);
         let pins_c = Rc::clone(&record_pins);
+        let user_shown_c = Rc::clone(&user_shown_while_recording);
         Rc::new(move || {
             {
                 let mut state = st_c.borrow_mut();
@@ -4073,6 +4092,7 @@ fn build_ui(
             let pos_done = Rc::clone(&pos_c);
             let parked_done = Rc::clone(&parked_c);
             let pins_done = Rc::clone(&pins_c);
+            let user_shown_done = Rc::clone(&user_shown_c);
             let app = app.clone();
             glib::timeout_add_local(Duration::from_millis(40), move || {
                 let result = match rx.try_recv() {
@@ -4090,6 +4110,7 @@ fn build_ui(
                             s.paused = false;
                             s.elapsed_ms = 0;
                         }
+                        user_shown_done.set(false);
                         if let Some(saved) = parked_done.borrow_mut().take() {
                             unpark(&win_done, &pos_done, saved);
                         }
@@ -4112,6 +4133,7 @@ fn build_ui(
                             s.recording
                         };
                         if !still_recording {
+                            user_shown_done.set(false);
                             if let Some(saved) = parked_done.borrow_mut().take() {
                                 unpark(&win_done, &pos_done, saved);
                             }
@@ -4242,20 +4264,18 @@ fn build_ui(
         let cancel_countdown = Rc::clone(&cancel_countdown);
         let stop_record = Rc::clone(&stop_record);
         let start_record = Rc::clone(&start_record);
-        let parked = Rc::clone(&parked);
         let record_pending = Rc::clone(&record_pending);
         let hide_surfaces = Rc::clone(&hide_transient_surfaces);
         let bridge_pins = Rc::clone(&bridge_hidden_pins);
         let bridge_pill = Rc::clone(&bridge_hidden_pill);
+        let user_shown = Rc::clone(&user_shown_while_recording);
         let prepare = Rc::clone(&prepare_executable);
         let path = pos_path.clone();
         let prefs = Rc::clone(&prefs);
         Rc::new(move |command: IpcCommand| {
             wake_poll();
             state.borrow_mut().last_visible_at = Instant::now();
-            let capture_hides_pill = bridge_pill.get()
-                || parked.borrow().as_ref().is_some_and(|saved| saved.hidden)
-                || record_pending.get();
+            let capture_hides_pill = bridge_pill.get() || record_pending.get();
             if capture_hides_pill && matches!(command, IpcCommand::Show | IpcCommand::Toggle) {
                 return Duration::ZERO;
             }
@@ -4329,24 +4349,33 @@ fn build_ui(
                     );
                 }
                 IpcCommand::Show => {
-                    if !state.borrow().recording {
-                        if let Some(target) = pointer_gdk_monitor() {
-                            if LayerShell::monitor(&win).as_ref() != Some(&target) {
-                                pos.set(load_pill_pos(&path, Some(&target)));
-                                move_pill_to_monitor(&win, &pos, &target);
-                                let mut prefs = prefs.borrow_mut();
-                                prefs.pill_display = target.connector().map(String::from);
-                                prefs.save();
+                    if state.borrow().recording {
+                        user_shown.set(true);
+                        if !win.is_visible() {
+                            if let Some(safe) = recording_overlay_monitor() {
+                                move_pill_to_monitor(&win, &pos, &safe);
                             }
+                        }
+                    } else if let Some(target) = pointer_gdk_monitor() {
+                        if LayerShell::monitor(&win).as_ref() != Some(&target) {
+                            pos.set(load_pill_pos(&path, Some(&target)));
+                            move_pill_to_monitor(&win, &pos, &target);
+                            let mut prefs = prefs.borrow_mut();
+                            prefs.pill_display = target.connector().map(String::from);
+                            prefs.save();
                         }
                     }
                     win.set_visible(true);
                     refresh();
                     notify_captures_changed();
                 }
-                IpcCommand::Hide => win.set_visible(false),
+                IpcCommand::Hide => {
+                    user_shown.set(false);
+                    win.set_visible(false);
+                }
                 IpcCommand::Toggle => {
-                    let target = (!state.borrow().recording).then(pointer_gdk_monitor).flatten();
+                    let recording = state.borrow().recording;
+                    let target = (!recording).then(pointer_gdk_monitor).flatten();
                     let on_other = target.as_ref().is_some_and(|t| {
                         LayerShell::monitor(&win)
                             .or_else(|| pill_monitor(&win))
@@ -4354,7 +4383,14 @@ fn build_ui(
                             != t.connector()
                     });
                     if !win.is_visible() || on_other {
-                        if let Some(target) = target {
+                        if recording {
+                            user_shown.set(true);
+                            if !win.is_visible() {
+                                if let Some(safe) = recording_overlay_monitor() {
+                                    move_pill_to_monitor(&win, &pos, &safe);
+                                }
+                            }
+                        } else if let Some(target) = target {
                             if on_other {
                                 pos.set(load_pill_pos(&path, Some(&target)));
                                 move_pill_to_monitor(&win, &pos, &target);
@@ -4367,6 +4403,7 @@ fn build_ui(
                             win.set_visible(true);
                         }
                     } else {
+                        user_shown.set(false);
                         win.set_visible(false);
                     }
                     refresh();
@@ -4462,6 +4499,7 @@ fn build_ui(
         let parked_c = Rc::clone(&parked);
         let pins_c = Rc::clone(&record_pins);
         let bridge_hidden = Rc::clone(&bridge_hidden_pill);
+        let user_shown_c = Rc::clone(&user_shown_while_recording);
         let tick = Cell::new(0u32);
         let path = pos_path.clone();
         let dragged_content = glass_overlay.downgrade();
@@ -4541,6 +4579,7 @@ fn build_ui(
                     let pending = Rc::clone(&pending);
                     let last_notice = Rc::clone(&last_notice);
                     let bridge_hidden = Rc::clone(&bridge_hidden);
+                    let user_shown = Rc::clone(&user_shown_c);
                     let app = app_c.clone();
                     glib::spawn_future_local(async move {
                         let result = gio::spawn_blocking(move || bridge.status())
@@ -4571,12 +4610,14 @@ fn build_ui(
                             s.last_visible_at = Instant::now();
                         }
                         if st.borrow().stop_confirmed() {
+                            user_shown.set(false);
                             if let Some(saved) = parked.borrow_mut().take() {
                                 unpark(&win, &pos, saved);
                             }
                             restore_pins(pins.take());
                         } else if st.borrow().recording
                             && !pending.get()
+                            && !user_shown.get()
                             && !prefs.borrow().hide_during_recording
                         {
                             update_host_controls(&win, &pos, &parked, bridge_hidden.get());

@@ -1,4 +1,4 @@
-import { Image, Monitor, Plus, RotateCcw, Sparkles, Trash2, Wand2 } from "lucide-react";
+import { Image, Monitor, Plus, RotateCcw, Scissors, Sparkles, Trash2, Wand2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { SegmentedControl, SliderField, SwitchRow } from "../../../components/fields";
@@ -7,7 +7,7 @@ import { fileName } from "../../../lib/files";
 import { BACKDROP_PRESETS, backdropCss, backdropOf } from "../../../lib/presets";
 import { safeInsets } from "../../../lib/format";
 import { formatDuration, formatTimecode, outputDurationMs } from "../../../lib/spring";
-import type { Reframe, SpeedRamp } from "../../../lib/types";
+import type { Reframe } from "../../../lib/types";
 import {
   BYTES_PER_MB,
   estimateShareBytes,
@@ -386,23 +386,8 @@ function TrimGroup({ project, edits, tasks, player }: InspectorContext) {
   const { trim } = project;
   const ramps = trim.speed_ramps ?? [];
   const summary = silenceSummary(trim, Boolean(project.demo_mode));
-  const addRamp = (speed: number) => {
-    const start = Math.max(trim.start_ms, Math.round(player.playheadRef.current));
-    const end = Math.min(trim.end_ms, start + 3000);
-    if (end <= start + 250) return;
-    const next: SpeedRamp = { id: `ramp-${Date.now()}`, start_ms: start, end_ms: end, speed };
-    edits.updateProject({
-      trim: {
-        ...trim,
-        speed_ramps: [...ramps, next].toSorted((a, b) => a.start_ms - b.start_ms),
-      },
-    });
-  };
-  const removeRamp = (id: string) => {
-    edits.updateProject({
-      trim: { ...trim, speed_ramps: ramps.filter((r) => r.id !== id) },
-    });
-  };
+  const addRamp = (speed: number) => edits.addSpeedRampAtPlayhead(speed);
+  const removeRamp = (id: string) => edits.removeSpeedRamp(id);
   return (
     <InspectorGroup title="Trim & speed" aside={<InspNum>{trim.speed}×</InspNum>}>
       <SegmentedControl
@@ -420,6 +405,10 @@ function TrimGroup({ project, edits, tasks, player }: InspectorContext) {
         <Button variant="secondary" size="sm" className="flex-1" onClick={() => addRamp(4)}>
           <Plus data-icon="inline-start" strokeWidth={1.75} />
           4× span
+        </Button>
+        <Button variant="secondary" size="sm" className="flex-1" onClick={edits.cutAtPlayhead}>
+          <Scissors data-icon="inline-start" strokeWidth={1.75} />
+          Cut
         </Button>
       </div>
       {ramps.length > 0 && (
@@ -441,6 +430,32 @@ function TrimGroup({ project, edits, tasks, player }: InspectorContext) {
                 size="icon-sm"
                 aria-label={`Remove ${r.speed}× ramp`}
                 onClick={() => removeRamp(r.id)}
+              >
+                <Trash2 strokeWidth={1.75} />
+              </Button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {trim.cuts.length > 0 && (
+        <ul className="insp-list">
+          {trim.cuts.map(([a, b], idx) => (
+            <li key={`${idx}-${a}-${b}`} className="flex items-center gap-1">
+              <button
+                type="button"
+                className="insp-list-row flex-1"
+                onClick={() => player.seekTo(a)}
+              >
+                <InspNum strong>Cut</InspNum>
+                <span className="min-w-0 flex-1 truncate tnum">
+                  {formatTimecode(a)} – {formatTimecode(b)}
+                </span>
+              </button>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label={`Restore cut ${formatTimecode(a)} to ${formatTimecode(b)}`}
+                onClick={() => edits.restoreCut(idx)}
               >
                 <Trash2 strokeWidth={1.75} />
               </Button>

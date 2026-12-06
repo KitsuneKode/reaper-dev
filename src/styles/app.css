@@ -3113,6 +3113,7 @@
 
   @media (hover: hover) {
     .ve-zoom-pill:hover .ve-block-edge::after,
+    .ve-cut:hover .ve-block-edge::after,
     .ve-ramp-pill:hover .ve-block-edge::after,
     .ve-cap-pill:hover .ve-block-edge::after,
     .ve-cam-pill:hover .ve-block-edge::after,

@@ -413,17 +413,20 @@ export function useVideoPlayer({
       const rate = playbackRate(speed);
       const vid = videoRef.current;
       if (vid) {
+        vid.defaultPlaybackRate = rate;
         vid.playbackRate = rate;
         vid.volume = volumeRef.current;
         vid.muted =
           mutedRef.current || mixActiveRef.current || voiceMuteRef.current || soloMuteRef.current;
       }
       eachMonitor(monitorVideosRef.current, projectRef.current, playheadRef.current, (mv) => {
+        mv.defaultPlaybackRate = rate;
         mv.playbackRate = rate;
         mv.muted = true;
       });
       const wv = webcamVideoRef.current;
       if (wv && !wv.srcObject) {
+        wv.defaultPlaybackRate = rate;
         wv.playbackRate = rate;
         wv.muted = true;
       }

@@ -34,7 +34,6 @@ import type { VideoEdits } from "./useVideoEdits";
 import type { VideoTasks } from "./useVideoTasks";
 import type { VoiceOver } from "./useVoiceOver";
 import { takeLabel } from "./voiceover";
-import { PAUSE_CUT_MS } from "./projectEdits";
 
 interface TimelineToolbarProps {
   edits: VideoEdits;
@@ -269,11 +268,11 @@ export function TimelineToolbar({
             <Trash2 strokeWidth={1.75} />
           </Button>
         </Hint>
-        <Hint label={`Remove next ${PAUSE_CUT_MS / 1000} s`} keys={["S"]}>
+        <Hint label="Cut segment at playhead (drag edges to resize)" keys={["S"]}>
           <Button
             variant="ghost"
             size="icon-sm"
-            aria-label={`Remove the next ${PAUSE_CUT_MS / 1000} s from the playhead`}
+            aria-label="Cut segment at playhead"
             onClick={edits.cutAtPlayhead}
           >
             <Scissors strokeWidth={1.75} />

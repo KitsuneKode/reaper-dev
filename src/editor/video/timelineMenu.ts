@@ -19,7 +19,7 @@ import { KEY, type MenuAction, type MenuSpec } from "../../lib/menuModel";
 import { formatTimecode } from "../../lib/spring";
 import type { RedactStyle, VideoProject, WebcamLayoutMode } from "../../lib/types";
 import { REDACT_OPTIONS } from "../screenshot/constants";
-import { PAUSE_CUT_MS } from "./projectEdits";
+import { SEGMENT_CUT_MS } from "./projectEdits";
 import { laneOf, SPAN_NOUN, type SpanKind } from "./useTimelineEdits";
 
 /** What a right-click on the timeline landed on. */
@@ -232,7 +232,7 @@ function trackMenu(
     {
       id: "cut",
       group: "cut",
-      label: `Cut ${PAUSE_CUT_MS / 1000} s here`,
+      label: `Cut ${SEGMENT_CUT_MS / 1000} s segment here`,
       icon: Scissors,
       keys: ["S"],
       disabled: !inside,

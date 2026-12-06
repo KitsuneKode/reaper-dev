@@ -17,13 +17,14 @@ import {
 } from "../../lib/types";
 import {
   applyVideoPatch,
-  cutsWithPauseAt,
+  cutsWithSegmentAt,
   fieldsKey,
   insertZoom,
   retimeCue,
   trimAtPlayhead,
   trimEdgeAt,
   uniqueCuts,
+  updateCutRangeIn,
   zoomAtPlayhead,
 } from "./projectEdits";
 import { markerStopsOf, trimmedDurationMs } from "./timeline";
@@ -146,10 +147,12 @@ export function useVideoEdits({
   const addSpeedRampAtPlayhead = useCallback(
     (speed = 2) => {
       const trim = projectRef.current.trim;
-      const start = Math.max(trim.start_ms, Math.round(playheadRef.current));
-      const end = Math.min(trim.end_ms, start + 3000);
+      const span = 3000;
+      const maxStart = Math.max(trim.start_ms, trim.end_ms - span);
+      const start = Math.max(trim.start_ms, Math.min(Math.round(playheadRef.current), maxStart));
+      const end = Math.min(trim.end_ms, start + span);
       if (end <= start + 250) {
-        flashOsd("Too close to the end");
+        flashOsd("Clip is too short for a speed span");
         return;
       }
       const ramps = trim.speed_ramps ?? [];
@@ -160,7 +163,7 @@ export function useVideoEdits({
           speed_ramps: [...ramps, next].toSorted((a, b) => a.start_ms - b.start_ms),
         },
       });
-      flashOsd(`${speed}× speed ramp added`);
+      flashOsd(`${speed}× speed ramp added (drag edges to resize)`);
     },
     [flashOsd, playheadRef, projectRef, updateProject],
   );
@@ -265,9 +268,9 @@ export function useVideoEdits({
 
   const cutAtPlayhead = useCallback(() => {
     const p = projectRef.current;
-    const cuts = cutsWithPauseAt(p.trim, playheadRef.current);
+    const cuts = cutsWithSegmentAt(p.trim, playheadRef.current);
     if (!cuts) {
-      flashOsd("Too close to the end");
+      flashOsd("Clip is too short to cut");
       return;
     }
     const trim = { ...p.trim, cuts };
@@ -340,9 +343,19 @@ export function useVideoEdits({
     (idx: number) => {
       const trim = projectRef.current.trim;
       updateProject({ trim: { ...trim, cuts: trim.cuts.filter((_, i) => i !== idx) } });
-      flashOsd("Pause restored");
+      flashOsd("Cut restored");
     },
     [flashOsd, projectRef, updateProject],
+  );
+
+  const updateCutRange = useCallback(
+    (idx: number, startMs: number, endMs: number) => {
+      const trim = projectRef.current.trim;
+      const cuts = updateCutRangeIn(trim, idx, startMs, endMs);
+      if (!cuts) return;
+      updateProject({ trim: { ...trim, cuts } }, `cut:${idx}:range`);
+    },
+    [projectRef, updateProject],
   );
 
   const selectZoom = useCallback(
@@ -469,6 +482,7 @@ export function useVideoEdits({
       commitTrimEdge,
       cancelPreview,
       restoreCut,
+      updateCutRange,
       selectZoom,
       updateSelectedZoom,
       aimSelectedZoom,
@@ -503,6 +517,7 @@ export function useVideoEdits({
       commitTrimEdge,
       cancelPreview,
       restoreCut,
+      updateCutRange,
       selectZoom,
       updateSelectedZoom,
       aimSelectedZoom,

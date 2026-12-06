@@ -34,6 +34,7 @@ struct DragSurface {
 }
 
 struct Drag {
+    win: ApplicationWindow,
     origin: (f64, f64),
     grab: (f64, f64),
     size: (i32, i32),
@@ -41,18 +42,33 @@ struct Drag {
     content: Overlay,
     samples: Vec<(Instant, f64, f64)>,
     moved: bool,
+    allow_tap_recenter: bool,
     polling: Arc<AtomicBool>,
 }
 
 impl Drop for Drag {
     fn drop(&mut self) {
         self.polling.store(false, Ordering::Relaxed);
+        self.win.set_cursor_from_name(None);
         for surface in &self.surfaces {
             surface.window.close();
             surface.preview.close();
         }
         self.content.set_opacity(1.0);
     }
+}
+
+fn can_start_drag(recording: bool, starting: bool, saving: bool, has_active: bool) -> bool {
+    let _ = recording;
+    !starting && !saving && !has_active
+}
+
+fn drag_origin(
+    cursor: Option<super::hypr::CursorPos>,
+    grab: (f64, f64),
+    fallback: (f64, f64),
+) -> (f64, f64) {
+    cursor.map_or(fallback, |point| (point.x - grab.0, point.y - grab.1))
 }
 
 impl Drag {
@@ -65,8 +81,12 @@ impl Drag {
                 return;
             }
             self.moved = true;
+            self.win.set_cursor_from_name(Some("grabbing"));
             self.content.set_opacity(1.0 / 255.0);
             self.content.queue_draw();
+            for surface in &self.surfaces {
+                surface.window.set_visible(true);
+            }
         }
         for surface in &mut self.surfaces {
             let geometry = surface.viewport.rect;
@@ -152,6 +172,7 @@ fn drag_surface(
     paintable: &gdk::Paintable,
     size: (i32, i32),
     pointer: DragPointer,
+    cancel: Rc<dyn Fn()>,
 ) -> DragSurface {
     let window = surface_window(app, "reaper-pill-window", "reaper-freeze", Layer::Overlay);
     window.set_monitor(Some(&monitor));
@@ -181,6 +202,16 @@ fn drag_surface(
     let events = EventControllerLegacy::new();
     let output = viewport.rect;
     events.connect_event(move |_, event| {
+        if event.event_type() == gdk::EventType::KeyPress {
+            if event
+                .downcast_ref::<gdk::KeyEvent>()
+                .is_some_and(|key| key.keyval() == gdk::Key::Escape)
+            {
+                cancel();
+                return glib::Propagation::Stop;
+            }
+            return glib::Propagation::Proceed;
+        }
         let release = match event.event_type() {
             gdk::EventType::ButtonRelease => event
                 .downcast_ref::<gdk::ButtonEvent>()
@@ -329,6 +360,7 @@ pub fn spring(
 pub fn connect(
     win: &ApplicationWindow,
     ear: &gtk4::Box,
+    extra_handles: &[&gtk4::Widget],
     content: &gtk4::Overlay,
     pos: &Rc<Cell<Option<PillPos>>>,
     path: &Path,
@@ -339,13 +371,21 @@ pub fn connect(
 ) -> Rc<dyn Fn()> {
     let active = Rc::new(RefCell::new(None::<Drag>));
     let last_tap = Rc::new(Cell::new(None::<Instant>));
+    let last_motion = Rc::new(Cell::new(None::<Instant>));
     let press = Rc::new(Cell::new(0u64));
+    let cancel: Rc<dyn Fn()> = {
+        let active = Rc::clone(&active);
+        Rc::new(move || {
+            active.take();
+        })
+    };
     let handle_pointer: DragPointer = {
         let active = Rc::downgrade(&active);
         let win = win.clone();
         let pos = Rc::clone(pos);
         let path = path.to_owned();
         let prefs = Rc::clone(prefs);
+        let state = Rc::clone(state);
         let recenter = Rc::clone(recenter);
         Rc::new(move |point, release| {
             let Some(active) = active.upgrade() else {
@@ -367,12 +407,14 @@ pub fn connect(
             };
             drag.update(point);
             if !drag.moved {
-                let now = Instant::now();
-                if last_tap.replace(Some(now)).is_some_and(|previous| {
-                    now.duration_since(previous) <= Duration::from_millis(360)
-                }) {
-                    last_tap.set(None);
-                    recenter();
+                if drag.allow_tap_recenter {
+                    let now = Instant::now();
+                    if last_tap.replace(Some(now)).is_some_and(|previous| {
+                        now.duration_since(previous) <= Duration::from_millis(360)
+                    }) {
+                        last_tap.set(None);
+                        recenter();
+                    }
                 }
                 return;
             }
@@ -384,9 +426,10 @@ pub fn connect(
                     .or_else(|| pill_monitor(&win))
                     .and_then(|m| m.connector());
                 let same_monitor = current_conn == target_monitor.connector();
+                let recording = state.borrow().recording;
                 pos.set(Some(from));
-                save_pill_pos(&path, Some(to), Some(&target_monitor));
-                {
+                if !recording {
+                    save_pill_pos(&path, Some(to), Some(&target_monitor));
                     let mut prefs = prefs.borrow_mut();
                     prefs.pill_display = target_monitor.connector().map(String::from);
                     prefs.save();
@@ -413,177 +456,286 @@ pub fn connect(
         })
     };
 
-    let click = GestureClick::new();
-    click.set_button(gdk::BUTTON_PRIMARY);
+    // Wayland keeps the implicit button grab on the pill window across motion and release,
+    // including when dragging outside the pill or across monitors. Capturing motion, release,
+    // and Escape on the pill window directly keeps drag responsive without relying on the
+    // overlay catcher taking pointer focus.
     {
-        let win = win.clone();
-        let active = Rc::clone(&active);
-        let pos = Rc::clone(pos);
-        let state = Rc::clone(state);
-        let menu = Rc::clone(menu);
-        let press = Rc::clone(&press);
-        let content = content.clone();
-        let pointer = Rc::clone(&handle_pointer);
-        click.connect_pressed(move |gesture, _, x, y| {
-            let state = state.borrow();
-            if state.recording || state.starting || state.saving || active.borrow().is_some() {
-                return;
-            }
-            let Some(app) = win.application() else { return };
-            let Some(monitor) = pill_monitor(&win) else {
-                return;
-            };
-            let Some(point) = gesture.widget().and_then(|widget| {
-                widget.compute_point(&win, &gtk4::graphene::Point::new(x as f32, y as f32))
-            }) else {
-                return;
-            };
-            let size = (win.width(), win.height());
-            let Some(viewport) = pill_viewport(&monitor) else {
-                return;
-            };
-            let rect = viewport.rect;
-            let start = pos.get().unwrap_or(PillPos {
-                left: win.margin(Edge::Left),
-                bottom: win.margin(Edge::Bottom),
-            });
-            let snapshot = Snapshot::new();
-            let Some(parent) = content.parent() else {
-                return;
-            };
-            parent.snapshot_child(&content, &snapshot);
-            let bounds = gtk4::graphene::Size::new(size.0 as f32, size.1 as f32);
-            let Some(paintable) = snapshot.to_paintable(Some(&bounds)) else {
-                return;
-            };
-            let origin_cursor = super::hypr::cursor_pos();
-            let last_motion = Rc::new(Cell::new(None::<Instant>));
-            let layer_pointer: DragPointer = {
-                let pointer = Rc::clone(&pointer);
-                let last_motion = Rc::clone(&last_motion);
-                Rc::new(move |point, release| {
-                    if !release {
-                        last_motion.set(Some(Instant::now()));
-                    }
-                    pointer(point, release);
-                })
-            };
-            let surfaces: Vec<_> = gdk_monitors()
-                .into_iter()
-                .filter_map(|monitor| {
-                    let viewport = pill_viewport(&monitor)?;
-                    Some(drag_surface(
-                        &app,
-                        monitor,
-                        viewport,
-                        &paintable,
-                        size,
-                        Rc::clone(&layer_pointer),
-                    ))
-                })
-                .collect();
-            let polling = Arc::new(AtomicBool::new(true));
-            *active.borrow_mut() = Some(Drag {
-                origin: (
-                    f64::from(rect.x() + start.left),
-                    f64::from(rect.y() + rect.height() - start.bottom - size.1),
-                ),
-                size,
-                grab: (f64::from(point.x()), f64::from(point.y())),
-                surfaces,
-                content: content.clone(),
-                samples: Vec::new(),
-                moved: false,
-                polling: Arc::clone(&polling),
-            });
-            if let Some(drag) = active.borrow().as_ref() {
-                for surface in &drag.surfaces {
-                    surface.window.set_visible(true);
-                }
-            }
-            let generation = press.get().wrapping_add(1);
-            press.set(generation);
-            let press = Rc::clone(&press);
-            let held = Rc::clone(&active);
-            let menu = Rc::clone(&menu);
-            glib::timeout_add_local_once(Duration::from_millis(420), move || {
-                if press.get() == generation
-                    && held.borrow().as_ref().is_some_and(|drag| !drag.moved)
-                {
-                    held.take();
-                    menu();
-                }
-            });
-            // Hyprland can direct the held pointer to the original layer even after another
-            // output is crossed. Absolute samples keep the preview moving during that grab.
-            if let Some(origin) = origin_cursor {
-                let (send, receive) = mpsc::channel();
-                let worker = Arc::clone(&polling);
-                thread::spawn(move || {
-                    let mut previous = origin;
-                    while worker.load(Ordering::Relaxed) {
-                        let started = Instant::now();
-                        if let Some(point) = super::hypr::cursor_pos() {
-                            if point != previous && send.send((point.x, point.y)).is_err() {
-                                break;
-                            }
-                            previous = point;
-                        }
-                        thread::sleep(CURSOR_POLL.saturating_sub(started.elapsed()));
-                    }
-                });
-                let pointer = Rc::clone(&pointer);
-                let last_motion = Rc::clone(&last_motion);
-                glib::timeout_add_local(CURSOR_POLL, move || {
-                    if !polling.load(Ordering::Relaxed) {
-                        return glib::ControlFlow::Break;
-                    }
-                    let native_fresh = last_motion
-                        .get()
-                        .is_some_and(|at| at.elapsed() < MOTION_GRACE);
-                    if let Some(point) = receive.try_iter().last() {
-                        if !native_fresh {
-                            pointer(point, false);
-                        }
-                    }
-                    glib::ControlFlow::Continue
-                });
-            }
-        });
-    }
-    {
+        let events = EventControllerLegacy::new();
+        events.set_propagation_phase(gtk4::PropagationPhase::Capture);
         let active = Rc::clone(&active);
         let pointer = Rc::clone(&handle_pointer);
-        click.connect_released(move |gesture, _, _, _| {
-            if !gesture.current_event().is_some_and(|event| {
-                matches!(
-                    event.event_type(),
-                    gdk::EventType::ButtonRelease | gdk::EventType::TouchEnd
-                )
-            }) {
-                return;
-            }
-            let start = active
+        let last_motion = Rc::clone(&last_motion);
+        events.connect_event(move |_, event| {
+            let drag_meta = active
                 .borrow()
                 .as_ref()
-                .map(|drag| (drag.origin.0 + drag.grab.0, drag.origin.1 + drag.grab.1));
-            if let Some(point) = super::hypr::cursor_pos()
-                .map(|point| (point.x, point.y))
-                .or(start)
-            {
-                pointer(point, true);
+                .map(|drag| (drag.origin, drag.grab, drag.moved));
+            let Some((origin, grab, moved)) = drag_meta else {
+                return glib::Propagation::Proceed;
+            };
+            match event.event_type() {
+                gdk::EventType::MotionNotify => {
+                    let global = super::hypr::cursor_pos()
+                        .map(|point| (point.x, point.y))
+                        .or_else(|| event.position().map(|(x, y)| (origin.0 + x, origin.1 + y)));
+                    if let Some(point) = global {
+                        last_motion.set(Some(Instant::now()));
+                        pointer(point, false);
+                    }
+                    if moved || active.borrow().as_ref().is_some_and(|drag| drag.moved) {
+                        glib::Propagation::Stop
+                    } else {
+                        glib::Propagation::Proceed
+                    }
+                }
+                gdk::EventType::ButtonRelease => {
+                    if !event
+                        .downcast_ref::<gdk::ButtonEvent>()
+                        .is_some_and(|btn| btn.button() == gdk::BUTTON_PRIMARY)
+                    {
+                        return glib::Propagation::Proceed;
+                    }
+                    let point = super::hypr::cursor_pos()
+                        .map(|point| (point.x, point.y))
+                        .or_else(|| event.position().map(|(x, y)| (origin.0 + x, origin.1 + y)))
+                        .unwrap_or((origin.0 + grab.0, origin.1 + grab.1));
+                    pointer(point, true);
+                    glib::Propagation::Stop
+                }
+                gdk::EventType::KeyPress => {
+                    if event
+                        .downcast_ref::<gdk::KeyEvent>()
+                        .is_some_and(|key| key.keyval() == gdk::Key::Escape)
+                    {
+                        active.take();
+                        return glib::Propagation::Stop;
+                    }
+                    glib::Propagation::Proceed
+                }
+                _ => glib::Propagation::Proceed,
             }
         });
+        win.add_controller(events);
     }
-    ear.add_controller(click);
-    Rc::new(move || {
-        active.take();
-    })
+
+    let attach_handle = |widget: &gtk4::Widget, allow_menu: bool| {
+        let click = GestureClick::new();
+        click.set_button(gdk::BUTTON_PRIMARY);
+        {
+            let win = win.clone();
+            let active = Rc::clone(&active);
+            let pos = Rc::clone(pos);
+            let state = Rc::clone(state);
+            let menu = Rc::clone(menu);
+            let press = Rc::clone(&press);
+            let content = content.clone();
+            let pointer = Rc::clone(&handle_pointer);
+            let cancel = Rc::clone(&cancel);
+            let last_motion = Rc::clone(&last_motion);
+            click.connect_pressed(move |gesture, _, x, y| {
+                let state = state.borrow();
+                if !can_start_drag(
+                    state.recording,
+                    state.starting,
+                    state.saving,
+                    active.borrow().is_some(),
+                ) {
+                    return;
+                }
+                let Some(app) = win.application() else { return };
+                let Some(monitor) = pill_monitor(&win).or_else(super::pointer_gdk_monitor) else {
+                    return;
+                };
+                let Some(point) = gesture.widget().and_then(|widget| {
+                    widget.compute_point(&win, &gtk4::graphene::Point::new(x as f32, y as f32))
+                }) else {
+                    return;
+                };
+                let size = (win.width(), win.height());
+                let Some(viewport) = pill_viewport(&monitor) else {
+                    return;
+                };
+                let rect = viewport.rect;
+                let start = pos.get().unwrap_or_else(|| {
+                    let bottom = win.margin(Edge::Bottom);
+                    let left = if win.is_anchor(Edge::Left) {
+                        win.margin(Edge::Left)
+                    } else {
+                        let (min, max) = viewport.bounds(size, 0);
+                        (min.left + max.left) / 2
+                    };
+                    PillPos { left, bottom }
+                });
+                let snapshot = Snapshot::new();
+                let Some(parent) = content.parent() else {
+                    return;
+                };
+                parent.snapshot_child(&content, &snapshot);
+                let bounds = gtk4::graphene::Size::new(size.0 as f32, size.1 as f32);
+                let Some(paintable) = snapshot.to_paintable(Some(&bounds)) else {
+                    return;
+                };
+                let origin_cursor = super::hypr::cursor_pos();
+                let grab = (f64::from(point.x()), f64::from(point.y()));
+                let fallback_origin = (
+                    f64::from(rect.x() + start.left),
+                    f64::from(rect.y() + rect.height() - start.bottom - size.1),
+                );
+                let origin = drag_origin(origin_cursor, grab, fallback_origin);
+                last_motion.set(None);
+                let layer_pointer: DragPointer = {
+                    let pointer = Rc::clone(&pointer);
+                    let last_motion = Rc::clone(&last_motion);
+                    Rc::new(move |point, release| {
+                        if !release {
+                            last_motion.set(Some(Instant::now()));
+                        }
+                        pointer(point, release);
+                    })
+                };
+                let surfaces: Vec<_> = gdk_monitors()
+                    .into_iter()
+                    .filter_map(|monitor| {
+                        let viewport = pill_viewport(&monitor)?;
+                        Some(drag_surface(
+                            &app,
+                            monitor,
+                            viewport,
+                            &paintable,
+                            size,
+                            Rc::clone(&layer_pointer),
+                            Rc::clone(&cancel),
+                        ))
+                    })
+                    .collect();
+                let polling = Arc::new(AtomicBool::new(true));
+                *active.borrow_mut() = Some(Drag {
+                    win: win.clone(),
+                    origin,
+                    size,
+                    grab,
+                    surfaces,
+                    content: content.clone(),
+                    samples: Vec::new(),
+                    moved: false,
+                    allow_tap_recenter: allow_menu,
+                    polling: Arc::clone(&polling),
+                });
+                let generation = press.get().wrapping_add(1);
+                press.set(generation);
+                if allow_menu {
+                    let press = Rc::clone(&press);
+                    let held = Rc::clone(&active);
+                    let menu = Rc::clone(&menu);
+                    glib::timeout_add_local_once(Duration::from_millis(420), move || {
+                        if press.get() == generation
+                            && held.borrow().as_ref().is_some_and(|drag| !drag.moved)
+                        {
+                            held.take();
+                            menu();
+                        }
+                    });
+                }
+                // Hyprland can direct the held pointer to the original layer even after another
+                // output is crossed. Absolute samples keep the preview moving during that grab.
+                if let Some(origin) = origin_cursor {
+                    let (send, receive) = mpsc::channel();
+                    let worker = Arc::clone(&polling);
+                    thread::spawn(move || {
+                        let mut previous = origin;
+                        while worker.load(Ordering::Relaxed) {
+                            let started = Instant::now();
+                            if let Some(point) = super::hypr::cursor_pos() {
+                                if point != previous && send.send((point.x, point.y)).is_err() {
+                                    break;
+                                }
+                                previous = point;
+                            }
+                            thread::sleep(CURSOR_POLL.saturating_sub(started.elapsed()));
+                        }
+                    });
+                    let pointer = Rc::clone(&pointer);
+                    let last_motion = Rc::clone(&last_motion);
+                    glib::timeout_add_local(CURSOR_POLL, move || {
+                        if !polling.load(Ordering::Relaxed) {
+                            return glib::ControlFlow::Break;
+                        }
+                        let native_fresh = last_motion
+                            .get()
+                            .is_some_and(|at| at.elapsed() < MOTION_GRACE);
+                        if let Some(point) = receive.try_iter().last() {
+                            if !native_fresh {
+                                pointer(point, false);
+                            }
+                        }
+                        glib::ControlFlow::Continue
+                    });
+                }
+            });
+        }
+        {
+            let active = Rc::clone(&active);
+            let pointer = Rc::clone(&handle_pointer);
+            click.connect_released(move |gesture, _, _, _| {
+                if !gesture.current_event().is_some_and(|event| {
+                    matches!(
+                        event.event_type(),
+                        gdk::EventType::ButtonRelease | gdk::EventType::TouchEnd
+                    )
+                }) {
+                    return;
+                }
+                let start = active
+                    .borrow()
+                    .as_ref()
+                    .map(|drag| (drag.origin.0 + drag.grab.0, drag.origin.1 + drag.grab.1));
+                if let Some(point) = super::hypr::cursor_pos()
+                    .map(|point| (point.x, point.y))
+                    .or(start)
+                {
+                    pointer(point, true);
+                }
+            });
+        }
+        widget.add_controller(click);
+    };
+
+    attach_handle(ear.upcast_ref(), true);
+    for handle in extra_handles {
+        attach_handle(handle, false);
+    }
+    cancel
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allows_drag_while_recording_but_not_while_starting_saving_or_active() {
+        assert!(can_start_drag(false, false, false, false));
+        assert!(can_start_drag(true, false, false, false));
+        assert!(!can_start_drag(false, true, false, false));
+        assert!(!can_start_drag(false, false, true, false));
+        assert!(!can_start_drag(true, false, false, true));
+    }
+
+    #[test]
+    fn uses_cursor_origin_when_available_and_falls_back_otherwise() {
+        let cursor = Some(super::super::hypr::CursorPos {
+            x: 1131.0,
+            y: 1394.0,
+        });
+        assert_eq!(
+            drag_origin(cursor, (11.0, 22.0), (0.0, 1372.0)),
+            (1120.0, 1372.0)
+        );
+        assert_eq!(
+            drag_origin(None, (11.0, 22.0), (960.0, 1372.0)),
+            (960.0, 1372.0)
+        );
+    }
 
     #[test]
     fn settles_only_near_an_edge_or_after_a_throw() {

@@ -12,7 +12,7 @@ import {
 import type { CSSProperties } from "react";
 import { Button } from "@/components/ui/button";
 import { Hint } from "../../components/hint";
-import { formatTimecode } from "../../lib/spring";
+import { formatTimecode, outputDurationMs } from "../../lib/spring";
 import {
   formatFrameTimecode,
   nextQuality,
@@ -87,10 +87,20 @@ export function VideoTransport({
     frameClock ? formatFrameTimecode(ms, project.fps) : formatTimecode(ms);
   const speed = project.trim.speed;
   const upcoming = nextSpeed(speed);
+  const outDur = outputDurationMs(project.trim);
+  const editedDur = Math.abs(outDur - project.duration_ms) >= 100;
   return (
     <div className="ve-transport">
       <div className="ve-transport-time">
-        <Hint label={frameClock ? "Show seconds" : `Show frames (${project.fps} fps)`}>
+        <Hint
+          label={
+            frameClock
+              ? "Show seconds"
+              : editedDur
+                ? `Output ${formatTimecode(outDur)} · Raw ${formatTimecode(project.duration_ms)} (${project.fps} fps)`
+                : `Show frames (${project.fps} fps)`
+          }
+        >
           <button
             type="button"
             className="ve-clock mono tnum pressable"
@@ -103,7 +113,10 @@ export function VideoTransport({
             <span ref={player.timecodeElRef} className="ink-1">
               {clock(player.playheadRef.current ?? initialPlayhead)}
             </span>
-            <span className="ink-3"> / {clock(project.duration_ms)}</span>
+            <span className="ink-3">
+              {" "}
+              / {clock(editedDur ? outDur : project.duration_ms)}
+            </span>
           </button>
         </Hint>
         <span ref={player.chapterElRef} className="ve-transport-chapter" />

@@ -5,7 +5,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use gtk4::gdk_pixbuf::{Colorspace, Pixbuf};
 use gtk4::prelude::*;
 use gtk4::{
-    cairo, gdk, gio, glib, pango, Align, Application, ApplicationWindow, Box as GtkBox, Button,
+    cairo, gdk, gio, glib, pango, Align, Application, ApplicationWindow, Box as GtkBox,
     DrawingArea, EventControllerKey, EventControllerMotion, Fixed, GestureDrag, Label, Orientation,
     Overlay,
 };
@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const NATIVE_CAPTURE_BUDGET: Duration = Duration::from_millis(1500);
@@ -1877,9 +1877,9 @@ enum ShotResult {
         source: Source,
         status: &'static str,
     },
-    Draft(PathBuf),
+    Draft(PathBuf, Option<Arc<quick_annotate::Image>>),
     /// The raw shot is saved and copied; Quick Annotate opens on it.
-    Annotate(Source),
+    Annotate(Source, Option<Arc<quick_annotate::Image>>),
     Copied,
     Ocr(&'static str),
 }
@@ -1919,11 +1919,25 @@ fn encode_crop_png(
     rounding: Rounding,
     corners: [bool; 4],
 ) -> Result<Vec<u8>> {
+    encode_crop(pixbuf, [x, y, width, height], rounding, corners, false).map(|(png, _)| png)
+}
+
+fn encode_crop(
+    pixbuf: &Pixbuf,
+    [x, y, width, height]: [i32; 4],
+    rounding: Rounding,
+    corners: [bool; 4],
+    keep_image: bool,
+) -> Result<(Vec<u8>, Option<Arc<quick_annotate::Image>>)> {
     let sub = pixbuf.new_subpixbuf(x, y, width, height);
     if rounding.px <= 0.5 || width <= 2 || height <= 2 || !corners.contains(&true) {
-        return sub
-            .save_to_bufferv("png", &[])
-            .context("encode selected PNG");
+        let image = keep_image
+            .then(|| quick_annotate::Image::from_pixbuf(&sub).ok().map(Arc::new))
+            .flatten();
+        let png = sub
+            .save_to_bufferv("png", &[("compression", "1")])
+            .context("encode selected PNG")?;
+        return Ok((png, image));
     }
     let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height)
         .context("create rounded crop surface")?;
@@ -1944,11 +1958,14 @@ fn encode_crop_png(
         cr.set_source_pixbuf(&sub, 0.0, 0.0);
         cr.paint().context("paint rounded crop")?;
     }
+    let image = keep_image
+        .then(|| quick_annotate::Image::from_surface(&surface).ok().map(Arc::new))
+        .flatten();
     let mut png = Vec::new();
     surface
         .write_to_png(&mut png)
         .context("encode rounded PNG")?;
-    Ok(png)
+    Ok((png, image))
 }
 
 fn png_size(png: &[u8]) -> Option<(i32, i32)> {
@@ -1997,22 +2014,36 @@ fn finish_capture(
     pick: Pick,
     prefs: ShotPrefs,
 ) -> Result<ShotResult> {
-    let png = render_pick(&frozen, pick, |scale| {
-        window_rounding_logical(pick.window).scaled(scale)
-    })?;
+    let keep_image = mode == Mode::Annotate;
+    let (png, image) = render_pick_with_image(
+        &frozen,
+        pick,
+        |scale| window_rounding_logical(pick.window).scaled(scale),
+        keep_image,
+    )?;
     drop(frozen);
-    finish_png(&bridge, mode, &png, prefs)
+    finish_png(&bridge, mode, &png, prefs, image)
 }
 
 /// The picked rect as a PNG. On one output it is that output's pixels, cropped exactly;
 /// across outputs it is composed at the sharpest scale it touches ([`plan_canvas`]).
 /// `rounding` gives the window's corner at a scale, asked only when a corner is the
 /// window's own.
+#[cfg(test)]
 fn render_pick(
     frozen: &[FrozenOutput],
     pick: Pick,
     rounding: impl Fn(f64) -> Rounding,
 ) -> Result<Vec<u8>> {
+    render_pick_with_image(frozen, pick, rounding, false).map(|(png, _)| png)
+}
+
+fn render_pick_with_image(
+    frozen: &[FrozenOutput],
+    pick: Pick,
+    rounding: impl Fn(f64) -> Rounding,
+    keep_image: bool,
+) -> Result<(Vec<u8>, Option<Arc<quick_annotate::Image>>)> {
     let corner = |scale: f64| {
         if pick.corners.contains(&true) {
             rounding(scale)
@@ -2030,7 +2061,7 @@ fn render_pick(
             .pixel_crop(bounds, (pixels.width, pixels.height))
             .context("The selection is empty")?;
         let scale = f64::from(pixels.width) / bounds.width().max(1.0);
-        return encode_crop_png(&pixels.pixbuf(), crop, corner(scale), pick.corners);
+        return encode_crop(&pixels.pixbuf(), crop, corner(scale), pick.corners, keep_image);
     }
     let geometry: Vec<(Rect, (i32, i32))> = frozen
         .iter()
@@ -2052,11 +2083,14 @@ fn render_pick(
         bail!("no output under the selection was captured");
     }
     let surface = compose_canvas(&canvas, &sources, corner(canvas.scale), pick.corners)?;
+    let image = keep_image
+        .then(|| quick_annotate::Image::from_surface(&surface).ok().map(Arc::new))
+        .flatten();
     let mut png = Vec::new();
     surface
         .write_to_png(&mut png)
         .context("encode the composed PNG")?;
-    Ok(png)
+    Ok((png, image))
 }
 
 /// The preferences a capture reads, taken on the main thread before it starts.
@@ -2082,6 +2116,7 @@ fn finish_png(
     mode: Mode,
     png: &[u8],
     prefs: ShotPrefs,
+    preloaded: Option<Arc<quick_annotate::Image>>,
 ) -> Result<ShotResult> {
     match mode {
         Mode::Quick => {
@@ -2091,13 +2126,13 @@ fn finish_png(
         Mode::Ocr => ocr_png(png).map(ShotResult::Ocr),
         Mode::Annotate if prefs.annotate_keeps_raw => {
             store_screenshot(bridge, png, true, Keep { studio: true })
-                .map(|(source, _)| ShotResult::Annotate(source))
+                .map(|(source, _)| ShotResult::Annotate(source, preloaded))
         }
         Mode::Annotate => {
             let dir = crate::bridge_client::runtime_dir();
             let draft = provenance::write_draft(&dir, &draft_id(), png)
                 .context("write the private annotate draft")?;
-            Ok(ShotResult::Draft(draft))
+            Ok(ShotResult::Draft(draft, preloaded))
         }
         Mode::Screenshot => store_screenshot(bridge, png, true, Keep { studio: true })
             .map(|(source, status)| ShotResult::Screenshot { source, status }),
@@ -3048,10 +3083,12 @@ fn deliver(
         Ok(ShotResult::Screenshot { source, status }) => {
             show_corner_screenshot_toast(app, client, source, status);
         }
-        Ok(ShotResult::Draft(path)) => quick_annotate::open(app, client, Source::draft(path)),
-        Ok(ShotResult::Annotate(source)) => {
+        Ok(ShotResult::Draft(path, preloaded)) => {
+            quick_annotate::open_with_preloaded(app, client, Source::draft(path), preloaded)
+        }
+        Ok(ShotResult::Annotate(source, preloaded)) => {
             crate::notify_captures_changed();
-            quick_annotate::open(app, client, source);
+            quick_annotate::open_with_preloaded(app, client, source, preloaded);
         }
         Ok(ShotResult::Copied) => {}
         Ok(ShotResult::Ocr(status)) => show_shot_status(app, status),

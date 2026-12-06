@@ -1383,6 +1383,17 @@ impl Image {
         })
     }
 
+    pub fn from_pixbuf(pb: &Pixbuf) -> Result<Self> {
+        let surface =
+            cairo::ImageSurface::create(cairo::Format::ARgb32, pb.width(), pb.height())?;
+        {
+            let cr = cairo::Context::new(&surface)?;
+            cr.set_source_pixbuf(pb, 0.0, 0.0);
+            cr.paint()?;
+        }
+        Self::from_surface(&surface)
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let png = File::open(path)
             .map_err(anyhow::Error::from)
@@ -1391,14 +1402,7 @@ impl Image {
             Ok(surface) => Self::from_surface(&surface),
             Err(_) => {
                 let pb = Pixbuf::from_file(path).context("decode screenshot")?;
-                let surface =
-                    cairo::ImageSurface::create(cairo::Format::ARgb32, pb.width(), pb.height())?;
-                {
-                    let cr = cairo::Context::new(&surface)?;
-                    cr.set_source_pixbuf(&pb, 0.0, 0.0);
-                    cr.paint()?;
-                }
-                Self::from_surface(&surface)
+                Self::from_pixbuf(&pb)
             }
         }
     }
@@ -4889,14 +4893,33 @@ fn float_on_hyprland(size: (i32, i32)) {
 /// Super+Q closes it, its edges resize it and it maximizes like any app. The window shows at
 /// once; the pixels decode behind it. Edited drafts require confirmation before closing.
 pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, source: Source) {
-    open_from_corner(app, client, source, false);
+    open_with_image(app, client, source, false, None);
+}
+
+pub fn open_with_preloaded(
+    app: &Application,
+    client: &Rc<RefCell<BridgeClient>>,
+    source: Source,
+    preloaded: Option<Arc<Image>>,
+) {
+    open_with_image(app, client, source, false, preloaded);
 }
 
 pub fn open_from_corner(
     app: &Application,
     client: &Rc<RefCell<BridgeClient>>,
+    source: Source,
+    from_corner: bool,
+) {
+    open_with_image(app, client, source, from_corner, None);
+}
+
+fn open_with_image(
+    app: &Application,
+    client: &Rc<RefCell<BridgeClient>>,
     mut source: Source,
     from_corner: bool,
+    preloaded: Option<Arc<Image>>,
 ) {
     if gdk::Display::default().is_none() {
         discard_draft(&source, &runtime_dir());
@@ -4915,9 +4938,15 @@ pub fn open_from_corner(
     if let Some(media) = source.media.as_ref().filter(|_| project.is_some()) {
         source.path = media.clone();
     }
-    let dims = Pixbuf::file_info(&source.path)
-        .map(|(_, w, h)| (w, h))
-        .filter(|(w, h)| *w > 0 && *h > 0);
+    let dims = preloaded
+        .as_ref()
+        .map(|img| (img.width, img.height))
+        .filter(|(w, h)| *w > 0 && *h > 0)
+        .or_else(|| {
+            Pixbuf::file_info(&source.path)
+                .map(|(_, w, h)| (w, h))
+                .filter(|(w, h)| *w > 0 && *h > 0)
+        });
     let Some(dims) = dims else {
         discard_draft(&source, &runtime_dir());
         crate::show_shot_status(app, "Couldn't open that screenshot");
@@ -6020,6 +6049,16 @@ pub fn open_from_corner(
     let (width, height) = win.default_size();
     let (minimum_width, _, _, _) = body.measure(Orientation::Horizontal, -1);
     win.set_default_size(width.max(minimum_width), height);
+    if let Some(img) = preloaded {
+        ed.dims.set((img.width, img.height));
+        *ed.image.borrow_mut() = Some(img);
+        ed.say_dims();
+        ed.say_hint();
+        ed.sync();
+        win.present();
+        return;
+    }
+
     ed.say_dims();
     ed.say_hint();
     ed.sync();

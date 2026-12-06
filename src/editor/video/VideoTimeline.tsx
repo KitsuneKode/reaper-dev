@@ -333,6 +333,7 @@ export const VideoTimeline = memo(function VideoTimeline({
                 handlers={trimHandlers}
                 dragConfig={dragConfig}
                 onRestoreCut={edits.restoreCut}
+                onUpdateCut={edits.updateCutRange}
                 onUpdateRamp={edits.updateSpeedRamp}
               />
               <AudioTrackRow

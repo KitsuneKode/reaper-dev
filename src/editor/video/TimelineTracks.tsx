@@ -476,6 +476,7 @@ export const VideoTrackRow = memo(function VideoTrackRow({
   handlers,
   dragConfig,
   onRestoreCut,
+  onUpdateCut,
   onUpdateRamp,
   redactions,
 }: {
@@ -489,6 +490,7 @@ export const VideoTrackRow = memo(function VideoTrackRow({
   handlers: TrimHandlers;
   dragConfig: RangeDragConfig;
   onRestoreCut: (idx: number) => void;
+  onUpdateCut: (idx: number, startMs: number, endMs: number) => void;
   onUpdateRamp: (id: string, patch: Partial<SpeedRamp>) => void;
 }) {
   const { totalDur, trackWidth, trimStartPx, trimWidthPx } = geo;
@@ -542,18 +544,27 @@ export const VideoTrackRow = memo(function VideoTrackRow({
         </span>
       ))}
       {trim.cuts.map(([c0, c1], idx) => (
-        <Hint key={`${c0}-${c1}`} label="Cut pause · click to restore">
-          <button
-            type="button"
-            className="ve-cut"
+        <Hint
+          key={`${idx}-${c0}-${c1}`}
+          label={`Cut segment (${formatTimecode(c0)}–${formatTimecode(c1)}) · drag edges to resize · click to restore`}
+        >
+          <RangeBlock
             data-menu-kind="cut"
             data-menu-id={idx}
-            style={{ left: pctOf(c0, totalDur), width: `max(8px, ${pctOf(c1 - c0, totalDur)})` }}
-            aria-label={`Restore pause ${formatTimecode(c0)} to ${formatTimecode(c1)}`}
-            onClick={() => onRestoreCut(idx)}
+            className="ve-cut"
+            startMs={c0}
+            endMs={c1}
+            minDur={200}
+            totalDur={totalDur}
+            trackWidth={trackWidth}
+            dragConfig={dragConfig}
+            minWidthPx={14}
+            ariaLabel={`Cut segment ${formatTimecode(c0)} to ${formatTimecode(c1)}. Drag edges to resize, click to restore.`}
+            onActivate={() => onRestoreCut(idx)}
+            onCommit={(startMs, endMs) => onUpdateCut(idx, startMs, endMs)}
           >
             <RotateCcw strokeWidth={1.75} />
-          </button>
+          </RangeBlock>
         </Hint>
       ))}
       {(trim.speed_ramps ?? []).map((r) => (

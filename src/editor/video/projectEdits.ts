@@ -6,6 +6,7 @@ export const MIN_TRIM_MS = 400;
 const ZOOM_LENGTH_MS = 2400;
 const MIN_ZOOM_MS = 600;
 export const PAUSE_CUT_MS = 600;
+export const SEGMENT_CUT_MS = 2000;
 const MIN_CUT_MS = 200;
 
 type Cut = [number, number];
@@ -70,6 +71,34 @@ export function cutsWithPauseAt(trim: VideoTrimRange, playheadMs: number): Cut[]
   if (end - t < MIN_CUT_MS) return null;
   if (trim.cuts.some(([a, b]) => a === t && b === end)) return null;
   return uniqueCuts([...trim.cuts, [t, end]]);
+}
+
+export function cutsWithSegmentAt(
+  trim: VideoTrimRange,
+  playheadMs: number,
+  spanMs = SEGMENT_CUT_MS,
+): Cut[] | null {
+  const dur = Math.max(MIN_CUT_MS, Math.round(spanMs));
+  const maxStart = Math.max(trim.start_ms, trim.end_ms - dur);
+  const start = Math.max(trim.start_ms, Math.min(Math.round(playheadMs), maxStart));
+  const end = Math.min(trim.end_ms, start + dur);
+  if (end - start < MIN_CUT_MS) return null;
+  if (trim.cuts.some(([a, b]) => a === start && b === end)) return null;
+  return uniqueCuts([...trim.cuts, [start, end]]);
+}
+
+export function updateCutRangeIn(
+  trim: VideoTrimRange,
+  idx: number,
+  startMs: number,
+  endMs: number,
+): Cut[] | null {
+  if (idx < 0 || idx >= trim.cuts.length) return null;
+  const a = Math.max(trim.start_ms, Math.min(trim.end_ms - MIN_CUT_MS, Math.round(startMs)));
+  const b = Math.min(trim.end_ms, Math.max(a + MIN_CUT_MS, Math.round(endMs)));
+  if (b - a < MIN_CUT_MS) return null;
+  const next = trim.cuts.map((c, i): Cut => (i === idx ? [a, b] : c));
+  return uniqueCuts(next);
 }
 
 export function uniqueCuts(cuts: readonly Cut[]): Cut[] {

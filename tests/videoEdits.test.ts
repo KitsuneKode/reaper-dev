@@ -4,7 +4,9 @@ import {
   bubbleGrabOffset,
   bubblePositionAt,
   cutsWithPauseAt,
+  cutsWithSegmentAt,
   uniqueCuts,
+  updateCutRangeIn,
   initialPlayheadFrom,
   fieldsKey,
   insertZoom,
@@ -84,6 +86,14 @@ describe("zooms and cuts at the playhead", () => {
 
   test("a second pause cut at the same spot is refused", () => {
     expect(cutsWithPauseAt(trim({ cuts: [[1000, 1600]] }), 1000)).toBeNull();
+  });
+
+  test("segment cuts default to 2s, shift backward near the end, and resize cleanly", () => {
+    expect(cutsWithSegmentAt(trim(), 2000)).toEqual([[2000, 4000]]);
+    expect(cutsWithSegmentAt(trim(), 9900)).toEqual([[8000, 10_000]]);
+    expect(updateCutRangeIn(trim({ cuts: [[2000, 4000]] }), 0, 1500, 6200)).toEqual([
+      [1500, 6200],
+    ]);
   });
 
   test("identical cuts collapse to one", () => {

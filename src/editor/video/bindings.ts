@@ -1,4 +1,3 @@
-import { PAUSE_CUT_MS } from "./projectEdits";
 import type { HoldSource } from "./useVideoPlayer";
 
 export interface VideoKeyActions {
@@ -96,7 +95,7 @@ export const VIDEO_BINDINGS: VideoBinding[] = [
   {
     section: "Editing",
     keys: ["S"],
-    label: `Remove the next ${PAUSE_CUT_MS / 1000} s`,
+    label: "Cut segment at playhead",
     commands: { KeyS: (_e, a) => a.cutAtPlayhead() },
   },
   {
