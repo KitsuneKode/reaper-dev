@@ -4822,7 +4822,16 @@ fn float_on_hyprland(size: (i32, i32)) {
 /// Opens Quick-Annotate on `source` in its own floating window: a real toplevel, so
 /// Super+Q closes it, its edges resize it and it maximizes like any app. The window shows at
 /// once; the pixels decode behind it. Edited drafts require confirmation before closing.
-pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: Source) {
+pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, source: Source) {
+    open_from_corner(app, client, source, false);
+}
+
+pub fn open_from_corner(
+    app: &Application,
+    client: &Rc<RefCell<BridgeClient>>,
+    mut source: Source,
+    from_corner: bool,
+) {
     if gdk::Display::default().is_none() {
         discard_draft(&source, &runtime_dir());
         crate::open_studio_window();
@@ -5846,9 +5855,26 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
     }
     win.add_controller(keys);
 
+    let stage = GtkBox::new(Orientation::Vertical, 0);
+    stage.add_css_class("qa-stage");
+    stage.add_css_class("is-entering");
+    if from_corner {
+        stage.add_css_class("is-from-corner");
+    }
+    let closing_anim = Rc::new(Cell::new(false));
+    let ready_to_close = Rc::new(Cell::new(false));
     {
         let keep = RefCell::new(Some(Rc::clone(&ed)));
-        win.connect_close_request(move |_| {
+        let stage_ref = stage.downgrade();
+        let closing_anim = Rc::clone(&closing_anim);
+        let ready_to_close = Rc::clone(&ready_to_close);
+        win.connect_close_request(move |w| {
+            if ready_to_close.get() {
+                return glib::Propagation::Proceed;
+            }
+            if closing_anim.get() {
+                return glib::Propagation::Stop;
+            }
             let Some(ed) = keep.borrow().as_ref().cloned() else {
                 return glib::Propagation::Proceed;
             };
@@ -5868,7 +5894,23 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
             }
             keep.take();
             ed.shutdown();
-            glib::Propagation::Proceed
+            if w.has_css_class("reduce-motion") {
+                ready_to_close.set(true);
+                return glib::Propagation::Proceed;
+            }
+            closing_anim.set(true);
+            if let Some(st) = stage_ref.upgrade() {
+                st.add_css_class("is-leaving");
+            }
+            let w_ref = w.downgrade();
+            let ready = Rc::clone(&ready_to_close);
+            glib::timeout_add_local_once(Duration::from_millis(160), move || {
+                ready.set(true);
+                if let Some(win) = w_ref.upgrade() {
+                    win.close();
+                }
+            });
+            glib::Propagation::Stop
         });
     }
     {
@@ -5879,6 +5921,7 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
             }
         });
         let weak = Rc::downgrade(&ed);
+        let stage_ref = stage.downgrade();
         win.connect_map(move |_| {
             if let Some(ed) = weak.upgrade() {
                 ed.canvas.grab_focus();
@@ -5886,17 +5929,26 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
                 let current = (ed.win.width(), ed.win.height());
                 float_on_hyprland(float_size(current, ed.win.default_size()));
             }
+            let stage_ref = stage_ref.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(st) = stage_ref.upgrade() {
+                    st.remove_css_class("is-entering");
+                }
+            });
         });
     }
 
     let frame = Overlay::new();
+    frame.set_hexpand(true);
+    frame.set_vexpand(true);
     frame.set_child(Some(&glass::glass_surface(
         &body,
         22.0,
         &crate::theme_cell(),
     )));
     add_resize_handles(&win, &frame);
-    win.set_child(Some(&frame));
+    stage.append(&frame);
+    win.set_child(Some(&stage));
     let (width, height) = win.default_size();
     let (minimum_width, _, _, _) = body.measure(Orientation::Horizontal, -1);
     win.set_default_size(width.max(minimum_width), height);

@@ -265,6 +265,21 @@ last_cmd() {
     exec_overlay "$obin" --last-shot
 }
 
+annotate_cmd() {
+    local obin target abs
+    target="${1:-}"
+    if [ -z "$target" ] || [ ! -r "$target" ]; then
+        echo "Usage: reaper annotate <image-path>" >&2
+        return 2
+    fi
+    abs=$(readlink -f -- "$target" 2>/dev/null || printf '%s' "$target")
+    if ! obin=$(overlay_bin); then
+        echo "reaper: overlay binary not built (run: cd $ROOT && cargo build --release -p reaper-overlay)" >&2
+        return 1
+    fi
+    exec_overlay "$obin" --hidden --annotate-file "$abs"
+}
+
 resolve_electron_entry() {
     local cand
     for cand in \
@@ -1025,6 +1040,9 @@ case "$cmd" in
         ;;
     last)
         last_cmd "$@"
+        ;;
+    annotate)
+        annotate_cmd "$@"
         ;;
     pause)
         api_call POST "/api/record/pause" '{"paused":true}' pause

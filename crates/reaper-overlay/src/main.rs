@@ -1431,7 +1431,7 @@ impl ShotRequest {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum IpcCommand {
     Show,
     Hide,
@@ -1439,6 +1439,7 @@ enum IpcCommand {
     Quit,
     Pins,
     LastShot,
+    AnnotateFile(PathBuf),
     Stop,
     ToggleRecord,
     UpdateExecutable,
@@ -1455,6 +1456,13 @@ const MAX_SHOT_DELAY: u32 = 10;
 
 impl IpcCommand {
     fn parse(command: &str) -> Option<Self> {
+        if let Some(rest) = command.strip_prefix("annotate-file ") {
+            let trimmed = rest.trim();
+            if trimmed.is_empty() || trimmed.contains(['\0', '\n', '\r']) {
+                return None;
+            }
+            return Some(Self::AnnotateFile(PathBuf::from(trimmed)));
+        }
         let mut words = command.split(' ');
         let first = words.next()?;
         if first == "delay" {
@@ -1484,7 +1492,7 @@ impl IpcCommand {
         })
     }
 
-    fn line(self) -> String {
+    fn line(&self) -> String {
         match self {
             Self::Shot(shot, 0) => shot.command().to_owned(),
             Self::Shot(shot, secs) => format!("delay {secs} {}", shot.command()),
@@ -1494,6 +1502,7 @@ impl IpcCommand {
             Self::Quit => "quit".into(),
             Self::Pins => "pins".into(),
             Self::LastShot => "last-shot".into(),
+            Self::AnnotateFile(path) => format!("annotate-file {}", path.to_string_lossy()),
             Self::Stop => "stop".into(),
             Self::ToggleRecord => "toggle-record".into(),
             Self::UpdateExecutable => "update-executable".into(),
@@ -1525,6 +1534,15 @@ fn flag_command(arg: &str) -> Option<&'static str> {
 /// The command a whole argument list asks for: one action flag, and `--shot-delay N` turns a
 /// capture (a freeze-shot when no other capture flag is given) into a countdown first.
 fn args_command(args: &[String]) -> Option<IpcCommand> {
+    if let Some(path) = args
+        .windows(2)
+        .find(|w| w[0] == "--annotate-file")
+        .map(|w| w[1].as_str())
+        .or_else(|| args.iter().find_map(|a| a.strip_prefix("--annotate-file=")))
+        .filter(|p| !p.trim().is_empty())
+    {
+        return Some(IpcCommand::AnnotateFile(PathBuf::from(path)));
+    }
     let delay = args
         .windows(2)
         .find(|w| w[0] == "--shot-delay")
@@ -3558,7 +3576,7 @@ fn build_ui(
             if !window.is_visible() {
                 next.arg("--hidden");
             }
-            if let Some(command) = action {
+            if let Some(ref command) = action {
                 next.arg(format!("--resume-action={}", command.line()));
             }
             if let Ok(json) = serde_json::to_string(&*state.borrow()) {
@@ -4300,6 +4318,16 @@ fn build_ui(
                     }
                 }
                 IpcCommand::LastShot => open_last_shot(&app),
+                IpcCommand::AnnotateFile(path) => {
+                    quick_annotate::open(
+                        &app,
+                        &client,
+                        Source {
+                            path,
+                            ..Source::default()
+                        },
+                    );
+                }
                 IpcCommand::Show => {
                     if !state.borrow().recording {
                         if let Some(target) = pointer_gdk_monitor() {
@@ -4387,7 +4415,7 @@ fn build_ui(
                     };
                     let command = IpcCommand::parse(line.trim());
                     let answer_after_run = command == Some(IpcCommand::HideForCapture);
-                    if let Some(command) = command.filter(|_| answer_after_run) {
+                    if let Some(command) = command.as_ref().filter(|_| answer_after_run).cloned() {
                         let settle = run(command);
                         if !settle.is_zero() {
                             glib::timeout_future(settle).await;
@@ -4700,7 +4728,7 @@ fn main() {
     } else {
         args_command(&args)
     };
-    if let Some(command) = action.filter(|_| !resuming) {
+    if let Some(command) = action.as_ref().filter(|_| !resuming) {
         if send_ipc_command(&command.line()).is_ok() {
             return;
         }
@@ -4729,7 +4757,7 @@ fn main() {
     fonts::ensure_bundled_fonts();
     let idle_exit_secs = idle_exit_arg(&args);
     let start_visible = !args.iter().any(|a| a == "--hidden");
-    let initial = action;
+    let initial = RefCell::new(action);
 
     let app = Application::builder()
         .application_id("io.github.kitsunekode.Reaper.Overlay")
@@ -4737,7 +4765,7 @@ fn main() {
         .build();
     app.connect_activate(move |app| {
         if app.windows().is_empty() {
-            build_ui(app, start_visible, idle_exit_secs, initial);
+            build_ui(app, start_visible, idle_exit_secs, initial.borrow_mut().take());
         }
     });
     let empty: [&str; 0] = [];
@@ -4758,6 +4786,19 @@ mod tests {
             IpcCommand::parse("last-shot"),
             Some(IpcCommand::LastShot)
         ));
+        assert_eq!(
+            IpcCommand::parse("annotate-file /tmp/my shot.png"),
+            Some(IpcCommand::AnnotateFile(PathBuf::from("/tmp/my shot.png")))
+        );
+        assert_eq!(IpcCommand::parse("annotate-file "), None);
+        assert_eq!(
+            args_command(&[
+                "reaper-overlay".into(),
+                "--annotate-file".into(),
+                "/tmp/a.png".into()
+            ]),
+            Some(IpcCommand::AnnotateFile(PathBuf::from("/tmp/a.png")))
+        );
         assert!(matches!(
             IpcCommand::parse("annotate-shot"),
             Some(IpcCommand::Shot(
@@ -5166,7 +5207,7 @@ mod tests {
             IpcCommand::Shot(ShotRequest::Direct("window"), 2),
             IpcCommand::Stop,
         ] {
-            assert_eq!(IpcCommand::parse(&cmd.line()), Some(cmd), "{}", cmd.line());
+            assert_eq!(IpcCommand::parse(&cmd.line()), Some(cmd.clone()), "{}", cmd.line());
         }
     }
 

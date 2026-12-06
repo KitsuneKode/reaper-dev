@@ -230,7 +230,7 @@ pub fn show_thumbnail(
     let open_b = pill("Open");
     let delete_b = pill("Delete");
     delete_b.add_css_class("ct-danger");
-    open_b.update_property(&[A11y::Label("Open in the default image viewer")]);
+    open_b.update_property(&[A11y::Label("Open in Reaper Preview and Annotate")]);
     delete_b.update_property(&[A11y::Label("Move to Trash")]);
     pills.append(&copy_b);
     pills.append(&open_b);
@@ -255,10 +255,12 @@ pub fn show_thumbnail(
 
     let frame = GtkBox::new(Orientation::Vertical, 0);
     frame.add_css_class("ct-frame");
+    frame.add_css_class("is-entering");
     frame.append(&root);
     win.set_child(Some(&frame));
 
     let busy = Rc::new(Cell::new(false));
+    let launched = Rc::new(Cell::new(false));
     let close_now = {
         let win = win.downgrade();
         move || {
@@ -266,6 +268,31 @@ pub fn show_thumbnail(
                 w.close();
             }
         }
+    };
+    let launch_preview: Rc<dyn Fn()> = {
+        let win = win.downgrade();
+        let frame = frame.downgrade();
+        let app = app.downgrade();
+        let client = Rc::clone(client);
+        let source = source.clone();
+        let launched = Rc::clone(&launched);
+        Rc::new(move || {
+            if launched.replace(true) {
+                return;
+            }
+            if let Some(f) = frame.upgrade() {
+                f.add_css_class("is-launching");
+            }
+            if let Some(app) = app.upgrade() {
+                crate::quick_annotate::open_from_corner(&app, &client, source.clone(), true);
+            }
+            let win = win.clone();
+            glib::timeout_add_local_once(Duration::from_millis(140), move || {
+                if let Some(w) = win.upgrade() {
+                    w.close();
+                }
+            });
+        })
     };
     let note_ref = note.downgrade();
 
@@ -286,16 +313,8 @@ pub fn show_thumbnail(
         });
     }
     {
-        let close_now = close_now.clone();
-        let app = app.downgrade();
-        let client = Rc::clone(client);
-        let source = source.clone();
-        edit_b.connect_clicked(move |_| {
-            close_now();
-            if let Some(app) = app.upgrade() {
-                crate::quick_annotate::open(&app, &client, source.clone());
-            }
-        });
+        let launch_preview = Rc::clone(&launch_preview);
+        edit_b.connect_clicked(move |_| launch_preview());
     }
     {
         let p = path.clone();
@@ -315,12 +334,8 @@ pub fn show_thumbnail(
         });
     }
     {
-        let shared = crate::provenance::share_path(&path);
-        let close_now = close_now.clone();
-        open_b.connect_clicked(move |_| {
-            close_now();
-            crate::open_in_default_app(&shared);
-        });
+        let launch_preview = Rc::clone(&launch_preview);
+        open_b.connect_clicked(move |_| launch_preview());
     }
     {
         let source = source.clone();
@@ -441,6 +456,32 @@ pub fn show_thumbnail(
         });
     }
     root.add_controller(source_ctl);
+
+    let click = gtk4::GestureClick::new();
+    click.set_button(1);
+    {
+        let dragging = Rc::clone(&dragging);
+        let launch_preview = Rc::clone(&launch_preview);
+        click.connect_released(move |_, n, _, _| {
+            if n == 1 && !dragging.get() {
+                launch_preview();
+            }
+        });
+    }
+    canvas.set_can_target(true);
+    canvas.add_controller(click);
+
+    {
+        let frame = frame.downgrade();
+        win.connect_map(move |_| {
+            let frame = frame.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(f) = frame.upgrade() {
+                    f.remove_css_class("is-entering");
+                }
+            });
+        });
+    }
 
     let motion = EventControllerMotion::new();
     {
