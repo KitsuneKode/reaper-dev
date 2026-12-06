@@ -199,6 +199,70 @@ function FrameGroup({ project, view, edits }: InspectorContext) {
         onChange={(v) => edits.updateFrame({ tilt: v })}
         format={(v) => `${Math.round(v * 100)}%`}
       />
+      <div className="ve-stack">
+        <span className="insp-meta">3D perspective</span>
+        <div className="grid grid-cols-4 gap-1">
+          {[
+            { label: "Flat", pitch: 0, yaw: 0, roll: 0 },
+            { label: "Almonk", pitch: 12, yaw: -14, roll: -2 },
+            { label: "Hero", pitch: 8, yaw: 14, roll: 1 },
+            { label: "Desk", pitch: 18, yaw: 0, roll: 0 },
+          ].map((preset) => {
+            const active =
+              Math.round(project.frame.pitch ?? 0) === preset.pitch &&
+              Math.round(project.frame.yaw ?? 0) === preset.yaw &&
+              Math.round(project.frame.roll ?? 0) === preset.roll;
+            return (
+              <button
+                key={preset.label}
+                type="button"
+                aria-pressed={active}
+                onClick={() =>
+                  edits.updateFrame({
+                    pitch: preset.pitch,
+                    yaw: preset.yaw,
+                    roll: preset.roll,
+                  })
+                }
+                className={
+                  active
+                    ? "h-6 rounded-md bg-accent/20 px-1.5 text-[11px] font-medium text-ink-1 inset-ring inset-ring-accent/60"
+                    : "h-6 rounded-md bg-well px-1.5 text-[11px] font-medium text-ink-2 inset-ring inset-ring-line hover:text-ink-1"
+                }
+              >
+                {preset.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+      <SliderField
+        label="Pitch (X)"
+        min={-30}
+        max={30}
+        step={1}
+        value={project.frame.pitch ?? 0}
+        onChange={(v) => edits.updateFrame({ pitch: v })}
+        format={(v) => `${Math.round(v)}°`}
+      />
+      <SliderField
+        label="Yaw (Y)"
+        min={-30}
+        max={30}
+        step={1}
+        value={project.frame.yaw ?? 0}
+        onChange={(v) => edits.updateFrame({ yaw: v })}
+        format={(v) => `${Math.round(v)}°`}
+      />
+      <SliderField
+        label="Roll (Z)"
+        min={-15}
+        max={15}
+        step={1}
+        value={project.frame.roll ?? 0}
+        onChange={(v) => edits.updateFrame({ roll: v })}
+        format={(v) => `${Math.round(v)}°`}
+      />
     </InspectorGroup>
   );
 }

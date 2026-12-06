@@ -628,6 +628,9 @@ export function staticLayerKey(
     f.radius,
     f.shadow,
     f.tilt ?? 0,
+    f.pitch ?? 0,
+    f.yaw ?? 0,
+    f.roll ?? 0,
     f.browser_bar ? 1 : 0,
     f.reframe ?? "fit",
     project.webcam?.enabled && project.webcam.layout === "stack" ? 1 : 0,
@@ -790,15 +793,29 @@ export function frameTiltAt(
   cam: { scale: number; centerX: number; centerY: number },
 ): TiltAffine | null {
   const tilt = Math.max(0, Math.min(1, project.frame.tilt ?? 0));
-  if (tilt <= 0.001) return null;
+  const pitch = Math.max(-35, Math.min(35, project.frame.pitch ?? 0));
+  const yaw = Math.max(-35, Math.min(35, project.frame.yaw ?? 0));
+  const roll = Math.max(-20, Math.min(20, project.frame.roll ?? 0));
+  if (tilt <= 0.001 && Math.abs(pitch) <= 0.05 && Math.abs(yaw) <= 0.05 && Math.abs(roll) <= 0.05) {
+    return null;
+  }
   const lift = Math.min(1.5, Math.max(0, cam.scale - 1));
   const focusOffX = (cam.centerX - 0.5) * lift;
   const focusOffY = (cam.centerY - 0.5) * lift;
+  const pr = (pitch * Math.PI) / 180;
+  const yr = (yaw * Math.PI) / 180;
+  const rr = (roll * Math.PI) / 180;
+  const sx = Math.cos(yr) * (1 - tilt * 0.025);
+  const sy = Math.cos(pr) * (1 - tilt * 0.032);
+  const skewY = Math.sin(yr) * 0.14 + tilt * (-0.022 * focusOffX);
+  const skewX = -Math.sin(pr) * 0.12 + tilt * (0.018 - 0.02 * focusOffY);
+  const cr = Math.cos(rr);
+  const sr = Math.sin(rr);
   return {
-    a: 1 - tilt * 0.025,
-    b: tilt * (-0.022 * focusOffX),
-    c: tilt * (0.018 - 0.02 * focusOffY),
-    d: 1 - tilt * 0.032,
+    a: cr * sx - sr * skewY,
+    b: sr * sx + cr * skewY,
+    c: cr * skewX - sr * sy,
+    d: sr * skewX + cr * sy,
     cx: geo.frameX + geo.frameW / 2,
     cy: geo.frameY + geo.frameH / 2,
   };

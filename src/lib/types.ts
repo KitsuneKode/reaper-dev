@@ -163,6 +163,9 @@ export interface FrameStyle {
   aspect: FrameAspect;
   browser_bar: boolean;
   tilt?: number;
+  pitch?: number;
+  yaw?: number;
+  roll?: number;
   reframe?: Reframe;
 }
 

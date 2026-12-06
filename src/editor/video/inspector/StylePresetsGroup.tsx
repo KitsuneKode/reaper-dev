@@ -1,9 +1,15 @@
-import { Bookmark, Trash2 } from "lucide-react";
-import { type FormEvent, useEffect, useId, useState } from "react";
+import { Bookmark, Download, Sparkles, Trash2, Upload } from "lucide-react";
+import { type ChangeEvent, type FormEvent, useEffect, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { deleteStudioPreset, listStudioPresets, saveStudioPreset } from "../../../lib/bridge";
 import { errorText } from "../../../lib/dom";
+import {
+  exportTemplateJson,
+  LAUNCH_TEMPLATES,
+  type LaunchTemplate,
+  parseImportedTemplate,
+} from "../../../lib/launchTemplates";
 import type { StudioPreset } from "../../../lib/types";
 import { applyLook, lookOf } from "../styleLook";
 import { type InspectorContext, InspectorGroup, InspNum } from "./InspectorGroup";
@@ -35,8 +41,43 @@ export function StylePresetsGroup({ project, edits }: InspectorContext) {
   const [draft, setDraft] = useState("");
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState<Status>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
   const id = useId();
   if (project.demo_mode) return null;
+
+  const applyTemplate = (tpl: LaunchTemplate) => {
+    edits.updateProject(applyLook(project, tpl.look));
+    setStatus({ text: `Applied “${tpl.name}”. Undo puts the old look back.` });
+  };
+
+  const exportTemplate = () => {
+    const label = draft.trim() || project.title || "reaper-template";
+    const json = exportTemplateJson(label, lookOf(project));
+    const blob = new Blob([json], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "template"}.reaper-template.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setStatus({ text: `Exported “${label}” template JSON.` });
+  };
+
+  const onImportFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const imported = parseImportedTemplate(text, lookOf(project));
+      edits.updateProject(applyLook(project, imported.look));
+      setStatus({
+        text: `Imported ${imported.source === "capcut" ? "CapCut" : "Reaper"} template “${imported.name}”.`,
+      });
+    } catch (err) {
+      setStatus({ text: errorText(err, "Couldn’t import that template JSON."), error: true });
+    }
+  };
 
   const save = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -79,6 +120,52 @@ export function StylePresetsGroup({ project, edits }: InspectorContext) {
         Backdrop, frame, format, cursor, caption style, camera look and audio clean-up. Never this
         take’s cuts, captions, music or narration.
       </p>
+      <div className="ve-stack">
+        <span className="insp-meta flex items-center gap-1">
+          <Sparkles className="size-3" strokeWidth={1.75} />
+          Launch templates
+        </span>
+        <ul className="insp-list" aria-label="Built-in launch templates">
+          {LAUNCH_TEMPLATES.map((tpl) => (
+            <li key={tpl.id}>
+              <button
+                type="button"
+                className="insp-list-row w-full"
+                aria-label={`Apply ${tpl.name} template`}
+                onClick={() => applyTemplate(tpl)}
+              >
+                <span className="flex min-w-0 flex-1 flex-col text-left">
+                  <span className="truncate font-medium text-ink-1">{tpl.name}</span>
+                  <span className="truncate text-[11px] text-ink-3">{tpl.tagline}</span>
+                </span>
+                <span className="text-ink-3">Apply</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      </div>
+      <div className="flex gap-1.5">
+        <Button type="button" variant="secondary" className="flex-1" onClick={exportTemplate}>
+          <Download data-icon="inline-start" strokeWidth={1.75} />
+          Export JSON
+        </Button>
+        <Button
+          type="button"
+          variant="secondary"
+          className="flex-1"
+          onClick={() => fileRef.current?.click()}
+        >
+          <Upload data-icon="inline-start" strokeWidth={1.75} />
+          Import / CapCut
+        </Button>
+        <input
+          ref={fileRef}
+          type="file"
+          accept=".json,application/json"
+          className="hidden"
+          onChange={(e) => void onImportFile(e)}
+        />
+      </div>
       <form className="flex flex-col gap-1.5" onSubmit={(e) => void save(e)}>
         <label htmlFor={id} className="sfield-label">
           Save this look as

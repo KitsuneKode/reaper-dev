@@ -23,7 +23,7 @@ struct Uniforms {
     caption_alpha: f32,
     view_rect: vec4<f32>,       // crop of the source the frame shows: left, top, width, height (0..1)
     wm_rect: vec4<f32>,         // watermark x, y, w, h in output pixels
-    wm_params: vec4<f32>,       // enabled (0/1), unused x3
+    wm_params: vec4<f32>,       // enabled (0/1), pitch_deg (-35..35), yaw_deg (-35..35), roll_deg (-20..20)
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -382,10 +382,40 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let f_half = u.frame_rect.zw * 0.5 + bar_half;
     let radius = u.cam_params.w;
 
-    // Optional subtle 3D perspective tilt driven by frame tilt strength and camera focus offset.
+    // True 3D perspective ray-plane projection (pitch/yaw/roll) plus dynamic zoom-coupled tilt.
     let tilt = clamp(u.vel_params.w, 0.0, 1.0);
+    let pitch_deg = clamp(u.wm_params.y, -35.0, 35.0);
+    let yaw_deg = clamp(u.wm_params.z, -35.0, 35.0);
+    let roll_deg = clamp(u.wm_params.w, -20.0, 20.0);
+    let persp_mag = max(tilt, clamp((abs(pitch_deg) + abs(yaw_deg) + abs(roll_deg)) / 24.0, 0.0, 1.0));
     var eval_px = px;
-    if (tilt > 0.001) {
+    if (abs(pitch_deg) > 0.05 || abs(yaw_deg) > 0.05 || abs(roll_deg) > 0.05) {
+        let unit_h = max(f_half.y, 1.0);
+        var p = (px - f_center) / unit_h;
+        let rr = radians(-roll_deg);
+        let cr = cos(rr);
+        let sr = sin(rr);
+        p = vec2<f32>(p.x * cr - p.y * sr, p.x * sr + p.y * cr);
+        let cam0 = camera_at(0.0);
+        let focus_off = (cam0.focus - vec2<f32>(0.5)) * clamp(cam0.scale - 1.0, 0.0, 1.5);
+        let pr = radians(pitch_deg + tilt * (4.0 - 5.0 * focus_off.y));
+        let yr = radians(yaw_deg - tilt * (6.0 * focus_off.x));
+        let cp = cos(pr);
+        let sp = sin(pr);
+        let cy = cos(yr);
+        let sy = sin(yr);
+        let u_axis = vec3<f32>(cy, 0.0, sy);
+        let v_axis = vec3<f32>(sy * sp, cp, -cy * sp);
+        let normal = vec3<f32>(-sy * cp, sp, cy * cp);
+        let z_cam = 2.65;
+        let rd = vec3<f32>(p.x, p.y, -z_cam);
+        let denom = dot(rd, normal);
+        if (abs(denom) > 0.08) {
+            let t_hit = -z_cam * normal.z / denom;
+            let hit = vec3<f32>(0.0, 0.0, z_cam) + rd * t_hit;
+            eval_px = f_center + vec2<f32>(dot(hit, u_axis), dot(hit, v_axis)) * unit_h;
+        }
+    } else if (tilt > 0.001) {
         let cam0 = camera_at(0.0);
         let focus_off = (cam0.focus - vec2<f32>(0.5)) * clamp(cam0.scale - 1.0, 0.0, 1.5);
         let norm = (px - f_center) / max(f_half, vec2<f32>(1.0));
@@ -439,10 +469,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             }
         }
 
-        // Subtle rim specular highlight when 3D tilt is enabled
-        if (tilt > 0.001) {
+        // Subtle rim specular highlight when 3D tilt or perspective is enabled
+        if (persp_mag > 0.001) {
             let rim = clamp(1.0 - abs(d_frame + 0.75), 0.0, 1.0);
-            screen_col = mix(screen_col, vec3<f32>(1.0), rim * 0.14 * tilt);
+            screen_col = mix(screen_col, vec3<f32>(1.0), rim * 0.18 * persp_mag);
         }
 
         color = mix(color, screen_col, frame_alpha * u.scene_alpha);

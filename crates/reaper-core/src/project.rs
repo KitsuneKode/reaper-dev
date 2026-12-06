@@ -74,6 +74,12 @@ pub struct FrameStyle {
     pub browser_bar: bool,
     #[serde(default)]
     pub tilt: f64,
+    #[serde(default)]
+    pub pitch: f64,
+    #[serde(default)]
+    pub yaw: f64,
+    #[serde(default)]
+    pub roll: f64,
     /// `"follow"` crops a window of the recording that tracks the cursor and zooms;
     /// anything else fits the whole recording inside the canvas.
     #[serde(default)]
@@ -92,6 +98,12 @@ struct FrameStyleWire {
     browser_bar: bool,
     #[serde(default)]
     tilt: f64,
+    #[serde(default)]
+    pitch: f64,
+    #[serde(default)]
+    yaw: f64,
+    #[serde(default)]
+    roll: f64,
     #[serde(default)]
     reframe: String,
     #[serde(default)]
@@ -113,6 +125,9 @@ impl From<FrameStyleWire> for FrameStyle {
             aspect: w.aspect,
             browser_bar: w.browser_bar,
             tilt: w.tilt,
+            pitch: w.pitch,
+            yaw: w.yaw,
+            roll: w.roll,
             reframe,
         }
     }
@@ -128,6 +143,9 @@ impl Default for FrameStyle {
             aspect: "auto".into(),
             browser_bar: false,
             tilt: 0.0,
+            pitch: 0.0,
+            yaw: 0.0,
+            roll: 0.0,
             reframe: String::new(),
         }
     }

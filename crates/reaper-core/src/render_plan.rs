@@ -279,7 +279,11 @@ pub fn fallback_gaps(
 ) -> Vec<FallbackGap> {
     let mut gaps = Vec::new();
     let mut gap = |id, label| gaps.push(FallbackGap { id, label });
-    if project.frame.tilt > 0.001 {
+    if project.frame.tilt > 0.001
+        || project.frame.pitch.abs() > 0.05
+        || project.frame.yaw.abs() > 0.05
+        || project.frame.roll.abs() > 0.05
+    {
         gap("tilt", "3D tilt");
     }
     if project.backdrop.halftone {

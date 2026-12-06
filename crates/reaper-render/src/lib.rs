@@ -119,6 +119,9 @@ pub struct FrameRenderParams<'a> {
     /// Frame shadow strength (0 is none): opacity `0.18 + 0.5 s`, blur `64 s` px, drop `22 s` px.
     pub shadow: f32,
     pub frame_tilt: f32,
+    pub frame_pitch_deg: f32,
+    pub frame_yaw_deg: f32,
+    pub frame_roll_deg: f32,
     pub backdrop_kind: BackdropKind,
     pub backdrop_image: Option<RgbaFrame<'a>>,
     pub backdrop_blur: f32,
@@ -1411,9 +1414,9 @@ impl GpuCompositor {
             wm_rect: self.watermark.as_ref().map_or([0.0; 4], |(_, r)| *r),
             wm_params: [
                 if self.watermark.is_some() { 1.0 } else { 0.0 },
-                0.0,
-                0.0,
-                0.0,
+                params.frame_pitch_deg.clamp(-35.0, 35.0),
+                params.frame_yaw_deg.clamp(-35.0, 35.0),
+                params.frame_roll_deg.clamp(-20.0, 20.0),
             ],
             frame_rect: [fx, fy, fw, fh],
             cam_params: [
@@ -1718,6 +1721,9 @@ mod tests {
             radius: 16.0,
             shadow: 0.6,
             frame_tilt: 0.0,
+            frame_pitch_deg: 0.0,
+            frame_yaw_deg: 0.0,
+            frame_roll_deg: 0.0,
             backdrop_kind: BackdropKind::Gradient,
             backdrop_image: None,
             backdrop_blur: 0.0,

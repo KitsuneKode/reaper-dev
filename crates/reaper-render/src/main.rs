@@ -901,6 +901,9 @@ fn render_video_gpu(
                 radius: (proj.frame.radius * layout.scale) as f32,
                 shadow: proj.frame.shadow as f32,
                 frame_tilt: proj.frame.tilt as f32,
+                frame_pitch_deg: proj.frame.pitch as f32,
+                frame_yaw_deg: proj.frame.yaw as f32,
+                frame_roll_deg: proj.frame.roll as f32,
                 backdrop_kind,
                 backdrop_image: None,
                 backdrop_blur: if backdrop_preblurred {
