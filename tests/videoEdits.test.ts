@@ -91,9 +91,7 @@ describe("zooms and cuts at the playhead", () => {
   test("segment cuts default to 2s, shift backward near the end, and resize cleanly", () => {
     expect(cutsWithSegmentAt(trim(), 2000)).toEqual([[2000, 4000]]);
     expect(cutsWithSegmentAt(trim(), 9900)).toEqual([[8000, 10_000]]);
-    expect(updateCutRangeIn(trim({ cuts: [[2000, 4000]] }), 0, 1500, 6200)).toEqual([
-      [1500, 6200],
-    ]);
+    expect(updateCutRangeIn(trim({ cuts: [[2000, 4000]] }), 0, 1500, 6200)).toEqual([[1500, 6200]]);
   });
 
   test("identical cuts collapse to one", () => {

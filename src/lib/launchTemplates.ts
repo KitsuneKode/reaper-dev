@@ -270,9 +270,16 @@ export function parseImportedTemplate(
   fallbackLook: StudioLook,
 ): { name: string; look: StudioLook; source: "reaper" | "capcut" } {
   const parsed = JSON.parse(raw) as Record<string, unknown>;
-  if (parsed && parsed.schema === "reaper-template/v1" && parsed.look && typeof parsed.look === "object") {
+  if (
+    parsed &&
+    parsed.schema === "reaper-template/v1" &&
+    parsed.look &&
+    typeof parsed.look === "object"
+  ) {
     const look = parsed.look as Partial<StudioLook>;
-    const rawFrame = (look.frame && typeof look.frame === "object" ? look.frame : {}) as Partial<StudioLook["frame"]>;
+    const rawFrame = (look.frame && typeof look.frame === "object" ? look.frame : {}) as Partial<
+      StudioLook["frame"]
+    >;
     const frame: StudioLook["frame"] = {
       ...fallbackLook.frame,
       ...rawFrame,
@@ -286,20 +293,31 @@ export function parseImportedTemplate(
       roll: clampFinite(rawFrame.roll, fallbackLook.frame.roll ?? 0, -25, 25),
     };
     return {
-      name: typeof parsed.name === "string" && parsed.name.trim() ? parsed.name.trim().slice(0, 80) : "Imported template",
+      name:
+        typeof parsed.name === "string" && parsed.name.trim()
+          ? parsed.name.trim().slice(0, 80)
+          : "Imported template",
       look: {
         ...fallbackLook,
         ...look,
         cursor_scale: clampFinite(look.cursor_scale, fallbackLook.cursor_scale, 0.5, 3),
-        backdrop: { ...fallbackLook.backdrop, ...(look.backdrop && typeof look.backdrop === "object" ? look.backdrop : {}) },
+        backdrop: {
+          ...fallbackLook.backdrop,
+          ...(look.backdrop && typeof look.backdrop === "object" ? look.backdrop : {}),
+        },
         frame,
-        webcam: { ...fallbackLook.webcam, ...(look.webcam && typeof look.webcam === "object" ? look.webcam : {}) },
+        webcam: {
+          ...fallbackLook.webcam,
+          ...(look.webcam && typeof look.webcam === "object" ? look.webcam : {}),
+        },
         audio: fallbackLook.audio,
       },
       source: "reaper",
     };
   }
-  const canvas = parsed?.canvas_config as { width?: number; height?: number; ratio?: string } | undefined;
+  const canvas = parsed?.canvas_config as
+    | { width?: number; height?: number; ratio?: string }
+    | undefined;
   if (canvas && (typeof canvas.width === "number" || typeof canvas.ratio === "string")) {
     const aspect =
       canvas.ratio === "9:16" ||
@@ -331,5 +349,7 @@ export function parseImportedTemplate(
       },
     };
   }
-  throw new Error("Unsupported template JSON (expected a Reaper template or CapCut draft_content.json).");
+  throw new Error(
+    "Unsupported template JSON (expected a Reaper template or CapCut draft_content.json).",
+  );
 }

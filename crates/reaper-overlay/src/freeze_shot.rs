@@ -1959,7 +1959,11 @@ fn encode_crop(
         cr.paint().context("paint rounded crop")?;
     }
     let image = keep_image
-        .then(|| quick_annotate::Image::from_surface(&surface).ok().map(Arc::new))
+        .then(|| {
+            quick_annotate::Image::from_surface(&surface)
+                .ok()
+                .map(Arc::new)
+        })
         .flatten();
     let mut png = Vec::new();
     surface
@@ -2061,7 +2065,13 @@ fn render_pick_with_image(
             .pixel_crop(bounds, (pixels.width, pixels.height))
             .context("The selection is empty")?;
         let scale = f64::from(pixels.width) / bounds.width().max(1.0);
-        return encode_crop(&pixels.pixbuf(), crop, corner(scale), pick.corners, keep_image);
+        return encode_crop(
+            &pixels.pixbuf(),
+            crop,
+            corner(scale),
+            pick.corners,
+            keep_image,
+        );
     }
     let geometry: Vec<(Rect, (i32, i32))> = frozen
         .iter()
@@ -2084,7 +2094,11 @@ fn render_pick_with_image(
     }
     let surface = compose_canvas(&canvas, &sources, corner(canvas.scale), pick.corners)?;
     let image = keep_image
-        .then(|| quick_annotate::Image::from_surface(&surface).ok().map(Arc::new))
+        .then(|| {
+            quick_annotate::Image::from_surface(&surface)
+                .ok()
+                .map(Arc::new)
+        })
         .flatten();
     let mut png = Vec::new();
     surface
@@ -2172,10 +2186,7 @@ impl ScrollRegion {
     }
 
     fn scroll_point(self) -> (i32, i32) {
-        (
-            self.x + (self.w * 52) / 100,
-            self.y + (self.h * 48) / 100,
-        )
+        (self.x + (self.w * 52) / 100, self.y + (self.h * 48) / 100)
     }
 
     fn wheel_steps(self) -> u32 {
@@ -2516,7 +2527,8 @@ fn open_scroll_hud(
     bar.append(&done_btn);
     bar.append(&cancel_btn);
 
-    let surface = crate::glass::glass_surface(&bar, crate::glass::PILL_HEIGHT / 2.0, &crate::theme_cell());
+    let surface =
+        crate::glass::glass_surface(&bar, crate::glass::PILL_HEIGHT / 2.0, &crate::theme_cell());
     win.set_child(Some(&surface));
 
     let frames: Rc<RefCell<std::collections::VecDeque<PathBuf>>> =

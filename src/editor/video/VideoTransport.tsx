@@ -113,10 +113,7 @@ export function VideoTransport({
             <span ref={player.timecodeElRef} className="ink-1">
               {clock(player.playheadRef.current ?? initialPlayhead)}
             </span>
-            <span className="ink-3">
-              {" "}
-              / {clock(editedDur ? outDur : project.duration_ms)}
-            </span>
+            <span className="ink-3"> / {clock(editedDur ? outDur : project.duration_ms)}</span>
           </button>
         </Hint>
         <span ref={player.chapterElRef} className="ve-transport-chapter" />

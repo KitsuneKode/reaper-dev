@@ -226,8 +226,8 @@ function FrameGroup({ project, view, edits }: InspectorContext) {
                 }
                 className={
                   active
-                    ? "h-6 rounded-md bg-accent/20 px-1.5 text-[11px] font-medium text-ink-1 inset-ring inset-ring-accent/60"
-                    : "h-6 rounded-md bg-well px-1.5 text-[11px] font-medium text-ink-2 inset-ring inset-ring-line hover:text-ink-1"
+                    ? "h-6 rounded-md bg-accent/20 px-1.5 text-2xs font-medium text-ink-1 inset-ring inset-ring-accent/60"
+                    : "h-6 rounded-md bg-well px-1.5 text-2xs font-medium text-ink-2 inset-ring inset-ring-line hover:text-ink-1"
                 }
               >
                 {preset.label}
@@ -440,7 +440,7 @@ function TrimGroup({ project, edits, tasks, player }: InspectorContext) {
       {trim.cuts.length > 0 && (
         <ul className="insp-list">
           {trim.cuts.map(([a, b], idx) => (
-            <li key={`${idx}-${a}-${b}`} className="flex items-center gap-1">
+            <li key={`${a}-${b}`} className="flex items-center gap-1">
               <button
                 type="button"
                 className="insp-list-row flex-1"

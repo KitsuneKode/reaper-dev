@@ -57,7 +57,12 @@ export function StylePresetsGroup({ project, edits }: InspectorContext) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `${label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "template"}.reaper-template.json`;
+    a.download = `${
+      label
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "") || "template"
+    }.reaper-template.json`;
     a.click();
     URL.revokeObjectURL(url);
     setStatus({ text: `Exported “${label}” template JSON.` });
@@ -136,7 +141,7 @@ export function StylePresetsGroup({ project, edits }: InspectorContext) {
               >
                 <span className="flex min-w-0 flex-1 flex-col text-left">
                   <span className="truncate font-medium text-ink-1">{tpl.name}</span>
-                  <span className="truncate text-[11px] text-ink-3">{tpl.tagline}</span>
+                  <span className="truncate text-2xs text-ink-3">{tpl.tagline}</span>
                 </span>
                 <span className="text-ink-3">Apply</span>
               </button>

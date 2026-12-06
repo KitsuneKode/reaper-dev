@@ -381,8 +381,8 @@ pub fn toggle_maximize_own_window(title: &str) -> Option<bool> {
     let addr = win.address.clone();
     let _ = dispatch(&format!("hl.dsp.focus({{ window = \"address:{addr}\" }})"))
         || dispatch(&format!("focuswindow address:{addr}"));
-    let ok = dispatch("hl.dsp.window.fullscreen({ mode = \"maximized\" })")
-        || dispatch("fullscreen 1");
+    let ok =
+        dispatch("hl.dsp.window.fullscreen({ mode = \"maximized\" })") || dispatch("fullscreen 1");
     if !ok {
         return None;
     }

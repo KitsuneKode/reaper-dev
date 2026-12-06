@@ -1,11 +1,10 @@
 use super::{
-    gdk_monitors, pill_monitor, pill_viewport, place_pill, save_pill_pos,
-    surface_window, PillPos, PillState, PillViewport, Prefs,
+    gdk_monitors, pill_monitor, pill_viewport, place_pill, save_pill_pos, surface_window, PillPos,
+    PillState, PillViewport, Prefs,
 };
 use gtk4::prelude::*;
 use gtk4::{
-    gdk, glib, ApplicationWindow, EventControllerLegacy, GestureClick, Overlay,
-    Picture, Snapshot,
+    gdk, glib, ApplicationWindow, EventControllerLegacy, GestureClick, Overlay, Picture, Snapshot,
 };
 use gtk4_layer_shell::{Edge, Layer, LayerShell};
 use std::cell::{Cell, RefCell};

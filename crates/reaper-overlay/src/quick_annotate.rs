@@ -1384,8 +1384,7 @@ impl Image {
     }
 
     pub fn from_pixbuf(pb: &Pixbuf) -> Result<Self> {
-        let surface =
-            cairo::ImageSurface::create(cairo::Format::ARgb32, pb.width(), pb.height())?;
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, pb.width(), pb.height())?;
         {
             let cr = cairo::Context::new(&surface)?;
             cr.set_source_pixbuf(pb, 0.0, 0.0);
@@ -3403,7 +3402,10 @@ impl Editor {
             .stderr(std::process::Stdio::null())
             .output();
         let Ok(out) = output else {
-            self.say("Install tesseract for one-click secret redaction", Some(HINT_MS));
+            self.say(
+                "Install tesseract for one-click secret redaction",
+                Some(HINT_MS),
+            );
             return;
         };
         if !out.status.success() {
@@ -3574,11 +3576,7 @@ impl Editor {
         if self.hover.replace(hit) != hit {
             self.canvas.queue_draw();
         }
-        self.set_cursor(if hit.is_some() {
-            "move"
-        } else {
-            tool.cursor()
-        });
+        self.set_cursor(if hit.is_some() { "move" } else { tool.cursor() });
     }
 
     fn say_dims(&self) {
@@ -3634,11 +3632,12 @@ impl Editor {
         } else {
             tool.cursor()
         });
-        self.expand_view.set_icon(if self.win.is_maximized() || self.expanded.get() {
-            Icon::Restore
-        } else {
-            Icon::Maximize
-        });
+        self.expand_view
+            .set_icon(if self.win.is_maximized() || self.expanded.get() {
+                Icon::Restore
+            } else {
+                Icon::Maximize
+            });
         self.sync_zoom();
         self.canvas.queue_draw();
     }
@@ -6100,7 +6099,10 @@ fn open_with_image(
 
 fn looks_like_secret_token(raw: &str) -> bool {
     let w = raw.trim_matches(|c: char| {
-        matches!(c, '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}')
+        matches!(
+            c,
+            '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}'
+        )
     });
     if w.len() < 12 {
         return false;
@@ -8354,7 +8356,10 @@ mod tests {
             Tool::Spotlight,
             Tool::Redact,
         ] {
-            assert!(tool.auto_selects(), "{tool:?} should auto-select after draw");
+            assert!(
+                tool.auto_selects(),
+                "{tool:?} should auto-select after draw"
+            );
         }
         for tool in [
             Tool::Select,

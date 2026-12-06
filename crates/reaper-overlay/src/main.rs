@@ -560,15 +560,16 @@ fn move_pill_to_monitor(
         let target_idle = target.clone();
         glib::idle_add_local_once(move || {
             win_idle.set_monitor(Some(&target_idle));
-            let applied = if let Some((p, viewport)) = pos_idle.get().zip(pill_viewport(&target_idle)) {
-                let clamped = viewport.clamp(p, pill_extent(&win_idle));
-                pos_idle.set(Some(clamped));
-                place_pill(&win_idle, Some(clamped));
-                Some(clamped)
-            } else {
-                place_pill(&win_idle, None);
-                None
-            };
+            let applied =
+                if let Some((p, viewport)) = pos_idle.get().zip(pill_viewport(&target_idle)) {
+                    let clamped = viewport.clamp(p, pill_extent(&win_idle));
+                    pos_idle.set(Some(clamped));
+                    place_pill(&win_idle, Some(clamped));
+                    Some(clamped)
+                } else {
+                    place_pill(&win_idle, None);
+                    None
+                };
             win_idle.set_visible(true);
             let win_draw = win_idle.clone();
             glib::idle_add_local_once(move || {
@@ -1221,6 +1222,7 @@ fn spawn_reaped(mut cmd: Command) {
 
 /// Opens `path` in the person's default app, in its own systemd scope so it outlives the
 /// overlay (`xdg-open` directly when there is no user manager).
+#[allow(dead_code)]
 pub(crate) fn open_in_default_app(path: &Path) {
     let mut scoped = Command::new("systemd-run");
     scoped
@@ -4806,7 +4808,12 @@ fn main() {
         .build();
     app.connect_activate(move |app| {
         if app.windows().is_empty() {
-            build_ui(app, start_visible, idle_exit_secs, initial.borrow_mut().take());
+            build_ui(
+                app,
+                start_visible,
+                idle_exit_secs,
+                initial.borrow_mut().take(),
+            );
         }
     });
     let empty: [&str; 0] = [];
@@ -5248,7 +5255,12 @@ mod tests {
             IpcCommand::Shot(ShotRequest::Direct("window"), 2),
             IpcCommand::Stop,
         ] {
-            assert_eq!(IpcCommand::parse(&cmd.line()), Some(cmd.clone()), "{}", cmd.line());
+            assert_eq!(
+                IpcCommand::parse(&cmd.line()),
+                Some(cmd.clone()),
+                "{}",
+                cmd.line()
+            );
         }
     }
 

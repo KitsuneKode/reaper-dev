@@ -113,9 +113,18 @@ fn detect_static_chrome(frames: &[RgbaImage]) -> ChromeMask {
     }
     let pairs: Vec<(&RgbaImage, &RgbaImage)> = frames
         .windows(2)
-        .filter(|pair| pair[0].width == first.width && pair[0].height == first.height
-            && pair[1].width == first.width && pair[1].height == first.height
-            && !frames_nearly_identical(&pair[0].pixels, &pair[1].pixels, first.width, first.height))
+        .filter(|pair| {
+            pair[0].width == first.width
+                && pair[0].height == first.height
+                && pair[1].width == first.width
+                && pair[1].height == first.height
+                && !frames_nearly_identical(
+                    &pair[0].pixels,
+                    &pair[1].pixels,
+                    first.width,
+                    first.height,
+                )
+        })
         .take(4)
         .map(|pair| (&pair[0], &pair[1]))
         .collect();
@@ -253,8 +262,12 @@ fn overlap_rows_roi(
     bot_y0: usize,
     bot_y1: usize,
 ) -> Option<u32> {
-    let th = top_y1.saturating_sub(top_y0).min(top_h.saturating_sub(top_y0));
-    let bh = bot_y1.saturating_sub(bot_y0).min(bottom_h.saturating_sub(bot_y0));
+    let th = top_y1
+        .saturating_sub(top_y0)
+        .min(top_h.saturating_sub(top_y0));
+    let bh = bot_y1
+        .saturating_sub(bot_y0)
+        .min(bottom_h.saturating_sub(bot_y0));
     if w == 0 || th < 16 || bh < 16 || x1 <= x0 {
         return None;
     }
@@ -422,10 +435,7 @@ impl Stitcher {
             return Ok(());
         }
         let append_rows = content_h - overlap;
-        let footer_rows = self
-            .footer
-            .as_ref()
-            .map_or(0, |f| f.len() / row_bytes) as u32;
+        let footer_rows = self.footer.as_ref().map_or(0, |f| f.len() / row_bytes) as u32;
         let new_height = self.height.saturating_add(append_rows as u32);
         if u64::from(new_height.saturating_add(footer_rows)) * u64::from(self.width)
             > self.max_pixels
@@ -434,7 +444,8 @@ impl Stitcher {
         }
         let start_byte = overlap * row_bytes;
         let end_byte = start_byte + append_rows * row_bytes;
-        self.pixels.extend_from_slice(&next_slice[start_byte..end_byte]);
+        self.pixels
+            .extend_from_slice(&next_slice[start_byte..end_byte]);
         self.height = new_height;
         Ok(())
     }
@@ -442,8 +453,8 @@ impl Stitcher {
     fn finish(mut self) -> RgbaImage {
         if let Some(footer) = self.footer.take() {
             let row_bytes = self.width as usize * 4;
-            if row_bytes > 0 {
-                self.height = self.height.saturating_add((footer.len() / row_bytes) as u32);
+            if let Some(rows) = footer.len().checked_div(row_bytes) {
+                self.height = self.height.saturating_add(rows as u32);
                 self.pixels.extend_from_slice(&footer);
             }
         }
@@ -510,8 +521,7 @@ pub fn stitch_vertical_frames(frames: &[RgbaImage]) -> Result<RgbaImage, String>
         return Err("at least one frame is required to stitch".into());
     };
     let chrome = detect_static_chrome(frames);
-    let mut stitcher =
-        Stitcher::with_limit_and_chrome(first.clone(), MAX_STITCHED_PIXELS, chrome)?;
+    let mut stitcher = Stitcher::with_limit_and_chrome(first.clone(), MAX_STITCHED_PIXELS, chrome)?;
     for next in &frames[1..] {
         stitcher.push(next)?;
     }

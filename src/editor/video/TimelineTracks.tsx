@@ -545,7 +545,7 @@ export const VideoTrackRow = memo(function VideoTrackRow({
       ))}
       {trim.cuts.map(([c0, c1], idx) => (
         <Hint
-          key={`${idx}-${c0}-${c1}`}
+          key={`${c0}-${c1}`}
           label={`Cut segment (${formatTimecode(c0)}–${formatTimecode(c1)}) · drag edges to resize · click to restore`}
         >
           <RangeBlock

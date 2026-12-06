@@ -1,6 +1,11 @@
 import { BACKDROP_PRESETS } from "./presets";
 import { LAUNCH_TEMPLATES, type LaunchTemplate } from "./launchTemplates";
-import { DEFAULT_AUDIO_MIX, DEFAULT_CAPTION_STYLE, DEFAULT_WEBCAM, type FrameAspect } from "./types";
+import {
+  DEFAULT_AUDIO_MIX,
+  DEFAULT_CAPTION_STYLE,
+  DEFAULT_WEBCAM,
+  type FrameAspect,
+} from "./types";
 
 export interface MoodboardSpec {
   id: string;
@@ -111,7 +116,8 @@ export function moodboardFromPrompt(prompt: string): LaunchTemplate {
     });
   }
   if (isSaas) {
-    const base = LAUNCH_TEMPLATES.find((t) => t.id === "screen-studio-saas") ?? LAUNCH_TEMPLATES[0]!;
+    const base =
+      LAUNCH_TEMPLATES.find((t) => t.id === "screen-studio-saas") ?? LAUNCH_TEMPLATES[0]!;
     return {
       ...base,
       id: "moodboard-saas",
