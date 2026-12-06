@@ -204,6 +204,10 @@ window.reaper-window.theme-light.background {
   color: #050505;
 }
 
+.reaper-drag-catcher {
+  background-color: rgba(0, 0, 0, 0.004);
+}
+
 /* ( ● Record ) — the capsule itself is painted in Cairo */
 .reaper-window button.pill-cta {
   min-height: 34px;

@@ -65,7 +65,7 @@ impl Default for Prefs {
             hide_during_recording: false,
             annotate_keeps_raw: true,
             ocr_lang: crate::ocr::DEFAULT_LANGUAGE.to_owned(),
-            kuwai_skips_thumbnail: true,
+            kuwai_skips_thumbnail: false,
         }
     }
 }

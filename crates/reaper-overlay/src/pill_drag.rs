@@ -1,10 +1,10 @@
 use super::{
-    gdk_monitors, move_pill_to_monitor, pill_monitor, pill_viewport, place_pill, save_pill_pos,
+    gdk_monitors, pill_monitor, pill_viewport, place_pill, save_pill_pos,
     surface_window, PillPos, PillState, PillViewport, Prefs,
 };
 use gtk4::prelude::*;
 use gtk4::{
-    gdk, glib, ApplicationWindow, DrawingArea, EventControllerLegacy, GestureClick, Overlay,
+    gdk, glib, ApplicationWindow, EventControllerLegacy, GestureClick, Overlay,
     Picture, Snapshot,
 };
 use gtk4_layer_shell::{Edge, Layer, LayerShell};
@@ -21,7 +21,8 @@ const EDGE_GAP: i32 = 8;
 const SNAP_DISTANCE: i32 = 24;
 const THROW_SPEED: f64 = 1400.0;
 const VELOCITY_WINDOW: Duration = Duration::from_millis(90);
-const CURSOR_POLL: Duration = Duration::from_millis(8);
+const CURSOR_POLL: Duration = Duration::from_millis(16);
+const MOTION_GRACE: Duration = Duration::from_millis(20);
 type DragPointer = Rc<dyn Fn((f64, f64), bool)>;
 
 struct DragSurface {
@@ -29,6 +30,7 @@ struct DragSurface {
     monitor: gdk::Monitor,
     viewport: PillViewport,
     preview: ApplicationWindow,
+    last_pos: Option<PillPos>,
 }
 
 struct Drag {
@@ -66,7 +68,7 @@ impl Drag {
             self.content.set_opacity(1.0 / 255.0);
             self.content.queue_draw();
         }
-        for surface in &self.surfaces {
+        for surface in &mut self.surfaces {
             let geometry = surface.viewport.rect;
             let mut left = (next.0 - f64::from(geometry.x())).round() as i32;
             let mut top = (next.1 - f64::from(geometry.y())).round() as i32;
@@ -92,11 +94,15 @@ impl Drag {
                     left,
                     bottom: geometry.height() - top - self.size.1,
                 };
-                place_pill(&surface.preview, Some(pos));
+                if surface.last_pos != Some(pos) {
+                    surface.last_pos = Some(pos);
+                    place_pill(&surface.preview, Some(pos));
+                }
                 if !surface.preview.is_visible() {
                     surface.preview.set_visible(true);
                 }
             } else if surface.preview.is_visible() {
+                surface.last_pos = None;
                 surface.preview.set_visible(false);
             }
         }
@@ -153,15 +159,15 @@ fn drag_surface(
         window.set_anchor(edge, true);
     }
     window.set_cursor_from_name(Some("grabbing"));
-    let background = DrawingArea::new();
-    background.set_draw_func(|_, context, _, _| {
-        context.set_source_rgba(0.0, 0.0, 0.0, 1.0 / 255.0);
-        let _ = context.paint();
-    });
+    let background = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    background.add_css_class("reaper-drag-catcher");
+    background.set_hexpand(true);
+    background.set_vexpand(true);
     window.set_child(Some(&background));
-    let preview = surface_window(app, "reaper-pill-window", "reaper-pill", Layer::Overlay);
+    let preview = surface_window(app, "reaper-pill-window", "reaper-drag", Layer::Overlay);
     preview.set_monitor(Some(&monitor));
     preview.set_anchor(Edge::Bottom, true);
+    preview.set_anchor(Edge::Left, true);
     let image = Picture::for_paintable(paintable);
     image.set_can_shrink(false);
     image.set_size_request(size.0, size.1);
@@ -200,6 +206,7 @@ fn drag_surface(
         monitor,
         viewport,
         preview,
+        last_pos: None,
     }
 }
 
@@ -372,17 +379,36 @@ pub fn connect(
             if let Some((monitor, viewport, raw)) = drag.destination(point) {
                 let from = viewport.clamp(raw, drag.size);
                 let to = settle(from, viewport, drag.size, velocity);
-                win.set_visible(false);
+                let target_monitor = monitor.clone();
+                let current_conn = LayerShell::monitor(&win)
+                    .or_else(|| pill_monitor(&win))
+                    .and_then(|m| m.connector());
+                let same_monitor = current_conn == target_monitor.connector();
                 pos.set(Some(from));
-                move_pill_to_monitor(&win, &pos, monitor);
-                place_pill(&win, Some(from));
-                drag.content.set_opacity(1.0);
-                win.set_visible(true);
-                spring(&win, &pos, from, to);
-                save_pill_pos(&path, Some(to), Some(monitor));
-                let mut prefs = prefs.borrow_mut();
-                prefs.pill_display = monitor.connector().map(String::from);
-                prefs.save();
+                save_pill_pos(&path, Some(to), Some(&target_monitor));
+                {
+                    let mut prefs = prefs.borrow_mut();
+                    prefs.pill_display = target_monitor.connector().map(String::from);
+                    prefs.save();
+                }
+                if same_monitor {
+                    place_pill(&win, Some(from));
+                    drag.content.set_opacity(1.0);
+                    spring(&win, &pos, from, to);
+                } else {
+                    let win_c = win.clone();
+                    let pos_c = Rc::clone(&pos);
+                    let content_c = drag.content.clone();
+                    win.set_visible(false);
+                    glib::idle_add_local_once(move || {
+                        win_c.set_monitor(Some(&target_monitor));
+                        pos_c.set(Some(from));
+                        place_pill(&win_c, Some(from));
+                        content_c.set_opacity(1.0);
+                        win_c.set_visible(true);
+                        spring(&win_c, &pos_c, from, to);
+                    });
+                }
             }
         })
     };
@@ -431,12 +457,15 @@ pub fn connect(
                 return;
             };
             let origin_cursor = super::hypr::cursor_pos();
+            let last_motion = Rc::new(Cell::new(None::<Instant>));
             let layer_pointer: DragPointer = {
                 let pointer = Rc::clone(&pointer);
+                let last_motion = Rc::clone(&last_motion);
                 Rc::new(move |point, release| {
-                    if origin_cursor.is_none() || release {
-                        pointer(point, release);
+                    if !release {
+                        last_motion.set(Some(Instant::now()));
                     }
+                    pointer(point, release);
                 })
             };
             let surfaces: Vec<_> = gdk_monitors()
@@ -504,12 +533,18 @@ pub fn connect(
                     }
                 });
                 let pointer = Rc::clone(&pointer);
+                let last_motion = Rc::clone(&last_motion);
                 glib::timeout_add_local(CURSOR_POLL, move || {
                     if !polling.load(Ordering::Relaxed) {
                         return glib::ControlFlow::Break;
                     }
+                    let native_fresh = last_motion
+                        .get()
+                        .is_some_and(|at| at.elapsed() < MOTION_GRACE);
                     if let Some(point) = receive.try_iter().last() {
-                        pointer(point, false);
+                        if !native_fresh {
+                            pointer(point, false);
+                        }
                     }
                     glib::ControlFlow::Continue
                 });

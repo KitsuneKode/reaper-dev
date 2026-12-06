@@ -552,24 +552,36 @@ fn move_pill_to_monitor(
     let was_visible = win.is_visible();
     if was_visible {
         win.set_visible(false);
+        let win_idle = win.clone();
+        let pos_idle = Rc::clone(pos);
+        let target_idle = target.clone();
+        glib::idle_add_local_once(move || {
+            win_idle.set_monitor(Some(&target_idle));
+            let applied = if let Some((p, viewport)) = pos_idle.get().zip(pill_viewport(&target_idle)) {
+                let clamped = viewport.clamp(p, pill_extent(&win_idle));
+                pos_idle.set(Some(clamped));
+                place_pill(&win_idle, Some(clamped));
+                Some(clamped)
+            } else {
+                place_pill(&win_idle, None);
+                None
+            };
+            win_idle.set_visible(true);
+            let win_draw = win_idle.clone();
+            glib::idle_add_local_once(move || {
+                place_pill(&win_draw, applied);
+                win_draw.queue_draw();
+            });
+        });
+        return;
     }
     win.set_monitor(Some(target));
-    let applied = if let Some((p, viewport)) = pos.get().zip(pill_viewport(target)) {
+    if let Some((p, viewport)) = pos.get().zip(pill_viewport(target)) {
         let clamped = viewport.clamp(p, pill_extent(win));
         pos.set(Some(clamped));
         place_pill(win, Some(clamped));
-        Some(clamped)
     } else {
         place_pill(win, None);
-        None
-    };
-    if was_visible {
-        win.set_visible(true);
-        let win_idle = win.clone();
-        glib::idle_add_local_once(move || {
-            place_pill(&win_idle, applied);
-            win_idle.queue_draw();
-        });
     }
 }
 
@@ -2521,12 +2533,15 @@ fn build_ui(
     window.set_exclusive_zone(-1);
     window.set_keyboard_mode(KeyboardMode::OnDemand);
     let pos_path = pill_pos_path();
-    let home_monitor = prefs
-        .borrow()
-        .pill_display
-        .as_deref()
-        .and_then(monitor_named)
-        .or_else(focused_gdk_monitor);
+    let home_monitor = pointer_gdk_monitor()
+        .or_else(focused_gdk_monitor)
+        .or_else(|| {
+            prefs
+                .borrow()
+                .pill_display
+                .as_deref()
+                .and_then(monitor_named)
+        });
     let pos = Rc::new(Cell::new(load_pill_pos(&pos_path, home_monitor.as_ref())));
     if let Some(monitor) = home_monitor.as_ref() {
         window.set_monitor(Some(monitor));
@@ -2717,7 +2732,10 @@ fn build_ui(
     let cta_btn = cta_button(&theme, &rec_dot, &rec_lbl);
     cta_btn.update_property(&[A11y::Label("Record")]);
     attach_custom_tooltip(&cta_btn, "Record", "Right-click for screenshot modes");
+    let (hide_btn, _) = pill_button(Icon::Close, "Hide pill", "Super+Shift+K to bring it back");
+    hide_btn.add_css_class("pill-fold");
     idle_box.append(&cta_btn);
+    idle_box.append(&hide_btn);
 
     let rec_box = GtkBox::new(Orientation::Horizontal, 2);
     rec_box.add_css_class("pill-body");
@@ -2860,9 +2878,12 @@ fn build_ui(
     );
     let (expand_btn, _) = pill_button(Icon::Expand, "Expand", "Bring back every control");
     expand_btn.add_css_class("pill-fold");
+    let (compact_hide, _) = pill_button(Icon::Close, "Hide pill", "Super+Shift+K to bring it back");
+    compact_hide.add_css_class("pill-fold");
     compact_box.append(&compact_cta);
     compact_box.append(&compact_shot);
     compact_box.append(&expand_btn);
+    compact_box.append(&compact_hide);
 
     body.add_named(&idle_box, Some("idle"));
     body.add_named(&rec_box, Some("rec"));
@@ -3186,6 +3207,10 @@ fn build_ui(
     for (btn, on) in [(&fold_btn, true), (&expand_btn, false)] {
         let set = Rc::clone(&set_compact);
         btn.connect_clicked(move |_| set(on));
+    }
+    for btn in [&hide_btn, &compact_hide] {
+        let win_h = window.clone();
+        btn.connect_clicked(move |_| win_h.set_visible(false));
     }
 
     for (index, source) in PillSource::ALL.into_iter().enumerate() {
@@ -4196,7 +4221,29 @@ fn build_ui(
                 }
                 IpcCommand::Hide => win.set_visible(false),
                 IpcCommand::Toggle => {
-                    win.set_visible(!win.is_visible());
+                    let target = (!state.borrow().recording).then(pointer_gdk_monitor).flatten();
+                    let on_other = target.as_ref().is_some_and(|t| {
+                        LayerShell::monitor(&win)
+                            .or_else(|| pill_monitor(&win))
+                            .and_then(|m| m.connector())
+                            != t.connector()
+                    });
+                    if !win.is_visible() || on_other {
+                        if let Some(target) = target {
+                            if on_other {
+                                pos.set(load_pill_pos(&path, Some(&target)));
+                                move_pill_to_monitor(&win, &pos, &target);
+                                let mut prefs = prefs.borrow_mut();
+                                prefs.pill_display = target.connector().map(String::from);
+                                prefs.save();
+                            }
+                        }
+                        if !win.is_visible() {
+                            win.set_visible(true);
+                        }
+                    } else {
+                        win.set_visible(false);
+                    }
                     refresh();
                     notify_captures_changed();
                 }
