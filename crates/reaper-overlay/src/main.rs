@@ -29,8 +29,9 @@ use gtk4::prelude::*;
 use gtk4::{gdk, gio};
 use gtk4::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, ContentFit, DrawingArea,
-    EventControllerKey, EventSequenceState, GestureClick, Label, Orientation, Overflow, Overlay,
-    Picture, Popover, PositionType, Stack, StackTransitionType, StateFlags, Switch, Widget,
+    EventControllerKey, EventControllerMotion, EventSequenceState, GestureClick, Label,
+    Orientation, Overflow, Overlay, Picture, Popover, PositionType, Revealer,
+    RevealerTransitionType, Stack, StackTransitionType, StateFlags, Switch, Widget,
     STYLE_PROVIDER_PRIORITY_USER,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
@@ -2734,8 +2735,14 @@ fn build_ui(
     attach_custom_tooltip(&cta_btn, "Record", "Right-click for screenshot modes");
     let (hide_btn, _) = pill_button(Icon::Close, "Hide pill", "Super+Shift+K to bring it back");
     hide_btn.add_css_class("pill-fold");
+    let hide_revealer = Revealer::builder()
+        .transition_type(RevealerTransitionType::SlideRight)
+        .transition_duration(160)
+        .reveal_child(false)
+        .child(&hide_btn)
+        .build();
     idle_box.append(&cta_btn);
-    idle_box.append(&hide_btn);
+    idle_box.append(&hide_revealer);
 
     let rec_box = GtkBox::new(Orientation::Horizontal, 2);
     rec_box.add_css_class("pill-body");
@@ -2880,10 +2887,16 @@ fn build_ui(
     expand_btn.add_css_class("pill-fold");
     let (compact_hide, _) = pill_button(Icon::Close, "Hide pill", "Super+Shift+K to bring it back");
     compact_hide.add_css_class("pill-fold");
+    let compact_hide_revealer = Revealer::builder()
+        .transition_type(RevealerTransitionType::SlideRight)
+        .transition_duration(160)
+        .reveal_child(false)
+        .child(&compact_hide)
+        .build();
     compact_box.append(&compact_cta);
     compact_box.append(&compact_shot);
     compact_box.append(&expand_btn);
-    compact_box.append(&compact_hide);
+    compact_box.append(&compact_hide_revealer);
 
     body.add_named(&idle_box, Some("idle"));
     body.add_named(&rec_box, Some("rec"));
@@ -3207,6 +3220,86 @@ fn build_ui(
     for (btn, on) in [(&fold_btn, true), (&expand_btn, false)] {
         let set = Rc::clone(&set_compact);
         btn.connect_clicked(move |_| set(on));
+    }
+    for (trigger, revealer) in [
+        (cta_btn.upcast_ref::<Widget>(), &hide_revealer),
+        (expand_btn.upcast_ref::<Widget>(), &compact_hide_revealer),
+    ] {
+        let hover_count = Rc::new(Cell::new(0u32));
+        let gen = Rc::new(Cell::new(0u64));
+        let sync_region = {
+            let win = window.clone();
+            let hit = glass_overlay.clone();
+            let glass = glass_bg.clone();
+            let st = Rc::clone(&state);
+            let lr = Rc::clone(&last_input_region);
+            Rc::new(move || {
+                glass.queue_draw();
+                let open = st.borrow().popover_open;
+                let w = win.clone();
+                let h = hit.clone();
+                let lr = Rc::clone(&lr);
+                glib::idle_add_local_once(move || update_input_region(&w, &h, open, &lr));
+            })
+        };
+        {
+            let sync = Rc::clone(&sync_region);
+            revealer.connect_child_revealed_notify(move |_| sync());
+        }
+        for target in [trigger, revealer.upcast_ref::<Widget>()] {
+            let motion = EventControllerMotion::new();
+            {
+                let count = Rc::clone(&hover_count);
+                let gen = Rc::clone(&gen);
+                let rev = revealer.clone();
+                let sync = Rc::clone(&sync_region);
+                motion.connect_enter(move |_, _, _| {
+                    count.set(count.get().saturating_add(1));
+                    gen.set(gen.get().wrapping_add(1));
+                    if !rev.reveals_child() {
+                        rev.set_reveal_child(true);
+                        sync();
+                        let sync_later = Rc::clone(&sync);
+                        glib::timeout_add_local_once(Duration::from_millis(180), move || {
+                            sync_later();
+                        });
+                    }
+                });
+            }
+            {
+                let count = Rc::clone(&hover_count);
+                let gen = Rc::clone(&gen);
+                let rev = revealer.clone();
+                let sync = Rc::clone(&sync_region);
+                motion.connect_leave(move |_| {
+                    count.set(count.get().saturating_sub(1));
+                    if count.get() == 0 {
+                        let ticket = gen.get().wrapping_add(1);
+                        gen.set(ticket);
+                        let count_c = Rc::clone(&count);
+                        let gen_c = Rc::clone(&gen);
+                        let rev_c = rev.clone();
+                        let sync_c = Rc::clone(&sync);
+                        glib::timeout_add_local_once(Duration::from_millis(320), move || {
+                            if gen_c.get() == ticket && count_c.get() == 0 && rev_c.reveals_child()
+                            {
+                                rev_c.set_reveal_child(false);
+                                sync_c();
+                            }
+                        });
+                    }
+                });
+            }
+            target.add_controller(motion);
+        }
+    }
+    for btn in [&hide_btn, &compact_hide] {
+        let hide_rev = hide_revealer.clone();
+        let compact_rev = compact_hide_revealer.clone();
+        btn.connect_clicked(move |_| {
+            hide_rev.set_reveal_child(false);
+            compact_rev.set_reveal_child(false);
+        });
     }
     for btn in [&hide_btn, &compact_hide] {
         let win_h = window.clone();

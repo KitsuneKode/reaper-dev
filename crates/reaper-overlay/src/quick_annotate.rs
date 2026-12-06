@@ -231,6 +231,21 @@ impl Tool {
         matches!(self, Self::Text | Self::Step)
     }
 
+    /// Shape tools return to Select after drawing (like Excalidraw) unless tool-lock (`Q`) is on,
+    /// so you can immediately drag, resize, recolor, or duplicate what you just drew.
+    pub fn auto_selects(self) -> bool {
+        matches!(
+            self,
+            Self::Arrow
+                | Self::Line
+                | Self::Rect
+                | Self::Ellipse
+                | Self::Highlight
+                | Self::Spotlight
+                | Self::Redact
+        )
+    }
+
     pub fn picks(self, shape: &Shape) -> bool {
         match self {
             Self::Select => true,
@@ -353,6 +368,22 @@ impl Size {
             Self::Small => Self::Medium,
             Self::Medium => Self::Large,
             Self::Large => Self::Small,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Small => Self::Small,
+            Self::Medium => Self::Small,
+            Self::Large => Self::Medium,
+        }
+    }
+
+    pub fn step_up(self) -> Self {
+        match self {
+            Self::Small => Self::Medium,
+            Self::Medium => Self::Large,
+            Self::Large => Self::Large,
         }
     }
 
@@ -2979,6 +3010,7 @@ struct Editor {
     image: RefCell<Option<Arc<Image>>>,
     history: RefCell<History>,
     tool: Cell<Tool>,
+    tool_locked: Cell<bool>,
     color: Rc<Cell<usize>>,
     size: Cell<Size>,
     font: Cell<TextFont>,
@@ -3017,6 +3049,8 @@ struct Editor {
     zoom_label: Label,
     status_gen: Rc<Cell<u64>>,
     tools: Vec<(Tool, Button)>,
+    lock_btn: Button,
+    lock_view: IconView,
     swatches: Vec<DrawingArea>,
     fonts: Vec<(TextFont, Button)>,
     font_row: Revealer,
@@ -3217,8 +3251,10 @@ impl Editor {
     /// a new kind of selection, the editor opening. Drawing mark after mark stays quiet.
     fn say_hint(&self) {
         let hint = match self.selected_shape(|s| matches!(s, Shape::Text { .. })) {
-            Some(true) => "F2 edits text · Tab cycles marks · Del removes",
-            Some(false) => "Arrows move · Alt+arrows resize · Tab cycles marks",
+            Some(true) => "F2 edits text · Ctrl+D duplicates · Tab cycles · Del removes",
+            Some(false) => {
+                "Drag handles to resize · Arrows move · Alt+arrows resize · Ctrl+D duplicates"
+            }
             None => self.tool.get().status(),
         };
         if self.last_hint.replace(hint) != hint {
@@ -3327,6 +3363,39 @@ impl Editor {
         }
     }
 
+    fn duplicate_selected(&self) {
+        let Some(i) = self.selected.get() else {
+            return;
+        };
+        let Some(mut mark) = self.history.borrow().current().marks.get(i).cloned() else {
+            return;
+        };
+        let shift = 16.0 / self.fit().scale;
+        mark.shape.translate(shift, shift);
+        let mut next = 0;
+        self.edit(|h| {
+            h.push(mark);
+            next = h.current().marks.len().saturating_sub(1);
+            true
+        });
+        self.tool.set(Tool::Select);
+        self.select(Some(next));
+    }
+
+    fn toggle_tool_lock(&self) {
+        let locked = !self.tool_locked.get();
+        self.tool_locked.set(locked);
+        self.say(
+            if locked {
+                "Tool locked · Q returns to auto-select after drawing"
+            } else {
+                "Auto-select on · shapes select after drawing (Q to lock tool)"
+            },
+            Some(2200),
+        );
+        self.sync();
+    }
+
     fn nudge(self: &Rc<Self>, dx: f64, dy: f64) {
         let Some(i) = self.selected.get() else {
             return;
@@ -3356,9 +3425,6 @@ impl Editor {
     }
 
     fn grip_at(&self, p: (f64, f64)) -> Option<(usize, Mark, Handle)> {
-        if self.tool.get() != Tool::Select {
-            return None;
-        }
         let i = self.selected.get()?;
         let mark = self.history.borrow().current().marks.get(i).cloned()?;
         let reach = 14.0 / self.fit().scale;
@@ -3369,18 +3435,18 @@ impl Editor {
         Some((i, mark, handle))
     }
 
-    fn pick(&self, p: (f64, f64)) -> Option<usize> {
+    fn pick(&self, p: (f64, f64), force_any: bool) -> Option<usize> {
         let tool = self.tool.get();
         hit_test_by(
             &self.history.borrow().current().marks,
             p,
             self.unit(),
             self.tolerance(),
-            |m| tool.picks(&m.shape),
+            |m| force_any || tool.picks(&m.shape),
         )
     }
 
-    fn begin_grab(&self, p: (f64, f64)) -> bool {
+    fn begin_grab(&self, p: (f64, f64), force_select: bool, clone_drag: bool) -> bool {
         if self.typing.get() {
             return false;
         }
@@ -3393,14 +3459,22 @@ impl Editor {
             return true;
         }
         let picked = self
-            .pick(p)
+            .pick(p, force_select)
             .and_then(|i| Some((i, self.history.borrow().current().marks.get(i)?.clone())));
-        let Some((index, original)) = picked else {
+        let Some((mut index, original)) = picked else {
             if self.selected.get().is_some() {
                 self.select(None);
             }
             return false;
         };
+        if clone_drag {
+            let copy = original.clone();
+            self.edit(|h| {
+                h.push(copy);
+                index = h.current().marks.len().saturating_sub(1);
+                true
+            });
+        }
         *self.grab.borrow_mut() = Some(Grab {
             index,
             original,
@@ -3413,27 +3487,37 @@ impl Editor {
     fn hover_at(&self, x: f64, y: f64) {
         let tool = self.tool.get();
         let idle = self.grab.borrow().is_none() && !self.space_down.get() && !self.typing.get();
-        if !idle || self.image.borrow().is_none() || !matches!(tool, Tool::Select | Tool::Text) {
+        if !idle || self.image.borrow().is_none() {
             if self.hover.take().is_some() {
                 self.canvas.queue_draw();
             }
             return;
         }
         let p = self.to_image(x, y);
-        let cursor = match self.grip_at(p) {
-            Some((_, _, Handle::Corner(0 | 3))) => "nwse-resize",
-            Some((_, _, Handle::Corner(_))) => "nesw-resize",
-            Some(_) => "crosshair",
-            None => tool.cursor(),
-        };
-        let hit = self.pick(p);
+        if let Some((_, _, handle)) = self.grip_at(p) {
+            let cursor = match handle {
+                Handle::Corner(0 | 3) => "nwse-resize",
+                Handle::Corner(_) => "nesw-resize",
+                _ => "crosshair",
+            };
+            self.set_cursor(cursor);
+            return;
+        }
+        if !matches!(tool, Tool::Select | Tool::Text) {
+            if self.hover.take().is_some() {
+                self.canvas.queue_draw();
+            }
+            self.set_cursor(tool.cursor());
+            return;
+        }
+        let hit = self.pick(p, false);
         if self.hover.replace(hit) != hit {
             self.canvas.queue_draw();
         }
-        self.set_cursor(if hit.is_some() && cursor == tool.cursor() {
+        self.set_cursor(if hit.is_some() {
             "move"
         } else {
-            cursor
+            tool.cursor()
         });
     }
 
@@ -3452,6 +3536,10 @@ impl Editor {
                 btn.remove_css_class("is-active");
             }
         }
+        let locked = self.tool_locked.get();
+        mark_active(&self.lock_btn, locked);
+        self.lock_view
+            .set_icon(if locked { Icon::Lock } else { Icon::Unlock });
         for (f, btn) in &self.fonts {
             mark_active(btn, *f == self.font.get());
         }
@@ -4474,7 +4562,8 @@ fn shortcut_sheet() -> GtkBox {
         .collect();
     let style: Vec<(String, &str)> = [
         ("1–6", "Colour"),
-        ("S", "Size"),
+        ("S  [ ]", "Stroke size"),
+        ("Q", "Lock active tool"),
         ("G", "Frame"),
         ("⇧C", "Crop shape"),
         ("Z", "Magnifier"),
@@ -4492,11 +4581,15 @@ fn shortcut_sheet() -> GtkBox {
         ("Ctrl ⇧S", "Save as new"),
         ("Ctrl Z", "Undo"),
         ("Ctrl ⇧Z", "Redo"),
+        ("Ctrl D", "Duplicate"),
+        ("Alt Drag", "Clone mark"),
+        ("Ctrl Drag", "Move any mark"),
+        ("Alt ↑↓←→", "Resize mark"),
         ("Ctrl V", "Paste image"),
         ("Del", "Remove"),
         ("Tab", "Next mark"),
         ("Space", "Pan"),
-        ("Esc", "Close"),
+        ("Esc", "Deselect / Close"),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v))
@@ -4906,6 +4999,14 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
 
     let bar = GtkBox::new(Orientation::Horizontal, 2);
     bar.add_css_class("qa-toolbar");
+    let (lock_btn, lock_view) = crate::pill_button(
+        Icon::Unlock,
+        "Keep tool active  Q",
+        "Off: auto-selects each shape so you can resize right away · On: keep drawing",
+    );
+    lock_btn.add_css_class("qa-tool");
+    bar.append(&lock_btn);
+    bar.append(&crate::divider());
     let mut tools = Vec::new();
     for tool in Tool::ALL {
         let (btn, _) = crate::pill_button(tool.icon(), tool.title(), tool.hint());
@@ -5049,6 +5150,7 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
             ..History::default()
         }),
         tool: Cell::new(Tool::Arrow),
+        tool_locked: Cell::new(false),
         color: Rc::clone(&color),
         size: Cell::new(Size::default()),
         font: Cell::new(TextFont::default()),
@@ -5083,6 +5185,8 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
         zoom_label,
         status_gen: Rc::new(Cell::new(0)),
         tools,
+        lock_btn: lock_btn.clone(),
+        lock_view,
         swatches,
         fonts,
         font_row,
@@ -5128,6 +5232,7 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
     ocr_btn.connect_clicked(with(|ed| ed.ocr()));
     frame_btn.connect_clicked(with(|ed| ed.toggle_frame()));
     apply_btn.connect_clicked(with(|ed| ed.apply_crop()));
+    lock_btn.connect_clicked(with(|ed| ed.toggle_tool_lock()));
     expand_btn.connect_clicked(with(|ed| ed.toggle_maximized()));
     undo_btn.connect_clicked(with(|ed| ed.step_history(false)));
     redo_btn.connect_clicked(with(|ed| ed.step_history(true)));
@@ -5273,7 +5378,7 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
     drag.set_button(gdk::BUTTON_PRIMARY);
     {
         let weak = Rc::downgrade(&ed);
-        drag.connect_drag_begin(move |_, x, y| {
+        drag.connect_drag_begin(move |gesture, x, y| {
             let Some(ed) = weak.upgrade() else {
                 return;
             };
@@ -5285,9 +5390,12 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
                 ed.canvas.set_cursor_from_name(Some("grabbing"));
                 return;
             }
+            let mods = gesture.current_event_state();
+            let force_select = mods.contains(gdk::ModifierType::CONTROL_MASK);
+            let clone_drag = mods.contains(gdk::ModifierType::ALT_MASK);
             let p = ed.to_image(x, y);
             ed.drag_from.set(None);
-            if ed.begin_grab(p) {
+            if ed.begin_grab(p, force_select, clone_drag) {
                 ed.canvas.queue_draw();
                 return;
             }
@@ -5431,10 +5539,18 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
                 *points = smooth_stroke(points, STROKE_TOLERANCE / ed.fit().scale);
             }
             match draft {
-                Some(mark) if mark.shape.is_meaningful(min) => ed.edit(|h| {
-                    h.push(mark);
-                    true
-                }),
+                Some(mark) if mark.shape.is_meaningful(min) => {
+                    let mut created = 0;
+                    ed.edit(|h| {
+                        h.push(mark);
+                        created = h.current().marks.len().saturating_sub(1);
+                        true
+                    });
+                    if !ed.tool_locked.get() && tool.auto_selects() {
+                        ed.tool.set(Tool::Select);
+                        ed.select(Some(created));
+                    }
+                }
                 _ => ed.sync(),
             }
         });
@@ -5697,6 +5813,7 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
                 (true, 'z') if shift => ed.step_history(true),
                 (true, 'z') => ed.step_history(false),
                 (true, 'y') => ed.step_history(true),
+                (true, 'd') => ed.duplicate_selected(),
                 (true, 'c') => ed.finish(Commit::Copy),
                 (true, 's') if shift => ed.finish(Commit::SaveBeside),
                 (true, 'v') => ed.paste_image(),
@@ -5713,6 +5830,9 @@ pub fn open(app: &Application, client: &Rc<RefCell<BridgeClient>>, mut source: S
                 (false, 'f') if !alt => ed.toggle_maximized(),
                 (false, 'g') if !alt => ed.toggle_frame(),
                 (false, 's') if !alt => ed.apply(Restyle::Size(ed.size.get().next())),
+                (false, '[') if !alt => ed.apply(Restyle::Size(ed.size.get().prev())),
+                (false, ']') if !alt => ed.apply(Restyle::Size(ed.size.get().step_up())),
+                (false, 'q') if !alt => ed.toggle_tool_lock(),
                 (false, 'c') if shift && !alt => ed.set_aspect(ed.crop_aspect.get().next()),
                 (false, 'z') if !alt => ed.toggle_loupe(),
                 (false, c) if !alt => match Tool::from_key(c) {
@@ -7983,5 +8103,40 @@ mod tests {
         assert_eq!(pixel(&mut out, 350, 250) >> 24, 0xff, "pen end");
         assert_eq!(pixel(&mut out, 200, 200) >> 24, 0, "nothing off the stroke");
         Ok(())
+    }
+
+    #[test]
+    fn shape_tools_auto_select_while_freehand_and_step_stay_active() {
+        for tool in [
+            Tool::Arrow,
+            Tool::Line,
+            Tool::Rect,
+            Tool::Ellipse,
+            Tool::Highlight,
+            Tool::Spotlight,
+            Tool::Redact,
+        ] {
+            assert!(tool.auto_selects(), "{tool:?} should auto-select after draw");
+        }
+        for tool in [
+            Tool::Select,
+            Tool::Pen,
+            Tool::Marker,
+            Tool::Text,
+            Tool::Step,
+            Tool::Image,
+            Tool::Crop,
+        ] {
+            assert!(
+                !tool.auto_selects(),
+                "{tool:?} should stay active when unlocked"
+            );
+        }
+        assert_eq!(Size::Large.prev(), Size::Medium);
+        assert_eq!(Size::Medium.prev(), Size::Small);
+        assert_eq!(Size::Small.prev(), Size::Small);
+        assert_eq!(Size::Small.step_up(), Size::Medium);
+        assert_eq!(Size::Medium.step_up(), Size::Large);
+        assert_eq!(Size::Large.step_up(), Size::Large);
     }
 }

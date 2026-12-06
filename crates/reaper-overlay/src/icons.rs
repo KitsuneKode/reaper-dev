@@ -52,11 +52,13 @@ pub enum Icon {
     Line,
     Marker,
     Image,
+    Lock,
+    Unlock,
 }
 
 #[cfg(test)]
 impl Icon {
-    pub const ALL: [Icon; 40] = [
+    pub const ALL: [Icon; 42] = [
         Icon::GripDots,
         Icon::SourceArea,
         Icon::SourceWindow,
@@ -97,6 +99,8 @@ impl Icon {
         Icon::Line,
         Icon::Marker,
         Icon::Image,
+        Icon::Lock,
+        Icon::Unlock,
     ];
 }
 
@@ -534,6 +538,27 @@ fn draw_glyph(cr: &cairo::Context, icon: Icon, color: Rgba) -> Result<(), cairo:
             cr.line_to(13.5, 11.5);
             cr.stroke()?;
             dot(cr, 11.75, 6.5, 1.3)?;
+        }
+        Icon::Lock => {
+            rounded_rect(cr, 4.0, 8.25, 10.0, 7.25, 2.0);
+            cr.stroke()?;
+            cr.new_sub_path();
+            cr.arc(9.0, 6.0, 2.75, PI, TAU);
+            cr.line_to(11.75, 8.25);
+            cr.move_to(6.25, 6.0);
+            cr.line_to(6.25, 8.25);
+            cr.stroke()?;
+            dot(cr, 9.0, 11.85, 1.0)?;
+        }
+        Icon::Unlock => {
+            rounded_rect(cr, 4.0, 8.25, 10.0, 7.25, 2.0);
+            cr.stroke()?;
+            cr.new_sub_path();
+            cr.arc(9.0, 5.75, 2.75, PI, TAU - 0.55);
+            cr.move_to(6.25, 5.75);
+            cr.line_to(6.25, 8.25);
+            cr.stroke()?;
+            dot(cr, 9.0, 11.85, 1.0)?;
         }
     }
     Ok(())
