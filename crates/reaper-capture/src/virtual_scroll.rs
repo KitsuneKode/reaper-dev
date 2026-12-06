@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Context, Result};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use wayland_client::protocol::wl_pointer::{Axis, AxisSource};
 use wayland_client::protocol::{wl_registry, wl_seat};
 use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
@@ -91,6 +91,14 @@ pub fn abs_units(value: i32, min: i32, span: i32) -> (u32, u32) {
     (pos as u32, extent as u32)
 }
 
+fn monotonic_ms() -> u32 {
+    let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    let ms = (ts.tv_sec as u128)
+        .saturating_mul(1000)
+        .saturating_add((ts.tv_nsec as u128) / 1_000_000);
+    (ms & u128::from(u32::MAX)) as u32
+}
+
 /// Persistent Wayland virtual pointer for a scroll-capture run.
 /// Keeping one virtual pointer open across the entire auto-scroll loop ensures
 /// the compositor seat keeps its pointer device and clients keep `wl_pointer` focus.
@@ -100,7 +108,6 @@ pub struct VirtualScroll {
     state: ScrollState,
     mgr: ZwlrVirtualPointerManagerV1,
     ptr: ZwlrVirtualPointerV1,
-    started: Instant,
 }
 
 impl VirtualScroll {
@@ -132,7 +139,6 @@ impl VirtualScroll {
             state,
             mgr,
             ptr,
-            started: Instant::now(),
         })
     }
 
@@ -145,8 +151,7 @@ impl VirtualScroll {
         }
         let (xi, ew) = abs_units(x, min_x, total_w);
         let (yi, eh) = abs_units(y, min_y, total_h);
-        let ms = u32::try_from(self.started.elapsed().as_millis()).unwrap_or(u32::MAX);
-        self.ptr.motion_absolute(ms, xi, yi, ew, eh);
+        self.ptr.motion_absolute(monotonic_ms(), xi, yi, ew, eh);
         self.ptr.frame();
         self.conn.flush().context("flush virtual pointer motion")?;
         self.queue
@@ -161,7 +166,7 @@ impl VirtualScroll {
         let sign = if down { 1 } else { -1 };
         let value = f64::from(sign) * 15.0;
         for i in 0..steps {
-            let ms = u32::try_from(self.started.elapsed().as_millis()).unwrap_or(u32::MAX);
+            let ms = monotonic_ms();
             self.ptr.axis_source(AxisSource::Wheel);
             self.ptr
                 .axis_discrete(ms, Axis::VerticalScroll, value, sign);

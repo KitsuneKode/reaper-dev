@@ -2232,13 +2232,12 @@ struct ScrollStepCmd {
 /// auto-scroll run so the compositor seat never drops `wl_pointer` between steps.
 struct ScrollDriver {
     tx: Option<std::sync::mpsc::SyncSender<ScrollStepCmd>>,
-    handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ScrollDriver {
     fn spawn() -> Self {
         let (tx, rx) = std::sync::mpsc::sync_channel::<ScrollStepCmd>(1);
-        let handle = std::thread::spawn(move || {
+        let _ = std::thread::spawn(move || {
             let extent = desktop_logical_extent();
             let mut session = reaper_capture::virtual_scroll::VirtualScroll::open();
             while let Ok(cmd) = rx.recv() {
@@ -2263,10 +2262,7 @@ impl ScrollDriver {
                 let _ = cmd.reply.send(res);
             }
         });
-        Self {
-            tx: Some(tx),
-            handle: Some(handle),
-        }
+        Self { tx: Some(tx) }
     }
 
     fn step(&self, region: ScrollRegion, down: bool) -> Result<()> {
@@ -2289,16 +2285,16 @@ impl ScrollDriver {
 
 impl Drop for ScrollDriver {
     fn drop(&mut self) {
+        // Close the command channel without joining on the GTK main thread so a
+        // slow Wayland roundtrip can never freeze the scroll HUD.
         self.tx.take();
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
     }
 }
 
 /// Fast pixel check on two captured PNGs to detect when auto-scroll reaches
-/// the true top or bottom of a page/thread — resilient against blinking carets
-/// or tiny live badges changing while the scroll viewport is stationary.
+/// the true top or bottom of a page/thread — tight enough that scrolling sparse
+/// dark UIs (e.g. T3 Code) never false-positives as stationary, while ignoring
+/// a single blinking caret.
 fn scroll_frames_same(prev: &Path, curr: &Path) -> bool {
     let (Ok(a), Ok(b)) = (fs::read(prev), fs::read(curr)) else {
         return false;
@@ -2326,12 +2322,12 @@ fn scroll_frames_same(prev: &Path, curr: &Path) -> bool {
     let (Ok(bytes_a), Ok(bytes_b)) = (sa.data(), sb.data()) else {
         return false;
     };
-    let x0 = w / 5;
+    let x0 = (w * 18) / 100;
     let x1 = (w - x0).max(x0 + 1);
-    let y0 = h / 5;
+    let y0 = (h * 18) / 100;
     let y1 = (h - y0).max(y0 + 1);
-    let xs = ((x1 - x0) / 40).max(1);
-    let ys = ((y1 - y0) / 40).max(1);
+    let xs = ((x1 - x0) / 96).max(1);
+    let ys = ((y1 - y0) / 96).max(1);
     let mut sum = 0u64;
     let mut chan_count = 0u64;
     let mut pixels_total = 0u64;
@@ -2362,7 +2358,7 @@ fn scroll_frames_same(prev: &Path, curr: &Path) -> bool {
     }
     let mean_diff = sum as f64 / chan_count as f64;
     let changed_ratio = pixels_changed as f64 / pixels_total as f64;
-    mean_diff < 1.8 || (changed_ratio < 0.025 && mean_diff < 3.5)
+    changed_ratio < 0.008 && mean_diff < 0.9
 }
 
 async fn capture_scroll_frame(
@@ -2488,10 +2484,10 @@ fn open_scroll_hud(
     let surface = crate::glass::glass_surface(&bar, crate::glass::PILL_HEIGHT / 2.0, &crate::theme_cell());
     win.set_child(Some(&surface));
 
-    let frames: Rc<RefCell<Vec<PathBuf>>> = Rc::new(RefCell::new(Vec::new()));
+    let frames: Rc<RefCell<std::collections::VecDeque<PathBuf>>> =
+        Rc::new(RefCell::new(std::collections::VecDeque::new()));
     let working = Rc::new(Cell::new(true));
     let auto_running = Rc::new(Cell::new(false));
-    let reversed_order = Rc::new(Cell::new(false));
     let stitching = Rc::new(Cell::new(false));
     let temp_dir = Rc::new(dir);
     let cleanup: Rc<dyn Fn()> = {
@@ -2548,7 +2544,6 @@ fn open_scroll_hud(
         let frames = Rc::clone(&frames);
         let working = Rc::clone(&working);
         let auto_running = Rc::clone(&auto_running);
-        let reversed_order = Rc::clone(&reversed_order);
         let temp_dir = Rc::clone(&temp_dir);
         let status_lbl = status_lbl.clone();
         let set_auto_ui = Rc::clone(&set_auto_ui);
@@ -2559,11 +2554,6 @@ fn open_scroll_hud(
             }
             auto_running.set(true);
             working.set(true);
-            if frames.borrow().len() <= 1 {
-                reversed_order.set(!down);
-            } else if !down {
-                reversed_order.set(true);
-            }
             set_auto_ui(true);
             let arrow = if down { "↓" } else { "↑" };
             let frames = Rc::clone(&frames);
@@ -2602,8 +2592,12 @@ fn open_scroll_hud(
                     let cap = capture_scroll_frame(&win, hide_hud, region, dest).await;
                     match cap {
                         Ok(path) => {
-                            let prev = frames.borrow().last().cloned();
-                            let same = match prev {
+                            let edge = if down {
+                                frames.borrow().back().cloned()
+                            } else {
+                                frames.borrow().front().cloned()
+                            };
+                            let same = match edge {
                                 Some(prev_path) => {
                                     let curr_path = path.clone();
                                     gio::spawn_blocking(move || {
@@ -2628,7 +2622,11 @@ fn open_scroll_hud(
                             } else {
                                 same_streak = 0;
                                 sfx::play(Sound::Shutter);
-                                frames.borrow_mut().push(path);
+                                if down {
+                                    frames.borrow_mut().push_back(path);
+                                } else {
+                                    frames.borrow_mut().push_front(path);
+                                }
                                 let total = frames.borrow().len();
                                 status_lbl.set_text(&format!("{total} · auto {arrow}"));
                             }
@@ -2685,7 +2683,7 @@ fn open_scroll_hud(
                 match res {
                     Ok(path) => {
                         sfx::play(Sound::Shutter);
-                        frames.borrow_mut().push(path);
+                        frames.borrow_mut().push_back(path);
                         let n = frames.borrow().len();
                         status_lbl.set_text(&format!("{n} frames"));
                     }
@@ -2704,7 +2702,6 @@ fn open_scroll_hud(
         let frames = Rc::clone(&frames);
         let working = Rc::clone(&working);
         let auto_running = Rc::clone(&auto_running);
-        let reversed_order = Rc::clone(&reversed_order);
         let stitching = Rc::clone(&stitching);
         let status_lbl = status_lbl.clone();
         let set_auto_ui = Rc::clone(&set_auto_ui);
@@ -2724,10 +2721,7 @@ fn open_scroll_hud(
             done_btn_c.set_sensitive(false);
             cancel_btn_c.set_sensitive(false);
             status_lbl.set_text("Stitching…");
-            let mut list: Vec<PathBuf> = frames.borrow().clone();
-            if reversed_order.get() {
-                list.reverse();
-            }
+            let list: Vec<PathBuf> = frames.borrow().iter().cloned().collect();
             let stitched_tmp = temp_dir.join("stitched.png");
             let mut bridge = client.borrow().clone();
             let app = app.clone();
@@ -2823,7 +2817,7 @@ fn open_scroll_hud(
             .and_then(|r| r);
         match res {
             Ok(()) => {
-                frames.borrow_mut().push(first);
+                frames.borrow_mut().push_back(first);
                 working.set(false);
                 set_auto_ui(false);
                 win.present();
@@ -2920,6 +2914,14 @@ pub fn open(
     mode: Mode,
 ) {
     if pending.replace(true) {
+        if let Some(scroll_win) = app
+            .windows()
+            .into_iter()
+            .find(|w| w.has_css_class("reaper-scroll-window"))
+        {
+            scroll_win.present();
+            show_shot_status(app, "A scroll capture is already open");
+        }
         return;
     }
     let app = app.clone();
@@ -3116,6 +3118,14 @@ fn capture_all_png() -> Result<Vec<u8>> {
 /// `--shot-all`: every monitor in one image, saved, copied and shown as a thumbnail.
 pub fn open_all(app: &Application, client: &Rc<RefCell<BridgeClient>>, pending: &Rc<Cell<bool>>) {
     if pending.replace(true) {
+        if let Some(scroll_win) = app
+            .windows()
+            .into_iter()
+            .find(|w| w.has_css_class("reaper-scroll-window"))
+        {
+            scroll_win.present();
+            show_shot_status(app, "A scroll capture is already open");
+        }
         return;
     }
     let app = app.clone();
@@ -3238,6 +3248,14 @@ pub fn open_direct(
     what: Direct,
 ) {
     if pending.replace(true) {
+        if let Some(scroll_win) = app
+            .windows()
+            .into_iter()
+            .find(|w| w.has_css_class("reaper-scroll-window"))
+        {
+            scroll_win.present();
+            show_shot_status(app, "A scroll capture is already open");
+        }
         return;
     }
     let app = app.clone();

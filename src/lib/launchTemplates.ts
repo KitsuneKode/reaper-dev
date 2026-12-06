@@ -26,7 +26,7 @@ const baseAudio = {
   system_gain: DEFAULT_AUDIO_MIX.system_gain,
   music_gain: DEFAULT_AUDIO_MIX.music_gain,
   auto_duck_music: DEFAULT_AUDIO_MIX.auto_duck_music,
-  duck_depth_db: DEFAULT_AUDIO_MIX.duck_depth_db ?? 10,
+  duck_depth_db: DEFAULT_AUDIO_MIX.duck_depth_db ?? -10,
   duck_attack_ms: DEFAULT_AUDIO_MIX.duck_attack_ms ?? 30,
   duck_release_ms: DEFAULT_AUDIO_MIX.duck_release_ms ?? 260,
 };
@@ -227,22 +227,41 @@ function aspectFromDimensions(w: number, h: number): FrameAspect {
  * Parses either a native `.reaper-template.json` file or a CapCut `draft_content.json`
  * (extracting its canvas aspect ratio & framing into a ready-to-apply StudioLook).
  */
+function clampFinite(value: unknown, fallback: number, min: number, max: number): number {
+  const n = typeof value === "number" && Number.isFinite(value) ? value : fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
 export function parseImportedTemplate(
   raw: string,
   fallbackLook: StudioLook,
 ): { name: string; look: StudioLook; source: "reaper" | "capcut" } {
   const parsed = JSON.parse(raw) as Record<string, unknown>;
   if (parsed && parsed.schema === "reaper-template/v1" && parsed.look && typeof parsed.look === "object") {
-    const look = parsed.look as StudioLook;
+    const look = parsed.look as Partial<StudioLook>;
+    const rawFrame = (look.frame && typeof look.frame === "object" ? look.frame : {}) as Partial<StudioLook["frame"]>;
+    const frame: StudioLook["frame"] = {
+      ...fallbackLook.frame,
+      ...rawFrame,
+      padding: clampFinite(rawFrame.padding, fallbackLook.frame.padding, 0, 240),
+      radius: clampFinite(rawFrame.radius, fallbackLook.frame.radius, 0, 64),
+      shadow: clampFinite(rawFrame.shadow, fallbackLook.frame.shadow, 0, 1),
+      inset: clampFinite(rawFrame.inset, fallbackLook.frame.inset, 0, 64),
+      tilt: clampFinite(rawFrame.tilt, fallbackLook.frame.tilt ?? 0, 0, 1),
+      pitch: clampFinite(rawFrame.pitch, fallbackLook.frame.pitch ?? 0, -35, 35),
+      yaw: clampFinite(rawFrame.yaw, fallbackLook.frame.yaw ?? 0, -35, 35),
+      roll: clampFinite(rawFrame.roll, fallbackLook.frame.roll ?? 0, -25, 25),
+    };
     return {
-      name: typeof parsed.name === "string" && parsed.name.trim() ? parsed.name.trim() : "Imported template",
+      name: typeof parsed.name === "string" && parsed.name.trim() ? parsed.name.trim().slice(0, 80) : "Imported template",
       look: {
         ...fallbackLook,
         ...look,
-        backdrop: { ...fallbackLook.backdrop, ...look.backdrop },
-        frame: { ...fallbackLook.frame, ...look.frame },
-        webcam: { ...fallbackLook.webcam, ...look.webcam },
-        audio: { ...fallbackLook.audio, ...look.audio },
+        cursor_scale: clampFinite(look.cursor_scale, fallbackLook.cursor_scale, 0.5, 3),
+        backdrop: { ...fallbackLook.backdrop, ...(look.backdrop && typeof look.backdrop === "object" ? look.backdrop : {}) },
+        frame,
+        webcam: { ...fallbackLook.webcam, ...(look.webcam && typeof look.webcam === "object" ? look.webcam : {}) },
+        audio: fallbackLook.audio,
       },
       source: "reaper",
     };

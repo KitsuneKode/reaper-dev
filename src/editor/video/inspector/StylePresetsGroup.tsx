@@ -46,7 +46,7 @@ export function StylePresetsGroup({ project, edits }: InspectorContext) {
   if (project.demo_mode) return null;
 
   const applyTemplate = (tpl: LaunchTemplate) => {
-    edits.updateProject(applyLook(project, tpl.look));
+    edits.updateProject(applyLook(project, { ...tpl.look, audio: lookOf(project).audio }));
     setStatus({ text: `Applied “${tpl.name}”. Undo puts the old look back.` });
   };
 
