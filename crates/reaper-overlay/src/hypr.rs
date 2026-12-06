@@ -353,6 +353,21 @@ pub fn float_own_window(title: &str, size: (i32, i32)) -> Option<bool> {
     Some(true)
 }
 
+/// Commands to warp the cursor to `(x, y)` in global layout coordinates:
+/// Hyprland 0.57 Lua form first, then pre-0.57 legacy `movecursor`.
+pub fn move_cursor_steps(x: i32, y: i32) -> [String; 2] {
+    [
+        format!("hl.dsp.cursor.move({{ x = {x}, y = {y} }})"),
+        format!("movecursor {x} {y}"),
+    ]
+}
+
+/// Warps Hyprland's cursor to `(x, y)` in global layout coordinates.
+pub fn move_cursor(x: i32, y: i32) -> bool {
+    let [lua, legacy] = move_cursor_steps(x, y);
+    dispatch(&lua) || dispatch(&legacy)
+}
+
 /// Toggles Hyprland maximized fullscreen (`mode = "maximized"`, keeping bar/gaps) for this
 /// process's floating window titled `title`, because Hyprland ignores GTK's xdg `maximize()`
 /// on floating undecorated windows. Returns the new maximized state when Hyprland answered.
@@ -509,5 +524,12 @@ mod tests {
             reserved: [0; 4],
         });
         assert_eq!(parsed.logical_rect(), (2048, 0, 1920, 1080));
+    }
+
+    #[test]
+    fn move_cursor_formats_lua_and_legacy_dispatches() {
+        let [lua, legacy] = move_cursor_steps(960, 880);
+        assert_eq!(lua, "hl.dsp.cursor.move({ x = 960, y = 880 })");
+        assert_eq!(legacy, "movecursor 960 880");
     }
 }

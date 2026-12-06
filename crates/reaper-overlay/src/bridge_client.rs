@@ -226,6 +226,7 @@ impl BridgeClient {
         self.get_json(path)
     }
 
+    #[allow(dead_code)]
     pub fn scroll_stitch(&self, frames: &[String]) -> Result<serde_json::Value, String> {
         self.post_json_with_timeout(
             "/api/screenshot/scroll-stitch",

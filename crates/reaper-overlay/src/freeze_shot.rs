@@ -668,6 +668,7 @@ impl Drop for TempCapture {
     fn drop(&mut self) {
         let _ = fs::remove_file(self.0.join("frame.ppm"));
         let _ = fs::remove_file(self.0.join("frame.png"));
+        let _ = fs::remove_file(self.0.join("clip.bin"));
         let _ = fs::remove_dir(&self.0);
     }
 }
@@ -2115,11 +2116,13 @@ struct ScrollRegion {
 
 impl ScrollRegion {
     fn for_pick(origin: (i32, i32), bounds: Rect, pixel_size: (i32, i32), crop: [i32; 4]) -> Self {
+        let max_w = (bounds.width().round() as i32).max(2);
+        let max_h = (bounds.height().round() as i32).max(2);
         let scale = (f64::from(pixel_size.0.max(1)) / bounds.width().max(1.0)).max(0.1);
-        let x0 = (f64::from(crop[0]) / scale).round() as i32;
-        let y0 = (f64::from(crop[1]) / scale).round() as i32;
-        let x1 = (f64::from(crop[0] + crop[2]) / scale).round() as i32;
-        let y1 = (f64::from(crop[1] + crop[3]) / scale).round() as i32;
+        let x0 = ((f64::from(crop[0]) / scale).round() as i32).clamp(0, max_w - 2);
+        let y0 = ((f64::from(crop[1]) / scale).round() as i32).clamp(0, max_h - 2);
+        let x1 = ((f64::from(crop[0] + crop[2]) / scale).round() as i32).clamp(x0 + 2, max_w);
+        let y1 = ((f64::from(crop[1] + crop[3]) / scale).round() as i32).clamp(y0 + 2, max_h);
         Self {
             x: origin.0 + x0,
             y: origin.1 + y0,
@@ -2132,11 +2135,23 @@ impl ScrollRegion {
     fn geometry(self) -> String {
         format!("{},{} {}x{}", self.x, self.y, self.w, self.h)
     }
+
+    fn scroll_point(self) -> (i32, i32) {
+        (
+            self.x + (self.w * 52) / 100,
+            self.y + (self.h * 48) / 100,
+        )
+    }
+
+    fn wheel_steps(self) -> u32 {
+        ((self.h / 200).clamp(2, 6)) as u32
+    }
 }
 
 const SCROLL_HUD_BAND: i32 = 96;
-const SCROLL_SETTLE: Duration = Duration::from_millis(180);
-const SCROLL_AUTO_SETTLE: Duration = Duration::from_millis(290);
+const SCROLL_SETTLE: Duration = Duration::from_millis(120);
+const SCROLL_HUD_HIDE_SETTLE: Duration = Duration::from_millis(80);
+const SCROLL_AUTO_SETTLE: Duration = Duration::from_millis(380);
 const SCROLL_MAX_FRAMES: usize = 32;
 
 fn scroll_hud_placement(region: ScrollRegion, monitor: (i32, i32, i32, i32)) -> (Edge, bool) {
@@ -2151,46 +2166,139 @@ fn scroll_hud_placement(region: ScrollRegion, monitor: (i32, i32, i32, i32)) -> 
 }
 
 fn grim_scroll_frame(region: ScrollRegion, dest: &Path) -> Result<()> {
-    let status = status_within(
-        Command::new("grim")
-            .args([
-                "-s",
-                &format!("{:.4}", region.scale),
-                "-l",
-                "1",
-                "-g",
-                &region.geometry(),
-            ])
-            .arg(dest)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null()),
-        GRIM_BUDGET,
-    )?;
+    let mut child = Command::new("grim")
+        .args([
+            "-s",
+            &format!("{:.4}", region.scale),
+            "-l",
+            "1",
+            "-g",
+            &region.geometry(),
+        ])
+        .arg(dest)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("start grim for scroll capture")?;
+    let mut stderr = child.stderr.take();
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr {
+            let _ = io::Read::read_to_end(pipe, &mut buf);
+        }
+        String::from_utf8_lossy(&buf).trim().to_owned()
+    });
+    let status = wait_within(&mut child, GRIM_BUDGET)?;
+    let err_msg = err_reader.join().unwrap_or_default();
     if !status.success() {
-        bail!("grim failed");
+        if err_msg.is_empty() {
+            bail!("grim failed for {}", region.geometry());
+        }
+        bail!("grim failed for {}: {err_msg}", region.geometry());
     }
     Ok(())
 }
 
-/// Places the pointer inside the scrollable content area (slightly right of center
-/// to dodge left sidebars like T3 Code's thread list or docs navs) and emits native
-/// Wayland wheel ticks via `zwlr_virtual_pointer_v1`.
-fn auto_scroll_step(region: ScrollRegion, down: bool) -> Result<()> {
-    let cx = region.x + (region.w * 58) / 100;
-    let cy = region.y + region.h / 2;
-    let _ = Command::new("hyprctl")
-        .args(["dispatch", "movecursor", &cx.to_string(), &cy.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    std::thread::sleep(Duration::from_millis(12));
-    reaper_capture::virtual_scroll::inject_vertical_wheel(down, 5)
+fn desktop_logical_extent() -> (i32, i32, i32, i32) {
+    let mons = crate::hypr::monitors();
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    for m in &mons {
+        let (x, y, w, h) = m.logical_rect();
+        if w > 0 && h > 0 {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x + w);
+            max_y = max_y.max(y + h);
+        }
+    }
+    if min_x < max_x && min_y < max_y {
+        (min_x, min_y, max_x - min_x, max_y - min_y)
+    } else {
+        (0, 0, 0, 0)
+    }
 }
 
-/// Fast byte-level check on two captured PNGs to detect when auto-scroll reaches
-/// the true top or bottom of a page/thread without waiting on ffmpeg.
+struct ScrollStepCmd {
+    region: ScrollRegion,
+    down: bool,
+    reply: std::sync::mpsc::SyncSender<Result<()>>,
+}
+
+/// Persistent background thread holding one `VirtualScroll` pointer for an entire
+/// auto-scroll run so the compositor seat never drops `wl_pointer` between steps.
+struct ScrollDriver {
+    tx: Option<std::sync::mpsc::SyncSender<ScrollStepCmd>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ScrollDriver {
+    fn spawn() -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<ScrollStepCmd>(1);
+        let handle = std::thread::spawn(move || {
+            let extent = desktop_logical_extent();
+            let mut session = reaper_capture::virtual_scroll::VirtualScroll::open();
+            while let Ok(cmd) = rx.recv() {
+                let res = (|| -> Result<()> {
+                    let (cx, cy) = cmd.region.scroll_point();
+                    let moved_hypr = crate::hypr::move_cursor(cx, cy);
+                    if session.is_err() {
+                        session = reaper_capture::virtual_scroll::VirtualScroll::open();
+                    }
+                    let vscroll = match session.as_mut() {
+                        Ok(vs) => vs,
+                        Err(e) => bail!("{e:#}"),
+                    };
+                    if let Err(err) = vscroll.move_abs(cx, cy, extent) {
+                        if !moved_hypr {
+                            return Err(err);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                    vscroll.scroll_vertical(cmd.down, cmd.region.wheel_steps())
+                })();
+                let _ = cmd.reply.send(res);
+            }
+        });
+        Self {
+            tx: Some(tx),
+            handle: Some(handle),
+        }
+    }
+
+    fn step(&self, region: ScrollRegion, down: bool) -> Result<()> {
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or_else(|| anyhow!("scroll driver closed"))?;
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        tx.send(ScrollStepCmd {
+            region,
+            down,
+            reply: reply_tx,
+        })
+        .map_err(|_| anyhow!("scroll driver stopped"))?;
+        reply_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| anyhow!("scroll step timed out"))?
+    }
+}
+
+impl Drop for ScrollDriver {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Fast pixel check on two captured PNGs to detect when auto-scroll reaches
+/// the true top or bottom of a page/thread — resilient against blinking carets
+/// or tiny live badges changing while the scroll viewport is stationary.
 fn scroll_frames_same(prev: &Path, curr: &Path) -> bool {
     let (Ok(a), Ok(b)) = (fs::read(prev), fs::read(curr)) else {
         return false;
@@ -2222,10 +2330,12 @@ fn scroll_frames_same(prev: &Path, curr: &Path) -> bool {
     let x1 = (w - x0).max(x0 + 1);
     let y0 = h / 5;
     let y1 = (h - y0).max(y0 + 1);
-    let xs = ((x1 - x0) / 36).max(1);
-    let ys = ((y1 - y0) / 36).max(1);
+    let xs = ((x1 - x0) / 40).max(1);
+    let ys = ((y1 - y0) / 40).max(1);
     let mut sum = 0u64;
-    let mut count = 0u64;
+    let mut chan_count = 0u64;
+    let mut pixels_total = 0u64;
+    let mut pixels_changed = 0u64;
     let mut y = y0;
     while y < y1 {
         let mut x = x0;
@@ -2233,16 +2343,26 @@ fn scroll_frames_same(prev: &Path, curr: &Path) -> bool {
             let ia = y * stride_a + x * 4;
             let ib = y * stride_b + x * 4;
             if ia + 2 < bytes_a.len() && ib + 2 < bytes_b.len() {
-                sum += u64::from(bytes_a[ia].abs_diff(bytes_b[ib]))
-                    + u64::from(bytes_a[ia + 1].abs_diff(bytes_b[ib + 1]))
-                    + u64::from(bytes_a[ia + 2].abs_diff(bytes_b[ib + 2]));
-                count += 3;
+                let dr = bytes_a[ia].abs_diff(bytes_b[ib]);
+                let dg = bytes_a[ia + 1].abs_diff(bytes_b[ib + 1]);
+                let db = bytes_a[ia + 2].abs_diff(bytes_b[ib + 2]);
+                sum += u64::from(dr) + u64::from(dg) + u64::from(db);
+                chan_count += 3;
+                pixels_total += 1;
+                if dr.max(dg).max(db) > 8 {
+                    pixels_changed += 1;
+                }
             }
             x += xs;
         }
         y += ys;
     }
-    count > 0 && (sum as f64 / count as f64) < 1.8
+    if chan_count == 0 || pixels_total == 0 {
+        return false;
+    }
+    let mean_diff = sum as f64 / chan_count as f64;
+    let changed_ratio = pixels_changed as f64 / pixels_total as f64;
+    mean_diff < 1.8 || (changed_ratio < 0.025 && mean_diff < 3.5)
 }
 
 async fn capture_scroll_frame(
@@ -2253,7 +2373,7 @@ async fn capture_scroll_frame(
 ) -> Result<PathBuf> {
     if hide_hud {
         win.set_visible(false);
-        glib::timeout_future(SCROLL_SETTLE).await;
+        glib::timeout_future(SCROLL_HUD_HIDE_SETTLE).await;
     }
     let out = dest.clone();
     let res = gio::spawn_blocking(move || grim_scroll_frame(region, &out))
@@ -2439,7 +2559,9 @@ fn open_scroll_hud(
             }
             auto_running.set(true);
             working.set(true);
-            if !down {
+            if frames.borrow().len() <= 1 {
+                reversed_order.set(!down);
+            } else if !down {
                 reversed_order.set(true);
             }
             set_auto_ui(true);
@@ -2452,6 +2574,8 @@ fn open_scroll_hud(
             let set_auto_ui = Rc::clone(&set_auto_ui);
             let win_w = win_w.clone();
             glib::spawn_future_local(async move {
+                let saved_cursor = crate::hypr::cursor_pos();
+                let driver = std::sync::Arc::new(ScrollDriver::spawn());
                 let mut same_streak = 0u8;
                 while auto_running.get() && frames.borrow().len() < SCROLL_MAX_FRAMES {
                     let Some(win) = win_w.upgrade() else {
@@ -2459,7 +2583,8 @@ fn open_scroll_hud(
                     };
                     let n = frames.borrow().len();
                     status_lbl.set_text(&format!("{n} · auto {arrow}"));
-                    let scrolled = gio::spawn_blocking(move || auto_scroll_step(region, down))
+                    let drv = std::sync::Arc::clone(&driver);
+                    let scrolled = gio::spawn_blocking(move || drv.step(region, down))
                         .await
                         .map_err(|_| anyhow!("scroll injector stopped"))
                         .and_then(|r| r);
@@ -2508,11 +2633,19 @@ fn open_scroll_hud(
                                 status_lbl.set_text(&format!("{total} · auto {arrow}"));
                             }
                         }
-                        Err(_) => {
+                        Err(err) => {
+                            eprintln!("reaper-overlay: scroll frame capture failed: {err:#}");
                             status_lbl.set_text("Capture failed · stopped");
                             break;
                         }
                     }
+                }
+                drop(driver);
+                if let Some(pos) = saved_cursor {
+                    let _ = gio::spawn_blocking(move || {
+                        crate::hypr::move_cursor(pos.x.round() as i32, pos.y.round() as i32)
+                    })
+                    .await;
                 }
                 auto_running.set(false);
                 working.set(false);
@@ -2578,6 +2711,7 @@ fn open_scroll_hud(
         let cancel_btn_c = cancel_btn.clone();
         let done_btn_c = done_btn.clone();
         let capture_btn_c = capture_btn.clone();
+        let temp_dir = Rc::clone(&temp_dir);
         let cleanup = Rc::clone(&cleanup);
         let win_w = win.downgrade();
         done_btn.connect_clicked(move |_| {
@@ -2590,14 +2724,11 @@ fn open_scroll_hud(
             done_btn_c.set_sensitive(false);
             cancel_btn_c.set_sensitive(false);
             status_lbl.set_text("Stitching…");
-            let mut list: Vec<String> = frames
-                .borrow()
-                .iter()
-                .filter_map(|p| p.to_str().map(str::to_owned))
-                .collect();
+            let mut list: Vec<PathBuf> = frames.borrow().clone();
             if reversed_order.get() {
                 list.reverse();
             }
+            let stitched_tmp = temp_dir.join("stitched.png");
             let mut bridge = client.borrow().clone();
             let app = app.clone();
             let client = Rc::clone(&client);
@@ -2617,42 +2748,19 @@ fn open_scroll_hud(
                         return store_screenshot(&bridge, &bytes, true, Keep { studio: true })
                             .map(|(source, status)| ShotResult::Screenshot { source, status });
                     }
-                    let resp = bridge.scroll_stitch(&list).map_err(|e| anyhow!(e))?;
-                    let path = resp
-                        .get("image_path")
-                        .and_then(|v| v.as_str())
-                        .context("scroll stitch did not return an image path")?;
-                    let stitched_path = Path::new(path);
-                    let bytes = fs::read(stitched_path).context("read stitched scroll PNG")?;
-                    let copied = copy_bytes("image/png", &bytes).is_ok();
-                    let folders = ShotFolders::current();
-                    let now = glib::DateTime::now_local()?;
-                    let stamp = now.format("%Y%m%d_%H%M%S")?;
-                    let picture = save_picture_in(&folders.pictures, &bytes, &stamp, folders.umask)
-                        .ok();
-                    if let Some(ref pic) = picture {
-                        let links = provenance::Links {
-                            picture: Some(pic.clone()),
-                            project_id: resp
-                                .get("project_id")
-                                .and_then(|v| v.as_str())
-                                .map(str::to_owned),
-                        };
-                        let _ = provenance::write_links(stitched_path, &links);
-                    }
-                    let source = provenance::resolve(
-                        stitched_path,
-                        &crate::pins_tray::media_dir(),
-                        &crate::pins_tray::pictures_dir(),
-                    );
-                    Ok(ShotResult::Screenshot {
-                        source,
-                        status: if copied {
-                            "Scroll capture stitched & copied"
-                        } else {
-                            "Scroll capture stitched"
+                    reaper_core::scroll::stitch_png_files(&list, &stitched_tmp)
+                        .map_err(|e| anyhow!(e))?;
+                    let bytes = fs::read(&stitched_tmp).context("read stitched scroll PNG")?;
+                    store_screenshot(&bridge, &bytes, true, Keep { studio: true }).map(
+                        |(source, status)| ShotResult::Screenshot {
+                            source,
+                            status: if status == "Copied to clipboard" {
+                                "Scroll capture stitched & copied"
+                            } else {
+                                "Scroll capture stitched"
+                            },
                         },
-                    })
+                    )
                 })
                 .await
                 .map_err(|_| anyhow!("stitch worker stopped"))
@@ -2846,6 +2954,7 @@ pub fn open(
                         );
                     } else {
                         done.set(false);
+                        show_shot_status(&shot_app, "Couldn't start scroll capture on that region");
                     }
                     return;
                 }
@@ -3953,6 +4062,13 @@ pub(crate) mod tests {
         let r = ScrollRegion::for_pick((-2560, 0), flat, (2560, 1440), [0, 0, 1, 1]);
         assert_eq!((r.x, r.y, r.w, r.h), (-2560, 0, 2, 2));
         assert!((r.scale - 1.0).abs() < 1e-9);
+
+        // Fractional 1.3333334 laptop panel (2560x1440 -> 1920x1080 at y=360) stays clamped inside bounds.
+        let edp = Rect::between((0.0, 0.0), (1920.0, 1080.0));
+        let r = ScrollRegion::for_pick((0, 360), edp, (2560, 1440), [0, 0, 2560, 1440]);
+        assert_eq!((r.x, r.y, r.w, r.h), (0, 360, 1920, 1080));
+        assert_eq!(r.scroll_point(), (998, 878));
+        assert_eq!(r.wheel_steps(), 5);
     }
 
     #[test]
