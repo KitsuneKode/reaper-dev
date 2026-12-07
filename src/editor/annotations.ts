@@ -347,17 +347,27 @@ export function redactionInFrame(
   return { ...a, x1: a1.x, y1: a1.y, x2: a2.x, y2: a2.y };
 }
 
+const ART_CACHE_CAP = 4;
 const artCache = new Map<string, HTMLCanvasElement>();
 
 export function demoArtwork(W: number, H: number): HTMLCanvasElement {
   const key = `${W}x${H}`;
   const hit = artCache.get(key);
-  if (hit) return hit;
+  if (hit) {
+    artCache.delete(key);
+    artCache.set(key, hit);
+    return hit;
+  }
   const c = document.createElement("canvas");
   c.width = W;
   c.height = H;
   const ctx = c.getContext("2d");
   if (ctx) drawDemoReleasePage(ctx, W, H);
+  while (artCache.size >= ART_CACHE_CAP) {
+    const oldest = artCache.keys().next().value;
+    if (oldest === undefined) break;
+    artCache.delete(oldest);
+  }
   artCache.set(key, c);
   return c;
 }

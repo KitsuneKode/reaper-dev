@@ -34,7 +34,7 @@ import { LibraryContent } from "./dashboard/LibraryContent";
 import { LibraryHeader } from "./dashboard/LibraryHeader";
 import { LibrarySidebar } from "./dashboard/LibrarySidebar";
 import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar";
-import { SettingsSheet } from "./dashboard/SettingsSheet";
+import { SettingsWorkspace } from "./settings/SettingsWorkspace";
 import type { DashboardProps, Space } from "./dashboard/types";
 
 export type { DashboardProps } from "./dashboard/types";
@@ -176,11 +176,26 @@ export function Dashboard(props: DashboardProps) {
 
   const setSpace = (next: Space) => {
     setSpaceState(next);
+    setSettingsOpen(false);
     setSelection(NO_SELECTION);
   };
 
   useEffect(() => writeRawPref(SPACE_KEY, space), [space]);
   useSearchShortcut(searchRef, !settingsOpen);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "," && !isTyping(e.target)) {
+        e.preventDefault();
+        setSettingsOpen((open) => !open);
+      } else if (e.key === "Escape" && settingsOpen && !isTyping(e.target)) {
+        e.preventDefault();
+        setSettingsOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [settingsOpen]);
 
   const onPick = (id: string, e: ReactMouseEvent) => {
     const mods = pickMods(e);
@@ -222,36 +237,47 @@ export function Dashboard(props: DashboardProps) {
       <LibrarySidebar
         {...props}
         space={space}
+        settingsOpen={settingsOpen}
         onSpaceChange={setSpace}
         counts={lists.totals}
         onOpenSettings={() => setSettingsOpen(true)}
         commands={cmd}
       />
       <SidebarInset className="lib-inset">
-        <LibraryHeader
-          {...props}
-          space={space}
-          query={query}
-          onQueryChange={setQuery}
-          searchRef={searchRef}
-        />
-        <LibraryContent
-          {...props}
-          space={space}
-          query={query}
-          onClearQuery={clearQuery}
-          recordings={lists.recordings}
-          shots={lists.shots}
-          totals={lists.totals}
-          selectedIds={selection.ids}
-          onPick={onPick}
-          resolveMenu={resolveMenu}
-          onLibraryKey={onLibraryKey}
-          onClearSelection={cmd.clearSelection}
-          onDeleteSelection={() => cmd.remove(order.filter((o) => selection.ids.has(o)))}
-        />
+        {settingsOpen ? (
+          <SettingsWorkspace
+            {...props}
+            space={space}
+            onSpaceChange={setSpaceState}
+            onClose={() => setSettingsOpen(false)}
+          />
+        ) : (
+          <>
+            <LibraryHeader
+              {...props}
+              space={space}
+              query={query}
+              onQueryChange={setQuery}
+              searchRef={searchRef}
+            />
+            <LibraryContent
+              {...props}
+              space={space}
+              query={query}
+              onClearQuery={clearQuery}
+              recordings={lists.recordings}
+              shots={lists.shots}
+              totals={lists.totals}
+              selectedIds={selection.ids}
+              onPick={onPick}
+              resolveMenu={resolveMenu}
+              onLibraryKey={onLibraryKey}
+              onClearSelection={cmd.clearSelection}
+              onDeleteSelection={() => cmd.remove(order.filter((o) => selection.ids.has(o)))}
+            />
+          </>
+        )}
       </SidebarInset>
-      <SettingsSheet {...props} open={settingsOpen} onOpenChange={setSettingsOpen} />
       <RenameDialog
         target={renameTarget && { id: renameTarget.id, title: renameTarget.title || "Untitled" }}
         onRename={props.onRenameProject}

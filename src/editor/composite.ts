@@ -222,6 +222,7 @@ const backdropImages = new Map<string, { img: HTMLImageElement; ready: boolean }
 const backdropListeners = new Set<() => void>();
 const blurredBackdrops = new Map<string, Surface>();
 
+const BACKDROP_IMAGE_CAP = 8;
 const BLURRED_BACKDROP_CAP = 3;
 
 function getBlurredBackdrop(
@@ -269,7 +270,10 @@ function getBackdropImage(path: string | null | undefined): HTMLImageElement | n
   const url = mediaUrl(path);
   if (!url) return null;
   let entry = backdropImages.get(url);
-  if (!entry) {
+  if (entry) {
+    backdropImages.delete(url);
+    backdropImages.set(url, entry);
+  } else {
     const img = new Image();
     img.crossOrigin = "anonymous";
     const created = { img, ready: false };
@@ -283,6 +287,11 @@ function getBackdropImage(path: string | null | undefined): HTMLImageElement | n
       { once: true },
     );
     img.src = url;
+    while (backdropImages.size >= BACKDROP_IMAGE_CAP) {
+      const oldest = backdropImages.keys().next().value;
+      if (oldest === undefined) break;
+      backdropImages.delete(oldest);
+    }
     backdropImages.set(url, entry);
   }
   return entry.ready && entry.img.naturalWidth > 0 ? entry.img : null;

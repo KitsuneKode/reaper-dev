@@ -4,7 +4,16 @@ import type { VideoProject } from "../../lib/types";
 import type { PreviewQuality } from "./previewSettings";
 import { demoPeaks, type FilmSprite, loadFilmstrip, loadPeaks, videoSources } from "./media";
 
+const PREVIEW_REQUESTED_CAP = 32;
 const previewRequested = new Set<string>();
+
+function rememberPreviewRequest(id: string) {
+  if (previewRequested.size >= PREVIEW_REQUESTED_CAP) {
+    const oldest = previewRequested.values().next().value;
+    if (oldest !== undefined) previewRequested.delete(oldest);
+  }
+  previewRequested.add(id);
+}
 
 /**
  * What the preview plays. `mixAudioSrc` is what is heard: the mastered mix, or nothing while
@@ -21,7 +30,7 @@ export function useVideoSources(project: VideoProject, quality: PreviewQuality) 
   const needsPreview = !project.demo_mode && Boolean(project.webcam_path) && !project.preview_video;
   useEffect(() => {
     if (!needsPreview || previewRequested.has(id)) return;
-    previewRequested.add(id);
+    rememberPreviewRequest(id);
     void requestPreviewVideo(id).catch(() => previewRequested.delete(id));
   }, [id, needsPreview]);
   const src = videoSources(project, mixRev, quality);

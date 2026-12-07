@@ -64,7 +64,7 @@ export function StylePresetsGroup({ project, edits }: InspectorContext) {
         .replace(/^-|-$/g, "") || "template"
     }.reaper-template.json`;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     setStatus({ text: `Exported “${label}” template JSON.` });
   };
 

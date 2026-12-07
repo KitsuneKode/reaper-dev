@@ -3,6 +3,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import "@fontsource-variable/geist/index.css";
 import "@fontsource-variable/geist-mono/index.css";
+import "@fontsource/pinyon-script/index.css";
 import "./styles/app.css";
 import { App } from "./App";
 

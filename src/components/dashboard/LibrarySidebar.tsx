@@ -1,4 +1,4 @@
-import { Film, FolderOpen, Image, Moon, Settings2, Sun } from "lucide-react";
+import { Film, FolderOpen, Image, Moon, Settings2, Star, Sun } from "lucide-react";
 import { useMemo } from "react";
 import {
   Sidebar,
@@ -21,6 +21,7 @@ import { BrandMark } from "../Brand";
 import { ScopedContextMenu } from "../ScopedContextMenu";
 import type { LibraryCommands } from "./libraryMenu";
 import { libraryMenu } from "./libraryMenu";
+import { REAPER_REPO_URL } from "../settings/settingsTypes";
 import { recentProjects } from "./model";
 import type { DashboardProps, Space } from "./types";
 
@@ -37,6 +38,7 @@ function engineLabel(ready: boolean, lost: boolean, checking: boolean): string {
 
 interface LibrarySidebarProps extends DashboardProps {
   space: Space;
+  settingsOpen: boolean;
   onSpaceChange: (space: Space) => void;
   counts: Record<Space, number>;
   onOpenSettings: () => void;
@@ -84,7 +86,7 @@ export function LibrarySidebar(props: LibrarySidebarProps) {
               {SPACES.map(({ value, label, Icon }) => (
                 <SidebarMenuItem key={value}>
                   <SidebarMenuButton
-                    isActive={space === value}
+                    isActive={!props.settingsOpen && space === value}
                     tooltip={`${label} · ${counts[value]}`}
                     onClick={() => props.onSpaceChange(value)}
                   >
@@ -158,8 +160,19 @@ export function LibrarySidebar(props: LibrarySidebarProps) {
           </SidebarMenuItem>
           <SidebarMenuItem>
             <SidebarMenuButton
+              tooltip="Star Reaper on GitHub"
+              render={
+                <a href={REAPER_REPO_URL} target="_blank" rel="noopener noreferrer">
+                  <Star strokeWidth={1.75} />
+                  <span>Star on GitHub</span>
+                </a>
+              }
+            />
+          </SidebarMenuItem>
+          <SidebarMenuItem>
+            <SidebarMenuButton
+              isActive={props.settingsOpen}
               tooltip="Settings"
-              aria-haspopup="dialog"
               onClick={props.onOpenSettings}
             >
               <Settings2 strokeWidth={1.75} />
