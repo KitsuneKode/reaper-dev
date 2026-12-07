@@ -2024,6 +2024,17 @@ fn remove_uncommitted_camera_files(meta: &ActiveRecordingSidecar, committed: &Vi
     }
 }
 
+fn cursor_is_baked_in(
+    window_arg: &str,
+    hw_cursor: Option<bool>,
+    sw_fallback: impl FnOnce() -> bool,
+) -> bool {
+    if window_arg == "portal" {
+        return false;
+    }
+    hw_cursor.map(|hw| !hw).unwrap_or_else(sw_fallback)
+}
+
 fn recording_portal_target(use_portal: bool, force_portal: bool) -> Option<&'static str> {
     (use_portal || force_portal).then_some("portal")
 }
@@ -2463,11 +2474,13 @@ impl RecorderController {
             }
         };
 
-        let cursor_baked_in = selected_mon
-            .as_ref()
-            .and_then(|m| m.hardware_cursors_in_use)
-            .map(|hw| !hw)
-            .unwrap_or_else(is_software_cursor_active);
+        let cursor_baked_in = cursor_is_baked_in(
+            &window_arg,
+            selected_mon
+                .as_ref()
+                .and_then(|m| m.hardware_cursors_in_use),
+            is_software_cursor_active,
+        );
         let (args, audio_tracks) = build_gsr_args_with_ipc(
             &window_arg,
             &opts,
@@ -3565,6 +3578,13 @@ pub fn build_gsr_args_with_ipc(
         args.push("-ipc".into());
         args.push(sock.to_string_lossy().into_owned());
     }
+    if window_arg == "portal" {
+        let token_path = reaper_runtime_dir().join("portal-session.token");
+        args.push("-restore-portal-session".into());
+        args.push("yes".into());
+        args.push("-portal-session-token-filepath".into());
+        args.push(token_path.to_string_lossy().into_owned());
+    }
     if window_arg == "region" {
         args.push("-region".into());
         args.push(format!(
@@ -4230,7 +4250,16 @@ mod tests {
             );
             assert_eq!(&args[..2], ["-w", "portal"]);
             assert!(!args.iter().any(|arg| arg == "-region"));
+            assert!(args
+                .windows(2)
+                .any(|w| w == ["-restore-portal-session", "yes"]));
+            assert!(args
+                .iter()
+                .any(|arg| arg == "-portal-session-token-filepath"));
         }
+        assert!(!cursor_is_baked_in("portal", Some(false), || true));
+        assert!(cursor_is_baked_in("DP-3", Some(false), || false));
+        assert!(!cursor_is_baked_in("eDP-1", Some(true), || true));
         Ok(())
     }
 
