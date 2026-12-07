@@ -3726,11 +3726,6 @@
     color: var(--ink-1);
   }
 
-  .share-trigger {
-    gap: 6px;
-    padding-inline: 10px 8px;
-  }
-
   .share-trigger-meta {
     display: inline-flex;
     align-items: center;
@@ -3738,7 +3733,7 @@
     max-width: 128px;
     padding: 2px 6px;
     border-radius: 5px;
-    background: oklch(0 0 0 / 0.12);
+    background: color-mix(in oklab, currentColor 12%, transparent);
     font-family: var(--font-mono);
     font-size: var(--text-2xs);
     font-weight: 500;
@@ -3752,10 +3747,6 @@
     white-space: nowrap;
   }
 
-  :root[data-theme="light"] .share-trigger-meta {
-    background: oklch(1 0 0 / 0.18);
-  }
-
   .share-trigger-chev {
     width: 13px;
     height: 13px;
@@ -3764,7 +3755,7 @@
     transition: transform var(--dur-base) var(--ease-out);
   }
 
-  .share-trigger[data-popup-open] .share-trigger-chev {
+  .ve-cta[data-popup-open] .share-trigger-chev {
     transform: rotate(180deg);
   }
 
@@ -3850,11 +3841,11 @@
     transform: scale(0.97);
   }
 
-  .share-popover-sheet {
-    width: 320px;
-    max-width: calc(100vw - 16px);
-    padding: 12px;
+  .share-sheet {
+    display: flex;
+    flex-direction: column;
     gap: 11px;
+    padding: 2px;
   }
 
   .share-head {
@@ -4081,7 +4072,7 @@
 
   .share-kbd.is-on-solid {
     margin-left: 2px;
-    background: oklch(0 0 0 / 0.12);
+    background: color-mix(in oklab, currentColor 12%, transparent);
     box-shadow: none;
     color: inherit;
     opacity: 0.72;
@@ -4091,11 +4082,6 @@
     display: flex;
     align-items: center;
     gap: 6px;
-  }
-
-  .share-export-cta {
-    flex: 1;
-    min-width: 0;
   }
 
   .ve-quiet-group {
@@ -4166,7 +4152,7 @@
 
   .audio-meter-seg {
     border-radius: 2px;
-    background: oklch(1 0 0 / 0.08);
+    background: var(--range-track);
   }
 
   .audio-meter-seg.is-on {

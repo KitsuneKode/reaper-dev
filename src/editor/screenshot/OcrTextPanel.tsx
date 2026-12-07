@@ -59,7 +59,11 @@ export function OcrTextPanel({ text, busy, onRescan, onClose, onCopied }: OcrTex
     <section className="ocr-sheet" aria-label="Recognized screenshot text">
       <div className="ocr-sheet-head">
         <div className="ocr-sheet-title">
-          <ScanText className="size-3.5 shrink-0 text-ink-2" strokeWidth={1.75} aria-hidden="true" />
+          <ScanText
+            className="size-3.5 shrink-0 text-ink-2"
+            strokeWidth={1.75}
+            aria-hidden="true"
+          />
           <strong>Text</strong>
           <span className="ocr-sheet-meta tnum">
             {text.length.toLocaleString()} chars · {lineCount} {lineCount === 1 ? "line" : "lines"}

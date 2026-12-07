@@ -97,7 +97,10 @@ export function useShotExport({
         if (res.text !== cur.ocr_text) onChange({ ...cur, ocr_text: res.text });
         setOcrOpen(true);
       } catch (err) {
-        flash({ text: errorText(err, "Couldn’t read text from the screenshot. Try again."), error: true });
+        flash({
+          text: errorText(err, "Couldn’t read text from the screenshot. Try again."),
+          error: true,
+        });
       } finally {
         busyRef.current = false;
         setBusy(null);

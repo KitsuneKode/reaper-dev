@@ -5,9 +5,56 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
-  gate:
+  frontend:
+    name: Frontend lint, tokens, React Doctor, tests & build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install JS dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Tokens, typecheck, format, lint, tests, build & React Doctor (100/100)
+        run: |
+          bun run tokens:check
+          bunx tsc --noEmit
+          bunx oxfmt --check src tests
+          bunx oxlint --deny-warnings src tests
+          bun test
+          bun run build
+          doctor_out=$(bunx react-doctor . --no-dead-code --offline </dev/null)
+          printf '%s\n' "$doctor_out"
+          grep -q 'Score: 100 / 100' <<< "$doctor_out"
+
+  site:
+    name: Site static build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Build site
+        working-directory: site
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+
+  rust:
+    name: Rust clippy, tests & shell contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -18,9 +65,6 @@ jobs:
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
 
       - name: Install Linux & GTK4/Vulkan system dependencies
         run: |
@@ -38,9 +82,6 @@ jobs:
             mesa-vulkan-drivers \
             vulkan-tools
 
-      - name: Install JS dependencies
-        run: bun install --frozen-lockfile
-
       - name: Rust format & clippy
         run: |
           cargo fmt --all -- --check
@@ -54,22 +95,6 @@ jobs:
           export VK_ICD_FILENAMES="$icd"
           vulkaninfo --summary | grep -E "deviceName|driverName" || true
           cargo test --workspace
-
-      - name: Frontend lint, tokens, React Doctor, tests & build
-        run: |
-          bun run tokens:check
-          bunx tsc --noEmit
-          bunx oxfmt --check src tests
-          bunx oxlint --deny-warnings src tests
-          bun test
-          bun run build
-          bunx react-doctor . --no-dead-code
-
-      - name: Site static build
-        working-directory: site
-        run: |
-          bun install --frozen-lockfile
-          bun run build
 
       - name: Shell script lint & ephemeral bridge contract
         run: |

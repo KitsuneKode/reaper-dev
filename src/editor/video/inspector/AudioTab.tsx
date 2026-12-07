@@ -76,7 +76,11 @@ function peakLevelAt(peaks: number[] | null, ms: number, totalDur: number): numb
   if (!peaks || peaks.length === 0 || totalDur <= 0) return 0;
   const frac = Math.max(0, Math.min(0.9999, ms / totalDur));
   const idx = Math.floor(frac * peaks.length);
-  const windowMax = Math.max(peaks[Math.max(0, idx - 1)] ?? 0, peaks[idx] ?? 0, peaks[Math.min(peaks.length - 1, idx + 1)] ?? 0);
+  const windowMax = Math.max(
+    peaks[Math.max(0, idx - 1)] ?? 0,
+    peaks[idx] ?? 0,
+    peaks[Math.min(peaks.length - 1, idx + 1)] ?? 0,
+  );
   return Math.max(0, Math.min(1, windowMax));
 }
 
@@ -91,25 +95,28 @@ function AudioLevelMeter({
   player: InspectorContext["player"];
   gainScale: number;
 }) {
-  const [level, setLevel] = useState(() =>
-    player.muted ? 0 : Math.min(1, peakLevelAt(peaks, player.playheadRef.current, totalDur) * gainScale),
-  );
+  const [liveLevel, setLiveLevel] = useState(0);
 
   useEffect(() => {
-    const sample = () => {
-      if (player.muted || gainScale <= 0) return 0;
-      return Math.min(1, peakLevelAt(peaks, player.playheadRef.current, totalDur) * gainScale);
-    };
-    setLevel(sample());
     if (!player.playing) return;
     let raf = 0;
     const tick = () => {
-      setLevel(sample());
+      const next =
+        player.muted || gainScale <= 0
+          ? 0
+          : Math.min(1, peakLevelAt(peaks, player.playheadRef.current, totalDur) * gainScale);
+      setLiveLevel(next);
       raf = window.requestAnimationFrame(tick);
     };
     raf = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(raf);
   }, [gainScale, peaks, player.muted, player.playing, player.playheadRef, totalDur]);
+
+  const staticLevel =
+    player.muted || gainScale <= 0
+      ? 0
+      : Math.min(1, peakLevelAt(peaks, player.playheadRef.current, totalDur) * gainScale);
+  const level = player.playing ? liveLevel : staticLevel;
 
   const lit = Math.round(level * METER_SEGS);
   const dbText =

@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+cd "$ROOT"
+
+echo "[pre-push] Running fast Reaper verification gate..."
+bun run tokens:check
+bunx tsc --noEmit
+bunx oxfmt --check src tests
+bunx oxlint --deny-warnings src tests
+cargo fmt --all -- --check
+doctor_out=$(bunx react-doctor . --no-dead-code --offline </dev/null)
+grep -q 'Score: 100 / 100' <<< "$doctor_out" || {
+  printf '%s\n' "$doctor_out" >&2
+  echo "[pre-push] React Doctor must be 100 / 100" >&2
+  exit 1
+}
+echo "[pre-push] ✓ Reaper fast gate passed"
