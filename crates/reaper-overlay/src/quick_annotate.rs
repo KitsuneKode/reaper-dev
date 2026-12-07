@@ -231,8 +231,8 @@ impl Tool {
         matches!(self, Self::Text | Self::Step)
     }
 
-    /// Shape tools return to Select after drawing (like Excalidraw) unless tool-lock (`Q`) is on,
-    /// so you can immediately drag, resize, recolor, or duplicate what you just drew.
+    /// Shape tools select what you just drew so you can resize, recolor, or nudge it right away;
+    /// when tool-lock (`Q`) is toggled off, they also return to Select after drawing.
     pub fn auto_selects(self) -> bool {
         matches!(
             self,
@@ -3386,62 +3386,75 @@ impl Editor {
         self.select(Some(next));
     }
 
-    fn auto_redact_secrets(&self) {
-        let path = &self.source.path;
+    fn auto_redact_secrets(self: &Rc<Self>) {
+        let path = self.source.path.clone();
         if !path.is_file() {
             self.say("Source image unavailable for auto-redact", Some(HINT_MS));
             return;
         }
-        let output = std::process::Command::new("tesseract")
-            .arg(path)
-            .arg("stdout")
-            .arg("--psm")
-            .arg("6")
-            .arg("tsv")
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output();
-        let Ok(out) = output else {
-            self.say(
-                "Install tesseract for one-click secret redaction",
+        self.say("Scanning for secrets…", Some(HINT_MS));
+        let weak = Rc::downgrade(self);
+        let token = self.live.get();
+        let busy = crate::BusyGuard::new();
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || {
+                std::process::Command::new("tesseract")
+                    .arg(&path)
+                    .arg("stdout")
+                    .arg("--psm")
+                    .arg("6")
+                    .arg("tsv")
+                    .env("OMP_THREAD_LIMIT", "1")
+                    .env("OPENBLAS_NUM_THREADS", "1")
+                    .stdin(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .output()
+            })
+            .await;
+            drop(busy);
+            let Some(ed) = weak.upgrade().filter(|ed| ed.alive(token)) else {
+                return;
+            };
+            let Ok(Ok(out)) = result else {
+                ed.say(
+                    "Install tesseract for one-click secret redaction",
+                    Some(HINT_MS),
+                );
+                return;
+            };
+            if !out.status.success() {
+                ed.say("Could not scan image text for secrets", Some(HINT_MS));
+                return;
+            }
+            let tsv = String::from_utf8_lossy(&out.stdout);
+            let boxes = parse_tesseract_secret_boxes(&tsv, 6.0);
+            if boxes.is_empty() {
+                ed.say("No secrets detected", Some(HINT_MS));
+                return;
+            }
+            let style = ed.redact.get();
+            let color = SWATCHES.get(ed.color.get()).map_or(SWATCHES[0].1, |s| s.1);
+            let size = ed.size.get();
+            let count = boxes.len();
+            ed.edit(|h| {
+                h.commit(|s| {
+                    for area in boxes {
+                        s.marks.push(Mark {
+                            shape: Shape::Redact { area, style },
+                            color,
+                            size,
+                        });
+                    }
+                })
+            });
+            ed.say(
+                &format!(
+                    "Redacted {count} secret{} · Ctrl+Z to undo",
+                    if count == 1 { "" } else { "s" }
+                ),
                 Some(HINT_MS),
             );
-            return;
-        };
-        if !out.status.success() {
-            self.say("Could not scan image text for secrets", Some(HINT_MS));
-            return;
-        }
-        let tsv = String::from_utf8_lossy(&out.stdout);
-        let boxes = parse_tesseract_secret_boxes(&tsv, 6.0);
-        if boxes.is_empty() {
-            self.say("No secrets detected", Some(HINT_MS));
-            return;
-        }
-        let style = self.redact.get();
-        let color = SWATCHES
-            .get(self.color.get())
-            .map_or(SWATCHES[0].1, |s| s.1);
-        let size = self.size.get();
-        let count = boxes.len();
-        self.edit(|h| {
-            h.commit(|s| {
-                for area in boxes {
-                    s.marks.push(Mark {
-                        shape: Shape::Redact { area, style },
-                        color,
-                        size,
-                    });
-                }
-            })
         });
-        self.say(
-            &format!(
-                "Redacted {count} secret{} · Ctrl+Z to undo",
-                if count == 1 { "" } else { "s" }
-            ),
-            Some(HINT_MS),
-        );
     }
 
     fn toggle_tool_lock(&self) {
@@ -3449,9 +3462,9 @@ impl Editor {
         self.tool_locked.set(locked);
         self.say(
             if locked {
-                "Tool locked · Q returns to auto-select after drawing"
+                "Keep tool active · draw repeatedly (Q switches to auto-select)"
             } else {
-                "Auto-select on · shapes select after drawing (Q to lock tool)"
+                "Auto-select on · returns to Select after each shape (Q to keep tool)"
             },
             Some(2200),
         );
@@ -5103,17 +5116,19 @@ fn open_with_image(
     let bar = GtkBox::new(Orientation::Horizontal, 2);
     bar.add_css_class("qa-toolbar");
     let (lock_btn, lock_view) = crate::pill_button(
-        Icon::Unlock,
+        Icon::Lock,
         "Keep tool active  Q",
-        "Off: auto-selects each shape so you can resize right away · On: keep drawing",
+        "On: keep drawing the same tool · Off: switch back to Select after each shape",
     );
     lock_btn.add_css_class("qa-tool");
+    lock_btn.set_focus_on_click(false);
     bar.append(&lock_btn);
     bar.append(&crate::divider());
     let mut tools = Vec::new();
     for tool in Tool::ALL {
         let (btn, _) = crate::pill_button(tool.icon(), tool.title(), tool.hint());
         btn.add_css_class("qa-tool");
+        btn.set_focus_on_click(false);
         bar.append(&btn);
         tools.push((tool, btn));
     }
@@ -5253,7 +5268,7 @@ fn open_with_image(
             ..History::default()
         }),
         tool: Cell::new(Tool::Arrow),
-        tool_locked: Cell::new(false),
+        tool_locked: Cell::new(true),
         color: Rc::clone(&color),
         size: Cell::new(Size::default()),
         font: Cell::new(TextFont::default()),
@@ -5650,8 +5665,10 @@ fn open_with_image(
                         created = h.current().marks.len().saturating_sub(1);
                         true
                     });
-                    if !ed.tool_locked.get() && tool.auto_selects() {
-                        ed.tool.set(Tool::Select);
+                    if tool.auto_selects() {
+                        if !ed.tool_locked.get() {
+                            ed.tool.set(Tool::Select);
+                        }
                         ed.select(Some(created));
                     }
                 }

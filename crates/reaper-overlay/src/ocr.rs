@@ -42,6 +42,8 @@ pub fn read_text(path: &Path, lang: &str) -> Result<Option<String>> {
     let mut child = match Command::new("tesseract")
         .arg(path)
         .args(["stdout", "--psm", "3", "-l", lang])
+        .env("OMP_THREAD_LIMIT", "1")
+        .env("OPENBLAS_NUM_THREADS", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
