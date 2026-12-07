@@ -160,6 +160,19 @@ impl VirtualScroll {
         Ok(())
     }
 
+    /// Sends a zero-delta relative motion event so the compositor updates `wl_pointer::enter`
+    /// for the surface currently under the cursor (e.g. after `hyprctl dispatch movecursor`)
+    /// without warping across asymmetric multi-monitor extents.
+    pub fn nudge(&mut self) -> Result<()> {
+        self.ptr.motion(monotonic_ms(), 0.0, 0.0);
+        self.ptr.frame();
+        self.conn.flush().context("flush virtual pointer nudge")?;
+        self.queue
+            .roundtrip(&mut self.state)
+            .context("roundtrip virtual pointer nudge")?;
+        Ok(())
+    }
+
     /// Emits `steps` discrete vertical wheel ticks (`down = true` scrolls toward the bottom).
     pub fn scroll_vertical(&mut self, down: bool, steps: u32) -> Result<()> {
         let steps = steps.clamp(1, 24);
@@ -176,6 +189,9 @@ impl VirtualScroll {
                 std::thread::sleep(Duration::from_millis(18));
             }
         }
+        self.ptr.axis_stop(monotonic_ms(), Axis::VerticalScroll);
+        self.ptr.frame();
+        self.conn.flush().context("flush virtual scroll stop")?;
         self.queue
             .roundtrip(&mut self.state)
             .context("roundtrip virtual scroll")?;

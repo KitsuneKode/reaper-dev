@@ -2197,7 +2197,7 @@ impl ScrollRegion {
 const SCROLL_HUD_BAND: i32 = 96;
 const SCROLL_SETTLE: Duration = Duration::from_millis(120);
 const SCROLL_HUD_HIDE_SETTLE: Duration = Duration::from_millis(80);
-const SCROLL_AUTO_SETTLE: Duration = Duration::from_millis(380);
+const SCROLL_AUTO_SETTLE: Duration = Duration::from_millis(420);
 const SCROLL_MAX_FRAMES: usize = 32;
 
 fn scroll_hud_placement(region: ScrollRegion, monitor: (i32, i32, i32, i32)) -> (Edge, bool) {
@@ -2297,12 +2297,12 @@ impl ScrollDriver {
                         Ok(vs) => vs,
                         Err(e) => bail!("{e:#}"),
                     };
-                    if let Err(err) = vscroll.move_abs(cx, cy, extent) {
-                        if !moved_hypr {
-                            return Err(err);
-                        }
+                    if moved_hypr {
+                        let _ = vscroll.nudge();
+                    } else {
+                        vscroll.move_abs(cx, cy, extent)?;
                     }
-                    std::thread::sleep(Duration::from_millis(20));
+                    std::thread::sleep(Duration::from_millis(40));
                     vscroll.scroll_vertical(cmd.down, cmd.region.wheel_steps())
                 })();
                 let _ = cmd.reply.send(res);
