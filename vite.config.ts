@@ -21,6 +21,9 @@ export default defineConfig({
         manualChunks(id) {
           if (!id.includes("node_modules")) return undefined;
           if (/node_modules\/(react|react-dom|scheduler)\//.test(id)) return "react";
+          if (/node_modules\/(@base-ui|@floating-ui)\//.test(id)) return "ui-primitives";
+          if (/node_modules\/(motion|framer-motion)\//.test(id)) return "motion";
+          if (/node_modules\/lucide-react\//.test(id)) return "icons";
           return undefined;
         },
       },

@@ -9,8 +9,8 @@ import {
   shotGeometry,
   shotUnit,
 } from "./annotations";
-import { DEFAULT_COLOR } from "./screenshot/constants";
-import { keepSelection } from "./screenshot/geometry";
+import { DEFAULT_COLOR, newAnnotationId } from "./screenshot/constants";
+import { keepSelection, moveAnnotation } from "./screenshot/geometry";
 import { OcrTextPanel } from "./screenshot/OcrTextPanel";
 import { ShotCanvas, type ShotDims } from "./screenshot/ShotCanvas";
 import { ShotHeader } from "./screenshot/ShotHeader";
@@ -109,6 +109,24 @@ export function ScreenshotEditor({
     return true;
   };
 
+  const duplicateSelected = () => {
+    if (!selected) return false;
+    const copy: AnnotationItem = {
+      ...moveAnnotation(selected, 16 / Math.max(1, W), 16 / Math.max(1, H)),
+      id: newAnnotationId(),
+    };
+    history.commit([...projectRef.current.annotations, copy]);
+    setSelectedId(copy.id);
+    return true;
+  };
+
+  const nudgeSelected = (dxPx: number, dyPx: number) => {
+    if (!selected) return false;
+    const moved = moveAnnotation(selected, dxPx / Math.max(1, W), dyPx / Math.max(1, H));
+    history.commit(projectRef.current.annotations.map((a) => (a.id === moved.id ? moved : a)));
+    return true;
+  };
+
   const patchSelected = (patch: Partial<AnnotationItem>) => {
     if (!selected) return;
     const merged = { ...selected, ...patch };
@@ -120,6 +138,8 @@ export function ScreenshotEditor({
     redo,
     copyAndClose: () => void output.exportImage(true, true),
     deleteSelected,
+    duplicateSelected,
+    nudgeSelected,
     escape: () => {
       if (output.ocrOpen) output.setOcrOpen(false);
       else if (drawing.draft) drawing.setDraft(null);

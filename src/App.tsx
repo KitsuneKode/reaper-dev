@@ -1,14 +1,11 @@
 import { warmStudioChunks, whenIdle } from "./lib/chunks";
 import { ErrorBoundary } from "./components/ErrorBoundary";
-import { ShortcutsDialog } from "./components/ShortcutsDialog";
-import { Tour } from "./components/Tour";
 import { type TourName, tourSeen } from "./lib/tours";
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { Skeleton } from "./components/ui/skeleton";
 import { CommandPalette } from "./components/CommandPalette";
 import { ConnectionBanner } from "./components/ConnectionBanner";
 import { ExportJobToasts } from "./components/ExportJobs";
-import { FloatingPill } from "./components/FloatingPill";
 import { StudioView } from "./components/StudioView";
 import { Toaster } from "./components/ui/sonner";
 import { TooltipProvider } from "./components/ui/tooltip";
@@ -23,6 +20,14 @@ import { useStudioLibrary } from "./hooks/useStudioLibrary";
 import { useToast } from "./hooks/useToast";
 import { errorText } from "./lib/dom";
 import { folderRevealTarget, type LibrarySpace } from "./lib/files";
+
+const FloatingPill = lazy(() =>
+  import("./components/FloatingPill").then((mod) => ({ default: mod.FloatingPill })),
+);
+const ShortcutsDialog = lazy(() =>
+  import("./components/ShortcutsDialog").then((mod) => ({ default: mod.ShortcutsDialog })),
+);
+const Tour = lazy(() => import("./components/Tour").then((mod) => ({ default: mod.Tour })));
 
 const Agentation =
   import.meta.env.DEV && import.meta.env.VITE_AGENTATION !== "0"
@@ -86,23 +91,25 @@ export function App() {
     return (
       <TooltipProvider>
         <div className="flex size-full items-center justify-center bg-transparent p-3">
-          <FloatingPill
-            standalone
-            mode={settings.mode}
-            source={settings.source}
-            micEnabled={settings.micEnabled}
-            webcamEnabled={settings.webcamEnabled}
-            autoZoom={settings.autoZoom}
-            status={recording.status}
-            busy={capture.busy}
-            onModeChange={settings.setMode}
-            onSourceChange={settings.setSource}
-            onToggleMic={settings.toggleMic}
-            onToggleWebcam={settings.toggleWebcam}
-            onToggleAutoZoom={settings.toggleAutoZoom}
-            onPrimaryAction={capture.primaryAction}
-            onTogglePause={capture.togglePause}
-          />
+          <Suspense fallback={null}>
+            <FloatingPill
+              standalone
+              mode={settings.mode}
+              source={settings.source}
+              micEnabled={settings.micEnabled}
+              webcamEnabled={settings.webcamEnabled}
+              autoZoom={settings.autoZoom}
+              status={recording.status}
+              busy={capture.busy}
+              onModeChange={settings.setMode}
+              onSourceChange={settings.setSource}
+              onToggleMic={settings.toggleMic}
+              onToggleWebcam={settings.toggleWebcam}
+              onToggleAutoZoom={settings.toggleAutoZoom}
+              onPrimaryAction={capture.primaryAction}
+              onTogglePause={capture.togglePause}
+            />
+          </Suspense>
         </div>
       </TooltipProvider>
     );
@@ -144,8 +151,16 @@ export function App() {
           onShowShortcuts={showShortcuts}
           onShowTour={replayTour}
         />
-        <ShortcutsDialog open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
-        {tour && <Tour name={tour} onClose={closeTour} />}
+        {shortcutsOpen && (
+          <Suspense fallback={null}>
+            <ShortcutsDialog open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
+          </Suspense>
+        )}
+        {tour && (
+          <Suspense fallback={null}>
+            <Tour name={tour} onClose={closeTour} />
+          </Suspense>
+        )}
         <Toaster theme={appearance.theme} position="top-center" offset={64} />
         <ExportJobToasts openProjectId={library.activeProject?.id ?? null} />
         <ConnectionBanner />

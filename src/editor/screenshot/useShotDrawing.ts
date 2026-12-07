@@ -10,6 +10,7 @@ import type { AnnotationItem, AnnotationTool, ScreenshotProject, TextFace } from
 import { frameToSource, type RedactStyle } from "../annotations";
 import { newAnnotationId } from "./constants";
 import {
+  constrainAngle45,
   constrainSquare,
   extendPen,
   isMeaningfulDraft,
@@ -70,10 +71,14 @@ function growDraft(
   u: number,
 ): AnnotationItem {
   if (draft.kind === "pen") return extendPen(draft, p.x, p.y, W, H, u);
-  const end =
-    square && (draft.kind === "rect" || draft.kind === "ellipse")
-      ? constrainSquare(draft.x1, draft.y1, p.x, p.y, W, H)
-      : p;
+  let end = p;
+  if (square) {
+    if (draft.kind === "rect" || draft.kind === "ellipse") {
+      end = constrainSquare(draft.x1, draft.y1, p.x, p.y, W, H);
+    } else if (draft.kind === "arrow") {
+      end = constrainAngle45(draft.x1, draft.y1, p.x, p.y, W, H);
+    }
+  }
   return { ...draft, x2: end.x, y2: end.y };
 }
 

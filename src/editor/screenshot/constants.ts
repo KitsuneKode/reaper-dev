@@ -55,6 +55,9 @@ export const REDACT_OPTIONS: { value: RedactStyle; label: string }[] = [
 
 export const SHOT_SHORTCUTS: [string, string[]][] = [
   ["Tools", TOOLS.map((t) => t.key)],
+  ["Snap 45° / square", ["Shift"]],
+  ["Nudge mark", ["←", "→", "↑", "↓"]],
+  ["Duplicate mark", ["Ctrl", "D"]],
   ["Delete mark", ["⌫"]],
   ["Undo", ["Ctrl", "Z"]],
   ["Copy & close", ["Enter"]],

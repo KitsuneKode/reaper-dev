@@ -1,7 +1,9 @@
 import {
   type KeyboardEvent as ReactKeyboardEvent,
+  lazy,
   type MouseEvent as ReactMouseEvent,
   type RefObject,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -25,7 +27,6 @@ import {
 import { copyShotImage, copyShotText, isShotBusy } from "../lib/shotTasks";
 import type { ReaperProject } from "../lib/types";
 import { type LibraryCommands, libraryMenu } from "./dashboard/libraryMenu";
-import { RenameDialog } from "./RenameDialog";
 import { readRawPref, writeRawPref } from "../lib/prefs";
 import { isSearchShortcut } from "../lib/shortcuts";
 import { matchesQuery } from "../lib/shotActions";
@@ -34,8 +35,15 @@ import { LibraryContent } from "./dashboard/LibraryContent";
 import { LibraryHeader } from "./dashboard/LibraryHeader";
 import { LibrarySidebar } from "./dashboard/LibrarySidebar";
 import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar";
-import { SettingsWorkspace } from "./settings/SettingsWorkspace";
+import { Skeleton } from "@/components/ui/skeleton";
 import type { DashboardProps, Space } from "./dashboard/types";
+
+const RenameDialog = lazy(() =>
+  import("./RenameDialog").then((mod) => ({ default: mod.RenameDialog })),
+);
+const SettingsWorkspace = lazy(() =>
+  import("./settings/SettingsWorkspace").then((mod) => ({ default: mod.SettingsWorkspace })),
+);
 
 export type { DashboardProps } from "./dashboard/types";
 
@@ -245,12 +253,14 @@ export function Dashboard(props: DashboardProps) {
       />
       <SidebarInset className="lib-inset">
         {settingsOpen ? (
-          <SettingsWorkspace
-            {...props}
-            space={space}
-            onSpaceChange={setSpaceState}
-            onClose={() => setSettingsOpen(false)}
-          />
+          <Suspense fallback={<Skeleton className="flex-1" aria-busy="true" />}>
+            <SettingsWorkspace
+              {...props}
+              space={space}
+              onSpaceChange={setSpaceState}
+              onClose={() => setSettingsOpen(false)}
+            />
+          </Suspense>
         ) : (
           <>
             <LibraryHeader
@@ -278,12 +288,16 @@ export function Dashboard(props: DashboardProps) {
           </>
         )}
       </SidebarInset>
-      <RenameDialog
-        target={renameTarget && { id: renameTarget.id, title: renameTarget.title || "Untitled" }}
-        onRename={props.onRenameProject}
-        onClose={() => setRenaming(null)}
-        returnFocus={() => (renaming ? focusCard(renaming) : null)}
-      />
+      {renameTarget && (
+        <Suspense fallback={null}>
+          <RenameDialog
+            target={{ id: renameTarget.id, title: renameTarget.title || "Untitled" }}
+            onRename={props.onRenameProject}
+            onClose={() => setRenaming(null)}
+            returnFocus={() => (renaming ? focusCard(renaming) : null)}
+          />
+        </Suspense>
+      )}
     </SidebarProvider>
   );
 }

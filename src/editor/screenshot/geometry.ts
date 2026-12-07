@@ -42,6 +42,24 @@ export function moveAnnotation(a: AnnotationItem, dx: number, dy: number): Annot
     : moved;
 }
 
+export function constrainAngle45(
+  x1: number,
+  y1: number,
+  x: number,
+  y: number,
+  W: number,
+  H: number,
+): { x: number; y: number } {
+  const dx = (x - x1) * W;
+  const dy = (y - y1) * H;
+  const dist = Math.hypot(dx, dy);
+  if (dist < 1e-6) return { x, y };
+  const angle = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
+  const nx = x1 + (Math.cos(angle) * dist) / W;
+  const ny = y1 + (Math.sin(angle) * dist) / H;
+  return { x: Math.max(0, Math.min(1, nx)), y: Math.max(0, Math.min(1, ny)) };
+}
+
 export function constrainSquare(
   x1: number,
   y1: number,

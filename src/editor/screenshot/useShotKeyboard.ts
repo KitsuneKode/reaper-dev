@@ -9,6 +9,8 @@ export interface ShotKeyActions {
   redo: () => void;
   copyAndClose: () => void;
   deleteSelected: () => boolean;
+  duplicateSelected: () => boolean;
+  nudgeSelected: (dxPx: number, dyPx: number) => boolean;
   escape: () => void;
   selectTool: (tool: AnnotationTool) => void;
 }
@@ -23,12 +25,21 @@ function handleModifierKey(e: KeyboardEvent, a: ShotKeyActions): boolean {
   } else if (key === "y") {
     e.preventDefault();
     a.redo();
+  } else if (key === "d") {
+    if (a.duplicateSelected()) e.preventDefault();
   }
   return true;
 }
 
 /** Where the screenshot editor's selected mark lives; Delete acts only from here. */
 const SHOT_EDIT_SCOPES = ["stage"] as const;
+
+const ARROW_STEPS: Record<string, readonly [number, number]> = {
+  ArrowLeft: [-1, 0],
+  ArrowRight: [1, 0],
+  ArrowUp: [0, -1],
+  ArrowDown: [0, 1],
+};
 
 function handlePlainKey(e: KeyboardEvent, a: ShotKeyActions) {
   if (e.key === "Enter") {
@@ -39,6 +50,12 @@ function handlePlainKey(e: KeyboardEvent, a: ShotKeyActions) {
   }
   if (e.key === "Delete" || e.key === "Backspace") {
     if (scopeMayEdit(e.target, SHOT_EDIT_SCOPES) && a.deleteSelected()) e.preventDefault();
+    return;
+  }
+  const arrow = ARROW_STEPS[e.key];
+  if (arrow) {
+    const step = e.shiftKey ? 10 : 2;
+    if (a.nudgeSelected(arrow[0] * step, arrow[1] * step)) e.preventDefault();
     return;
   }
   if (e.key === "Escape") {
