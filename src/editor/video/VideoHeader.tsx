@@ -17,6 +17,7 @@ interface VideoHeaderProps {
   canReveal: boolean;
   exportPreset: ExportPreset;
   format: FormatPreset | null;
+  onFormat: (format: FormatPreset) => void;
   onExportPresetChange: (preset: ExportPreset) => void;
   inspectorOpen: boolean;
   onToggleInspector: () => void;
@@ -30,6 +31,7 @@ export function VideoHeader({
   canReveal,
   exportPreset,
   format,
+  onFormat,
   onExportPresetChange,
   inspectorOpen,
   onToggleInspector,
@@ -111,6 +113,8 @@ export function VideoHeader({
             project={project}
             preset={exportPreset}
             format={format}
+            canReveal={canReveal}
+            onFormat={onFormat}
             onWatermarkChange={(watermark) => history.updateProject({ watermark })}
             onPresetChange={onExportPresetChange}
             onNote={onNote}

@@ -21,6 +21,7 @@ export interface InspectorContext {
   camera: LiveCamera;
   tasks: VideoTasks;
   filmstrip: FilmSprite | null;
+  peaks: number[] | null;
   format: FormatPreset | null;
   onFormat: (format: FormatPreset) => void;
   safeArea: boolean;

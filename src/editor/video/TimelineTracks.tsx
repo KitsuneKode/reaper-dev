@@ -603,6 +603,7 @@ export const AudioTrackRow = memo(function AudioTrackRow({
   cuts,
   quietSpans,
   onCutQuiet,
+  onZoomToRange,
 }: {
   label: string;
   geo: TrackGeometry;
@@ -611,7 +612,14 @@ export const AudioTrackRow = memo(function AudioTrackRow({
   cuts: [number, number][];
   quietSpans: [number, number][];
   onCutQuiet: (startMs: number, endMs: number) => void;
+  onZoomToRange?: (startMs: number, endMs: number) => void;
 }) {
+  const quietGroups = useMemo(() => {
+    const pxPerMs = geo.trackWidth / Math.max(1, geo.totalDur);
+    const items = quietSpans.map(([start_ms, end_ms]) => ({ start_ms, end_ms }));
+    return groupDenseRanges(items, pxPerMs, 24, 96);
+  }, [geo.totalDur, geo.trackWidth, quietSpans]);
+
   return (
     <div
       className="ve-track ve-track-audio"
@@ -641,32 +649,65 @@ export const AudioTrackRow = memo(function AudioTrackRow({
           </svg>
         )}
       </div>
-      {quietSpans.map(([q0, q1]) => (
-        <span
-          key={`q-${q0}-${q1}`}
-          className="ve-quiet-span"
-          data-menu-kind="quiet"
-          data-menu-id={`${q0}-${q1}`}
-          style={{
-            left: pctOf(q0, geo.totalDur),
-            width: `max(6px, ${pctOf(q1 - q0, geo.totalDur)})`,
-          }}
-        >
-          <Hint label={`Quiet pause (${((q1 - q0) / 1000).toFixed(1)}s) · click to cut`}>
+      {quietGroups.map((g) => {
+        const only = g.items[0];
+        if (g.items.length === 1 && only) {
+          const q0 = only.start_ms;
+          const q1 = only.end_ms;
+          return (
+            <span
+              key={`q-${q0}-${q1}`}
+              className="ve-quiet-span"
+              data-menu-kind="quiet"
+              data-menu-id={`${q0}-${q1}`}
+              style={{
+                left: pctOf(q0, geo.totalDur),
+                width: `max(6px, ${pctOf(q1 - q0, geo.totalDur)})`,
+              }}
+            >
+              <Hint label={`Quiet pause (${((q1 - q0) / 1000).toFixed(1)}s) · click to cut`}>
+                <button
+                  type="button"
+                  className="ve-quiet-cut"
+                  aria-label={`Cut quiet pause ${formatTimecode(q0)} to ${formatTimecode(q1)}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onCutQuiet(q0, q1);
+                  }}
+                >
+                  <Scissors strokeWidth={1.75} aria-hidden="true" />
+                </button>
+              </Hint>
+            </span>
+          );
+        }
+        const totalQuietS =
+          g.items.reduce((acc, it) => acc + Math.max(0, it.end_ms - it.start_ms), 0) / 1000;
+        return (
+          <Hint
+            key={`qg-${g.startMs}-${g.endMs}`}
+            label={`${g.items.length} quiet pauses (${totalQuietS.toFixed(1)}s total) · click to zoom in`}
+          >
             <button
               type="button"
-              className="ve-quiet-cut"
-              aria-label={`Cut quiet pause ${formatTimecode(q0)} to ${formatTimecode(q1)}`}
+              className="ve-quiet-group tnum"
+              aria-label={`${g.items.length} quiet pauses from ${formatTimecode(g.startMs)} to ${formatTimecode(g.endMs)}. Click to zoom in.`}
+              style={{
+                left: pctOf(g.startMs, geo.totalDur),
+                width: `max(30px, ${pctOf(g.endMs - g.startMs, geo.totalDur)})`,
+              }}
+              onPointerDown={(e) => e.stopPropagation()}
               onClick={(e) => {
                 e.stopPropagation();
-                onCutQuiet(q0, q1);
+                onZoomToRange?.(g.startMs, g.endMs);
               }}
             >
               <Scissors strokeWidth={1.75} aria-hidden="true" />
+              <span>×{g.items.length}</span>
             </button>
           </Hint>
-        </span>
-      ))}
+        );
+      })}
       {cuts.map(([c0, c1]) => (
         <span
           key={`a-${c0}-${c1}`}

@@ -11,6 +11,7 @@ import {
 } from "./annotations";
 import { DEFAULT_COLOR } from "./screenshot/constants";
 import { keepSelection } from "./screenshot/geometry";
+import { OcrTextPanel } from "./screenshot/OcrTextPanel";
 import { ShotCanvas, type ShotDims } from "./screenshot/ShotCanvas";
 import { ShotHeader } from "./screenshot/ShotHeader";
 import { ShotInspector } from "./screenshot/ShotInspector";
@@ -120,7 +121,8 @@ export function ScreenshotEditor({
     copyAndClose: () => void output.exportImage(true, true),
     deleteSelected,
     escape: () => {
-      if (drawing.draft) drawing.setDraft(null);
+      if (output.ocrOpen) output.setOcrOpen(false);
+      else if (drawing.draft) drawing.setDraft(null);
       else if (selected) setSelectedId(null);
       else setTool("select");
     },
@@ -149,20 +151,31 @@ export function ScreenshotEditor({
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col gap-2.5 lg:flex-row">
-        <ShotCanvas
-          project={project}
-          source={source}
-          imageState={imageState}
-          onRetryImage={shot.retry}
-          cells={cells}
-          dims={dims}
-          tool={tool}
-          color={color}
-          textFace={textFace}
-          textPill={textPill}
-          selected={selected}
-          drawing={drawing}
-        />
+        <div className="relative flex min-h-0 min-w-0 flex-1">
+          <ShotCanvas
+            project={project}
+            source={source}
+            imageState={imageState}
+            onRetryImage={shot.retry}
+            cells={cells}
+            dims={dims}
+            tool={tool}
+            color={color}
+            textFace={textFace}
+            textPill={textPill}
+            selected={selected}
+            drawing={drawing}
+          />
+          {output.ocrOpen && project.ocr_text && (
+            <OcrTextPanel
+              text={project.ocr_text}
+              busy={output.busy === "ocr"}
+              onRescan={() => void output.recognizeText(true)}
+              onClose={() => output.setOcrOpen(false)}
+              onCopied={(text) => output.flash({ text })}
+            />
+          )}
+        </div>
         <ShotInspector
           project={project}
           selected={selected}

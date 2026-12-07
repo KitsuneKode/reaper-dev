@@ -344,6 +344,7 @@ export const VideoTimeline = memo(function VideoTimeline({
                 cuts={trim.cuts}
                 quietSpans={quietSpans}
                 onCutQuiet={edits.cutSpan}
+                onZoomToRange={fitTimelineTo}
               />
               {showVoiceTrack && (
                 <VoiceOverTrackRow

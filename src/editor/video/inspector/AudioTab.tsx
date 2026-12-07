@@ -1,5 +1,5 @@
 import { Captions, Download, FolderOpen, Music, Plus, Trash2, Wand2, X } from "lucide-react";
-import { type FormEvent, useCallback, useId, useRef, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { SegmentedControl, SliderField, SwitchRow } from "../../../components/fields";
@@ -70,28 +70,232 @@ function CleanupGroup({ view, edits }: InspectorContext) {
   );
 }
 
-function LevelsGroup({ view, edits }: InspectorContext) {
-  const mix = view.audioMix;
+const METER_SEGS = 16;
+
+function peakLevelAt(peaks: number[] | null, ms: number, totalDur: number): number {
+  if (!peaks || peaks.length === 0 || totalDur <= 0) return 0;
+  const frac = Math.max(0, Math.min(0.9999, ms / totalDur));
+  const idx = Math.floor(frac * peaks.length);
+  const windowMax = Math.max(peaks[Math.max(0, idx - 1)] ?? 0, peaks[idx] ?? 0, peaks[Math.min(peaks.length - 1, idx + 1)] ?? 0);
+  return Math.max(0, Math.min(1, windowMax));
+}
+
+function AudioLevelMeter({
+  peaks,
+  totalDur,
+  player,
+  gainScale,
+}: {
+  peaks: number[] | null;
+  totalDur: number;
+  player: InspectorContext["player"];
+  gainScale: number;
+}) {
+  const [level, setLevel] = useState(() =>
+    player.muted ? 0 : Math.min(1, peakLevelAt(peaks, player.playheadRef.current, totalDur) * gainScale),
+  );
+
+  useEffect(() => {
+    const sample = () => {
+      if (player.muted || gainScale <= 0) return 0;
+      return Math.min(1, peakLevelAt(peaks, player.playheadRef.current, totalDur) * gainScale);
+    };
+    setLevel(sample());
+    if (!player.playing) return;
+    let raf = 0;
+    const tick = () => {
+      setLevel(sample());
+      raf = window.requestAnimationFrame(tick);
+    };
+    raf = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(raf);
+  }, [gainScale, peaks, player.muted, player.playing, player.playheadRef, totalDur]);
+
+  const lit = Math.round(level * METER_SEGS);
+  const dbText =
+    player.muted || gainScale <= 0
+      ? "Muted"
+      : level <= 0.005
+        ? "−∞ dB"
+        : `${Math.max(-48, Math.round(20 * Math.log10(level)))} dB`;
+
   return (
-    <InspectorGroup title="Levels">
-      <SliderField
-        label="Mic level"
-        min={0}
-        max={2}
-        step={0.05}
-        value={mix.mic_gain}
-        onChange={(v) => edits.updateAudioMix({ mic_gain: v })}
-        format={percent}
+    <div className="audio-meter-box" aria-label={`Live audio level ${dbText}`}>
+      <div className="audio-meter-head">
+        <span>Output level</span>
+        <span className="mono tnum">{dbText}</span>
+      </div>
+      <div className="audio-meter-bars" aria-hidden="true">
+        {Array.from({ length: METER_SEGS }, (_, i) => {
+          const on = i < lit;
+          const cls = !on
+            ? "audio-meter-seg"
+            : i >= 14
+              ? "audio-meter-seg is-peak"
+              : i >= 11
+                ? "audio-meter-seg is-warn"
+                : "audio-meter-seg is-on";
+          return <span key={i} className={cls} />;
+        })}
+      </div>
+    </div>
+  );
+}
+
+function LevelsGroup({ view, edits, peaks, player }: InspectorContext) {
+  const mix = view.audioMix;
+  const prevRef = useRef({ mic: 1, sys: 1 });
+  const micMuted = mix.mic_gain <= 0.001;
+  const sysMuted = mix.system_gain <= 0.001;
+  const micSolo = !micMuted && sysMuted;
+  const sysSolo = !sysMuted && micMuted;
+
+  const toggleMute = (which: "mic" | "sys") => {
+    if (which === "mic") {
+      if (micMuted) {
+        edits.updateAudioMix({ mic_gain: prevRef.current.mic || 1 });
+      } else {
+        prevRef.current.mic = mix.mic_gain;
+        edits.updateAudioMix({ mic_gain: 0 });
+      }
+    } else if (sysMuted) {
+      edits.updateAudioMix({ system_gain: prevRef.current.sys || 1 });
+    } else {
+      prevRef.current.sys = mix.system_gain;
+      edits.updateAudioMix({ system_gain: 0 });
+    }
+  };
+
+  const toggleSolo = (which: "mic" | "sys") => {
+    if (which === "mic") {
+      if (micSolo) {
+        edits.updateAudioMix({
+          mic_gain: prevRef.current.mic || mix.mic_gain || 1,
+          system_gain: prevRef.current.sys || 1,
+        });
+      } else {
+        if (!micMuted) prevRef.current.mic = mix.mic_gain;
+        if (!sysMuted) prevRef.current.sys = mix.system_gain;
+        edits.updateAudioMix({ mic_gain: prevRef.current.mic || 1, system_gain: 0 });
+      }
+    } else if (sysSolo) {
+      edits.updateAudioMix({
+        mic_gain: prevRef.current.mic || 1,
+        system_gain: prevRef.current.sys || mix.system_gain || 1,
+      });
+    } else {
+      if (!micMuted) prevRef.current.mic = mix.mic_gain;
+      if (!sysMuted) prevRef.current.sys = mix.system_gain;
+      edits.updateAudioMix({ mic_gain: 0, system_gain: prevRef.current.sys || 1 });
+    }
+  };
+
+  const gainScale = Math.max(mix.mic_gain, mix.system_gain);
+  const needsReset = Math.abs(mix.mic_gain - 1) > 0.01 || Math.abs(mix.system_gain - 1) > 0.01;
+
+  return (
+    <InspectorGroup
+      title="Levels"
+      aside={
+        needsReset ? (
+          <button
+            type="button"
+            className="text-2xs text-ink-3 hover:text-ink-1"
+            onClick={() => edits.updateAudioMix({ mic_gain: 1, system_gain: 1 })}
+          >
+            Reset
+          </button>
+        ) : undefined
+      }
+    >
+      <AudioLevelMeter
+        peaks={peaks}
+        totalDur={view.totalDur}
+        player={player}
+        gainScale={gainScale}
       />
-      <SliderField
-        label="System level"
-        min={0}
-        max={2}
-        step={0.05}
-        value={mix.system_gain}
-        onChange={(v) => edits.updateAudioMix({ system_gain: v })}
-        format={percent}
-      />
+      <div className="audio-track-row">
+        <div className="audio-track-bar">
+          <span className="sfield-label">Mic</span>
+          <div className="audio-sm-group">
+            <Hint label={micSolo ? "Unsolo mic" : "Solo mic track"} side="top">
+              <button
+                type="button"
+                className="audio-sm-btn is-solo"
+                aria-pressed={micSolo}
+                aria-label="Solo mic"
+                onClick={() => toggleSolo("mic")}
+              >
+                S
+              </button>
+            </Hint>
+            <Hint label={micMuted ? "Unmute mic" : "Mute mic track"} side="top">
+              <button
+                type="button"
+                className="audio-sm-btn is-mute"
+                aria-pressed={micMuted}
+                aria-label="Mute mic"
+                onClick={() => toggleMute("mic")}
+              >
+                M
+              </button>
+            </Hint>
+          </div>
+        </div>
+        <SliderField
+          label="Mic level"
+          min={0}
+          max={2}
+          step={0.05}
+          value={mix.mic_gain}
+          onChange={(v) => {
+            if (v > 0.001) prevRef.current.mic = v;
+            edits.updateAudioMix({ mic_gain: v });
+          }}
+          format={percent}
+        />
+      </div>
+      <div className="audio-track-row">
+        <div className="audio-track-bar">
+          <span className="sfield-label">System</span>
+          <div className="audio-sm-group">
+            <Hint label={sysSolo ? "Unsolo system audio" : "Solo system audio"} side="top">
+              <button
+                type="button"
+                className="audio-sm-btn is-solo"
+                aria-pressed={sysSolo}
+                aria-label="Solo system audio"
+                onClick={() => toggleSolo("sys")}
+              >
+                S
+              </button>
+            </Hint>
+            <Hint label={sysMuted ? "Unmute system audio" : "Mute system audio"} side="top">
+              <button
+                type="button"
+                className="audio-sm-btn is-mute"
+                aria-pressed={sysMuted}
+                aria-label="Mute system audio"
+                onClick={() => toggleMute("sys")}
+              >
+                M
+              </button>
+            </Hint>
+          </div>
+        </div>
+        <SliderField
+          label="System level"
+          min={0}
+          max={2}
+          step={0.05}
+          value={mix.system_gain}
+          onChange={(v) => {
+            if (v > 0.001) prevRef.current.sys = v;
+            edits.updateAudioMix({ system_gain: v });
+          }}
+          format={percent}
+        />
+      </div>
     </InspectorGroup>
   );
 }

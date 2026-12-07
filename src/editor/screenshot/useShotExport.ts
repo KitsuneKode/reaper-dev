@@ -30,6 +30,7 @@ export function useShotExport({
   notify,
 }: ExportDeps) {
   const [busy, setBusy] = useState<ShotTask | null>(null);
+  const [ocrOpen, setOcrOpen] = useState(false);
   const busyRef = useRef(false);
   const flash = notify;
 
@@ -69,36 +70,51 @@ export function useShotExport({
     [flash, source, imageState, onBack, onChange, projectRef],
   );
 
-  const recognizeText = useCallback(async () => {
-    if (busyRef.current) return;
-    const p = projectRef.current;
-    if (!p.image_path) {
-      flash({
-        text: "Copy text works on screenshots you’ve taken. Take one to try it.",
-        error: true,
-      });
-      return;
-    }
-    busyRef.current = true;
-    setBusy("ocr");
-    try {
-      const res = await ocrScreenshot(p, source);
-      if (!res.text) {
-        flash({ text: "No text detected" });
+  const recognizeText = useCallback(
+    async (force = false) => {
+      if (busyRef.current) return;
+      const p = projectRef.current;
+      if (!force && p.ocr_text) {
+        setOcrOpen((v) => !v);
         return;
       }
-      const cur = projectRef.current;
-      if (res.text !== cur.ocr_text) onChange({ ...cur, ocr_text: res.text });
-      flash({ text: `Copied ${res.text.length.toLocaleString()} characters of text` });
-    } catch (err) {
-      flash({ text: errorText(err, "Couldn’t copy the text. Try again."), error: true });
-    } finally {
-      busyRef.current = false;
-      setBusy(null);
-    }
-  }, [flash, source, onChange, projectRef]);
+      if (!p.image_path) {
+        flash({
+          text: "Text extraction works on screenshots you’ve taken. Take one to try it.",
+          error: true,
+        });
+        return;
+      }
+      busyRef.current = true;
+      setBusy("ocr");
+      try {
+        const res = await ocrScreenshot(p, source, false);
+        if (!res.text) {
+          flash({ text: "No text detected" });
+          return;
+        }
+        const cur = projectRef.current;
+        if (res.text !== cur.ocr_text) onChange({ ...cur, ocr_text: res.text });
+        setOcrOpen(true);
+      } catch (err) {
+        flash({ text: errorText(err, "Couldn’t read text from the screenshot. Try again."), error: true });
+      } finally {
+        busyRef.current = false;
+        setBusy(null);
+      }
+    },
+    [flash, source, onChange, projectRef],
+  );
 
-  return { busy, flash, exportImage, recognizeText, imageReady: imageState === "ready" };
+  return {
+    busy,
+    flash,
+    exportImage,
+    recognizeText,
+    ocrOpen,
+    setOcrOpen,
+    imageReady: imageState === "ready",
+  };
 }
 
 export type ShotExport = ReturnType<typeof useShotExport>;

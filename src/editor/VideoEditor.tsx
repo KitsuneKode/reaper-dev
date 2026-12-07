@@ -164,6 +164,7 @@ export function VideoEditor({
       camera,
       tasks,
       filmstrip,
+      peaks,
       format,
       onFormat,
       safeArea,
@@ -180,6 +181,7 @@ export function VideoEditor({
       camera,
       tasks,
       filmstrip,
+      peaks,
       format,
       onFormat,
       safeArea,
@@ -237,6 +239,7 @@ export function VideoEditor({
         canReveal={canReveal}
         exportPreset={exportPreset}
         format={format}
+        onFormat={onFormat}
         onExportPresetChange={setExportPreset}
         inspectorOpen={layout.open}
         onToggleInspector={() => layout.setOpen((o) => !o)}

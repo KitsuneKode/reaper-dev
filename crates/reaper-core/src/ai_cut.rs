@@ -748,8 +748,231 @@ fn transcribe_wav_slice(
     ))
 }
 
+const FRAME_MS: u64 = 20;
+const CHUNK_MIN_MS: u64 = 3_000;
+const CHUNK_TARGET_MS: u64 = 6_000;
+const CHUNK_MAX_MS: u64 = 14_000;
+const CHUNK_OVERLAP_MS: u64 = 1_500;
+const VALLEY_MIN_FRAMES: usize = 8; // 160 ms
+const VALLEY_DROP_DB: f64 = 10.0;
+const QUIET_FLOOR_MIN_DB: f64 = -70.0;
+
+/// Computes DC-offset-removed RMS energy in dBFS per 20 ms frame (adapted from Hex's
+/// `pause_segmenter.rs` so built-in mics with DC bias don't pin energy to the floor).
+pub fn frame_levels_db(pcm: &[i16], sample_rate: u32) -> Vec<f64> {
+    let spf = ((sample_rate as u64 * FRAME_MS) / 1000).max(1) as usize;
+    if pcm.len() < spf {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(pcm.len() / spf);
+    for frame in pcm.chunks_exact(spf) {
+        let mean = frame.iter().map(|&s| s as f64).sum::<f64>() / spf as f64;
+        let power = frame
+            .iter()
+            .map(|&s| {
+                let d = (s as f64 - mean) / 32768.0;
+                d * d
+            })
+            .sum::<f64>()
+            / spf as f64;
+        let db = if power > 1e-12 {
+            10.0 * power.log10()
+        } else {
+            -120.0
+        };
+        out.push(db);
+    }
+    out
+}
+
+/// Plans speech chunks for a voiced span using Hex's 3 s min / 6 s target / 14 s soft-valley
+/// ceiling: prefers splitting at the quietest >=160 ms breath dip (>=10 dB below active speech),
+/// falling back to a 1.5 s overlapped cut only when continuous speech exceeds 14 s.
+pub fn plan_breath_chunks(
+    span_start_ms: u64,
+    span_end_ms: u64,
+    pcm: &[i16],
+    sample_rate: u32,
+) -> Vec<(u64, u64)> {
+    let dur = span_end_ms.saturating_sub(span_start_ms);
+    if dur <= CHUNK_TARGET_MS || pcm.is_empty() {
+        return vec![(span_start_ms, span_end_ms)];
+    }
+    let levels = frame_levels_db(pcm, sample_rate);
+    if levels.len() < VALLEY_MIN_FRAMES * 2 {
+        return vec![(span_start_ms, span_end_ms)];
+    }
+    // Estimate active speech level from the 75th percentile frame.
+    let mut sorted = levels.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let active_db = sorted[(sorted.len() * 3) / 4].max(QUIET_FLOOR_MIN_DB + 12.0);
+    let valley_thresh = (active_db - VALLEY_DROP_DB).max(QUIET_FLOOR_MIN_DB);
+
+    let mut chunks = Vec::new();
+    let mut cursor_ms = span_start_ms;
+    while span_end_ms.saturating_sub(cursor_ms) > CHUNK_TARGET_MS {
+        let rel_min = cursor_ms.saturating_sub(span_start_ms) + CHUNK_MIN_MS;
+        let rel_target = cursor_ms.saturating_sub(span_start_ms) + CHUNK_TARGET_MS;
+        let rel_max = (cursor_ms.saturating_sub(span_start_ms) + CHUNK_MAX_MS).min(dur);
+        let f_min = (rel_min / FRAME_MS) as usize;
+        let f_max = ((rel_max / FRAME_MS) as usize).min(levels.len());
+        let f_target = (rel_target / FRAME_MS) as usize;
+
+        // Find best contiguous >=160 ms breath valley inside [f_min, f_max).
+        let mut best: Option<(usize, f64)> = None;
+        let mut i = f_min;
+        while i < f_max {
+            if levels[i] <= valley_thresh {
+                let run_start = i;
+                let mut sum_db = 0.0;
+                while i < f_max && levels[i] <= valley_thresh {
+                    sum_db += levels[i];
+                    i += 1;
+                }
+                let run_len = i - run_start;
+                if run_len >= VALLEY_MIN_FRAMES {
+                    let mid = run_start + run_len / 2;
+                    let mean_db = sum_db / run_len as f64;
+                    let dist_pen = (mid.abs_diff(f_target) as f64) * 0.04;
+                    let score = mean_db + dist_pen;
+                    if best.is_none_or(|(_, bs)| score < bs) {
+                        best = Some((mid, score));
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+
+        if let Some((mid_frame, _)) = best {
+            let cut_ms = (span_start_ms + (mid_frame as u64) * FRAME_MS).min(span_end_ms);
+            if cut_ms > cursor_ms + 200 {
+                chunks.push((cursor_ms, cut_ms));
+                cursor_ms = cut_ms;
+                continue;
+            }
+        }
+        // No breath valley before 14 s ceiling: hard-cut with overlap for seam stitching.
+        let cut_ms = (cursor_ms + CHUNK_MAX_MS).min(span_end_ms);
+        chunks.push((cursor_ms, cut_ms));
+        if cut_ms >= span_end_ms {
+            break;
+        }
+        cursor_ms = cut_ms.saturating_sub(CHUNK_OVERLAP_MS);
+    }
+    if span_end_ms > cursor_ms + 180 {
+        chunks.push((cursor_ms, span_end_ms));
+    }
+    chunks
+}
+
+fn norm_word(w: &str) -> String {
+    w.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// Stitches timed words from an overlapped next chunk onto `acc`, anchoring on matching
+/// normalized words inside the overlap window and stripping repeated boundary prefixes
+/// (adapted from Hex's `meeting/transcript/seam.rs`).
+pub fn stitch_overlapped_words(acc: &mut Vec<CaptionWord>, mut next: Vec<CaptionWord>) {
+    if next.is_empty() {
+        return;
+    }
+    if acc.is_empty() {
+        acc.extend(next);
+        return;
+    }
+    let last_end = acc.last().map_or(0, |w| w.end_ms);
+    let next_start = next.first().map_or(u64::MAX, |w| w.start_ms);
+    if next_start <= last_end + 350 {
+        let tail_len = acc.len().min(8);
+        let head_len = next.len().min(8);
+        let tail_norm: Vec<String> = acc[acc.len() - tail_len..]
+            .iter()
+            .map(|w| norm_word(&w.word))
+            .collect();
+        let head_norm: Vec<String> = next[..head_len]
+            .iter()
+            .map(|w| norm_word(&w.word))
+            .collect();
+        // Longest suffix of `acc` matching a prefix of `next`.
+        let max_k = tail_len.min(head_len);
+        let mut drop_n = 0usize;
+        for k in (1..=max_k).rev() {
+            if tail_norm[tail_len - k..] == head_norm[..k]
+                && tail_norm[tail_len - k..].iter().any(|s| !s.is_empty())
+            {
+                drop_n = k;
+                break;
+            }
+        }
+        if drop_n > 0 {
+            next.drain(..drop_n);
+        } else {
+            // Timestamp midpoint fallback when overlap has minor spelling drift.
+            let seam_ms = (next_start + last_end) / 2;
+            acc.retain(|w| w.start_ms < seam_ms);
+            next.retain(|w| w.start_ms >= seam_ms);
+        }
+    }
+    acc.extend(next);
+}
+
+/// Detects Whisper phantom subtitle-credit hallucinations on quiet/edge clips.
+pub fn is_hallucination_phrase(text: &str) -> bool {
+    let norm = text
+        .trim()
+        .to_ascii_lowercase()
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_string();
+    if norm.is_empty() {
+        return true;
+    }
+    matches!(
+        norm.as_str(),
+        "thanks for watching"
+            | "thank you for watching"
+            | "thanks for listening"
+            | "thank you for listening"
+            | "please subscribe"
+            | "subscribe"
+            | "blank audio"
+            | "music"
+            | "applause"
+            | "you"
+    ) || norm.starts_with("subtitles by ")
+        || norm.starts_with("transcribed by ")
+        || norm.starts_with("captioned by ")
+}
+
+fn read_wav_pcm_s16le(path: &Path) -> Option<Vec<i16>> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < 44 {
+        return None;
+    }
+    // Locate "data" subchunk cleanly instead of assuming fixed 44-byte header.
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
+        pos += 8;
+        if id == b"data" {
+            let end = (pos + size).min(bytes.len());
+            let mut out = Vec::with_capacity((end - pos) / 2);
+            for &pair in bytes[pos..end].as_chunks::<2>().0 {
+                out.push(i16::from_le_bytes(pair));
+            }
+            return Some(out);
+        }
+        pos = pos.saturating_add(size + (size % 2));
+    }
+    None
+}
+
 pub fn transcript_text(stdout: &str) -> String {
-    stdout
+    let joined = stdout
         .lines()
         .map(|line| {
             let mut rest = line.trim();
@@ -760,7 +983,12 @@ pub fn transcript_text(stdout: &str) -> String {
         })
         .filter(|l| !l.is_empty() && !l.to_ascii_lowercase().starts_with("detected language:"))
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    if is_hallucination_phrase(&joined) {
+        String::new()
+    } else {
+        joined
+    }
 }
 
 /// Runs local speech-to-text (`voxtype` / `whisper-cli`) across voiced spans to produce
@@ -811,10 +1039,11 @@ pub fn transcribe_video_project(project: &VideoProject) -> Result<Vec<CaptionCue
     let _cleanup = TmpCleanup(tmp_dir.clone());
     let audio_map = preferred_speech_audio_map(project);
 
-    let mut cues = Vec::new();
+    let mut all_words: Vec<CaptionWord> = Vec::new();
     let mut last_err = None;
+    let mut slice_counter = 0usize;
     for (idx, (start_ms, end_ms)) in spans.into_iter().enumerate() {
-        let wav = tmp_dir.join(format!("seg-{idx}.wav"));
+        let span_wav = tmp_dir.join(format!("span-{idx}.wav"));
         let dur_s = (end_ms - start_ms) as f64 / 1000.0;
         let status = crate::capture::pdeathsig_command("ffmpeg")
             .args([
@@ -837,28 +1066,77 @@ pub fn transcribe_video_project(project: &VideoProject) -> Result<Vec<CaptionCue
                 "-c:a",
                 "pcm_s16le",
             ])
-            .arg(&wav)
+            .arg(&span_wav)
             .status()
             .map_err(|e| format!("ffmpeg audio extract failed: {e}"))?;
-        if !status.success() || !wav.exists() {
+        if !status.success() || !span_wav.exists() {
             last_err = Some(format!(
                 "ffmpeg audio extract failed for segment {}..{}ms",
                 start_ms, end_ms
             ));
             continue;
         }
-        match transcribe_wav_slice(engine, &bin, &wav, start_ms, end_ms) {
-            Ok((text, timed_words)) => {
-                let span_cues = if !timed_words.is_empty() {
-                    build_caption_cues_from_words(timed_words, 7, cues.len())
-                } else {
-                    build_caption_cues_for_span(start_ms, end_ms, &text, 7, cues.len())
-                };
-                cues.extend(span_cues);
+        let sub_chunks = if end_ms.saturating_sub(start_ms) > CHUNK_TARGET_MS {
+            read_wav_pcm_s16le(&span_wav)
+                .map(|pcm| plan_breath_chunks(start_ms, end_ms, &pcm, 16_000))
+                .unwrap_or_else(|| vec![(start_ms, end_ms)])
+        } else {
+            vec![(start_ms, end_ms)]
+        };
+        for (cs, ce) in sub_chunks {
+            let wav = if cs == start_ms && ce == end_ms {
+                span_wav.clone()
+            } else {
+                slice_counter += 1;
+                let sub_wav = tmp_dir.join(format!("seg-{slice_counter}.wav"));
+                let rel_s = (cs.saturating_sub(start_ms)) as f64 / 1000.0;
+                let sub_dur_s = (ce.saturating_sub(cs)) as f64 / 1000.0;
+                let sub_ok = crate::capture::pdeathsig_command("ffmpeg")
+                    .args([
+                        "-y",
+                        "-loglevel",
+                        "error",
+                        "-ss",
+                        &format!("{rel_s:.3}"),
+                        "-t",
+                        &format!("{sub_dur_s:.3}"),
+                        "-i",
+                    ])
+                    .arg(&span_wav)
+                    .args(["-c:a", "copy"])
+                    .arg(&sub_wav)
+                    .status()
+                    .is_ok_and(|s| s.success() && sub_wav.exists());
+                if !sub_ok {
+                    continue;
+                }
+                sub_wav
+            };
+            match transcribe_wav_slice(engine, &bin, &wav, cs, ce) {
+                Ok((text, timed_words)) => {
+                    if !timed_words.is_empty() {
+                        let joined: String = timed_words
+                            .iter()
+                            .map(|w| w.word.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        if !is_hallucination_phrase(&joined) {
+                            stitch_overlapped_words(&mut all_words, timed_words);
+                        }
+                    } else if !text.is_empty() {
+                        let approx: Vec<CaptionWord> =
+                            build_caption_cues_for_span(cs, ce, &text, 64, 0)
+                                .into_iter()
+                                .flat_map(|c| c.words)
+                                .collect();
+                        stitch_overlapped_words(&mut all_words, approx);
+                    }
+                }
+                Err(e) => last_err = Some(e),
             }
-            Err(e) => last_err = Some(e),
         }
     }
+    let cues = build_caption_cues_from_words(all_words, 7, 0);
     match last_err {
         Some(e) if cues.is_empty() => Err(e),
         _ => Ok(cues),
@@ -1016,5 +1294,98 @@ mod tests {
             "Hello there general Kenobi ok"
         );
         assert_eq!(transcript_text("[BLANK_AUDIO]\n"), "");
+    }
+
+    #[test]
+    fn frame_levels_removes_dc_offset_and_distinguishes_speech_from_breath() {
+        let sr = 16_000u32;
+        let spf = 320usize; // 20 ms
+                            // Constant DC bias of +4000 should still measure as silence (-120 dBFS).
+        let mut pcm = vec![4000i16; spf * 5];
+        // Active sine wave around DC +4000 (~-10 dBFS AC).
+        for i in 0..(spf * 5) {
+            let t = i as f64 / sr as f64;
+            let ac = (2.0 * std::f64::consts::PI * 440.0 * t).sin() * 12_000.0;
+            pcm.push((4000.0 + ac) as i16);
+        }
+        let levels = frame_levels_db(&pcm, sr);
+        assert_eq!(levels.len(), 10);
+        assert!(levels[..5].iter().all(|&db| db < -100.0));
+        assert!(levels[5..].iter().all(|&db| db > -20.0));
+    }
+
+    #[test]
+    fn breath_chunker_splits_at_valley_and_falls_back_with_overlap() {
+        let sr = 16_000u32;
+        let total_ms = 12_000u64;
+        let total_samples = (sr as u64 * total_ms / 1000) as usize;
+        // Continuous 440 Hz tone with a 300 ms breath dip centered around 6.0 s.
+        let mut pcm = Vec::with_capacity(total_samples);
+        for i in 0..total_samples {
+            let ms = (i as u64 * 1000) / sr as u64;
+            let amp = if (5_850..6_150).contains(&ms) {
+                200.0
+            } else {
+                12_000.0
+            };
+            let t = i as f64 / sr as f64;
+            pcm.push(((2.0 * std::f64::consts::PI * 440.0 * t).sin() * amp) as i16);
+        }
+        let chunks = plan_breath_chunks(1_000, 13_000, &pcm, sr);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].0, 1_000);
+        assert!(
+            (6_800..=7_200).contains(&chunks[0].1),
+            "cut at {:?}",
+            chunks[0]
+        );
+        assert_eq!(chunks[1].0, chunks[0].1);
+        assert_eq!(chunks[1].1, 13_000);
+
+        // Unbroken 18 s tone with no breath dip should hit 14 s ceiling + 1.5 s overlap.
+        let long_samples = (sr as u64 * 18_000 / 1000) as usize;
+        let long_pcm: Vec<i16> = (0..long_samples)
+            .map(|i| {
+                let t = i as f64 / sr as f64;
+                ((2.0 * std::f64::consts::PI * 440.0 * t).sin() * 12_000.0) as i16
+            })
+            .collect();
+        let overlapped = plan_breath_chunks(0, 18_000, &long_pcm, sr);
+        assert_eq!(overlapped, vec![(0, 14_000), (12_500, 18_000)]);
+    }
+
+    #[test]
+    fn stitches_overlapped_words_and_filters_hallucinations() {
+        let mk = |w: &str, s: u64, e: u64| CaptionWord {
+            word: w.into(),
+            start_ms: s,
+            end_ms: e,
+        };
+        let mut acc = vec![
+            mk("reaper", 10_000, 10_400),
+            mk("captures", 10_500, 11_000),
+            mk("crisp", 11_100, 11_500),
+            mk("demos.", 11_600, 12_000),
+        ];
+        let next = vec![
+            mk("crisp", 11_120, 11_520),
+            mk("demos", 11_610, 12_010),
+            mk("on", 12_100, 12_300),
+            mk("Linux", 12_350, 12_800),
+        ];
+        stitch_overlapped_words(&mut acc, next);
+        let words: Vec<&str> = acc.iter().map(|w| w.word.as_str()).collect();
+        assert_eq!(
+            words,
+            vec!["reaper", "captures", "crisp", "demos.", "on", "Linux"]
+        );
+
+        assert!(is_hallucination_phrase("Thanks for watching!"));
+        assert!(is_hallucination_phrase("Subtitles by Amara.org"));
+        assert!(is_hallucination_phrase("   "));
+        assert!(!is_hallucination_phrase(
+            "Thanks for watching the demo together"
+        ));
+        assert_eq!(transcript_text("Thanks for watching."), "");
     }
 }

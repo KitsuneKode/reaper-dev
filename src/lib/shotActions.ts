@@ -64,9 +64,10 @@ function blobDataUrl(blob: Blob): Promise<string> {
 export async function ocrScreenshot(
   project: ScreenshotProject,
   loaded: ShotSource | null = null,
+  copy = false,
 ): Promise<{ text: string; copied: boolean }> {
   const cropped = (project.crop?.zoom ?? 1) > 1.001;
-  if (!hasRedactions(project) && !cropped) return ocrImageRemote(project.image_path, true);
+  if (!hasRedactions(project) && !cropped) return ocrImageRemote(project.image_path, copy);
   const src = mediaUrl(project.image_path);
   if (!loaded && !src) throw new Error("Couldn’t load that screenshot");
   const source = loaded ?? (await loadShotSource(src ?? ""));
@@ -77,7 +78,7 @@ export async function ocrScreenshot(
     const png = await new Promise<Blob>((resolve, reject) =>
       canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("PNG encode failed"))), "image/png"),
     );
-    return await ocrImageRemote(project.image_path, true, await blobDataUrl(png));
+    return await ocrImageRemote(project.image_path, copy, await blobDataUrl(png));
   } finally {
     if (!loaded && source instanceof ImageBitmap) source.close();
   }

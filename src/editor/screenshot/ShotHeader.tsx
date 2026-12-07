@@ -151,8 +151,8 @@ export function ShotHeader({
         <TaskButton
           task="ocr"
           busy={output.busy}
-          label="Copy text"
-          hint="Copy text (OCR)"
+          label="Text"
+          hint={output.ocrOpen ? "Hide recognized text" : "Read & select text (OCR)"}
           icon={<ScanText data-icon="inline-start" className="jiggle-icon" strokeWidth={1.75} />}
           unavailable={unavailable}
           onClick={() => void output.recognizeText()}
