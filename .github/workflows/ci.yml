@@ -58,6 +58,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -98,6 +101,7 @@ jobs:
 
       - name: Shell script lint & ephemeral bridge contract
         run: |
+          bun install --frozen-lockfile
           shellcheck -x bin/reaper bin/reaper-gate bin/reaper-rehearse \
             adapters/omarchy/theme-hook.sh \
             packaging/flatpak/reaper-studio-flatpak.sh \
