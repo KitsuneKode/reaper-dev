@@ -1,0 +1,18 @@
+{
+  "v": 1,
+  "recording": {
+    "id": "vid_stale",
+    "pid": 999999999,
+    "startTicks": 1,
+    "bootId": "00000000-0000-0000-0000-000000000000",
+    "startedAt": 1700000000.0,
+    "pausedTotalMs": 0,
+    "pausedAt": null,
+    "mode": "display",
+    "target": "eDP-1",
+    "screens": ["eDP-1"],
+    "phase": "recording",
+    "keystrokes": true
+  },
+  "lastSaved": null
+}

@@ -1,0 +1,18 @@
+{
+  "v": 1,
+  "recording": {
+    "id": "vid_01abc",
+    "pid": 12345,
+    "startTicks": 98765432,
+    "bootId": "11111111-2222-3333-4444-555555555555",
+    "startedAt": 1796678900.123456,
+    "pausedTotalMs": 0,
+    "pausedAt": null,
+    "mode": "display",
+    "target": "DP-3",
+    "screens": ["DP-3"],
+    "phase": "recording",
+    "keystrokes": true
+  },
+  "lastSaved": null
+}

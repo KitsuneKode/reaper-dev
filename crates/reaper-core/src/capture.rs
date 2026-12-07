@@ -470,6 +470,104 @@ pub fn recording_saved_marker_path() -> PathBuf {
     reaper_runtime_dir().join("recording.saved")
 }
 
+pub fn state_json_path() -> PathBuf {
+    reaper_runtime_dir().join("state.json")
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContractRecordingV1 {
+    pub id: String,
+    pub pid: u32,
+    pub start_ticks: u64,
+    pub boot_id: String,
+    pub started_at: f64,
+    pub paused_total_ms: u64,
+    pub paused_at: Option<f64>,
+    pub mode: String,
+    pub target: String,
+    pub screens: Vec<String>,
+    pub phase: String,
+    pub keystrokes: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContractLastSavedV1 {
+    pub id: String,
+    pub path: String,
+    pub title: String,
+    pub duration_ms: u64,
+    pub at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContractStateV1 {
+    pub v: u32,
+    pub recording: Option<ContractRecordingV1>,
+    pub last_saved: Option<ContractLastSavedV1>,
+}
+
+impl ContractStateV1 {
+    pub fn parse_v1(raw: &str) -> Result<Self, String> {
+        let parsed: Self = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+        if parsed.v != 1 {
+            return Err(format!("unsupported reaper contract version {}", parsed.v));
+        }
+        Ok(parsed)
+    }
+
+    pub fn is_recording_live(&self) -> bool {
+        let Some(rec) = self.recording.as_ref() else {
+            return false;
+        };
+        if !rec.boot_id.is_empty() && kernel_boot_id().as_deref() != Some(rec.boot_id.as_str()) {
+            return false;
+        }
+        match proc_start_ticks(rec.pid) {
+            Some(ticks) if rec.start_ticks > 0 => ticks == rec.start_ticks,
+            Some(_) => true,
+            None => false,
+        }
+    }
+}
+
+fn state_path_for_marker(marker_path: &Path) -> PathBuf {
+    marker_path
+        .parent()
+        .map_or_else(state_json_path, |p| p.join("state.json"))
+}
+
+fn proc_start_ticks(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, rest) = stat.rsplit_once(") ")?;
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?;
+    if matches!(state, "Z" | "X") {
+        return None;
+    }
+    fields.nth(18)?.parse::<u64>().ok()
+}
+
+fn kernel_boot_id() -> Option<String> {
+    fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn read_existing_last_saved(path: &Path) -> Option<ContractLastSavedV1> {
+    let raw = fs::read_to_string(path).ok()?;
+    ContractStateV1::parse_v1(&raw).ok()?.last_saved
+}
+
+fn write_contract_state(path: &Path, state: &ContractStateV1) {
+    if let Ok(bytes) = serde_json::to_vec_pretty(state) {
+        let _ = write_file_durable(path, &bytes);
+    }
+}
+
 struct RecordingMarker {
     path: PathBuf,
     id: String,
@@ -519,6 +617,33 @@ impl RecordingMarker {
         if let Err(error) = write_file_durable(&self.path, line.as_bytes()) {
             eprintln!("reaper: cannot publish recording state: {error}");
         }
+        let state_path = state_path_for_marker(&self.path);
+        let screens: Vec<String> = self
+            .connector
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let state = ContractStateV1 {
+            v: 1,
+            recording: Some(ContractRecordingV1 {
+                id: self.id.clone(),
+                pid: self.pid,
+                start_ticks: proc_start_ticks(self.pid).unwrap_or(0),
+                boot_id: kernel_boot_id().unwrap_or_default(),
+                started_at: self.since as f64 / 1_000_000.0,
+                paused_total_ms: self.paused_total_ms,
+                paused_at: self.paused_since.map(|t| t as f64 / 1_000_000.0),
+                mode: self.mode.to_owned(),
+                target: sanitize(&self.target),
+                screens,
+                phase: phase.to_owned(),
+                keystrokes: true,
+            }),
+            last_saved: read_existing_last_saved(&state_path),
+        };
+        write_contract_state(&state_path, &state);
     }
     fn switch(&mut self, name: &str, switches: &Mutex<Vec<TimedMonitorSwitch>>) {
         if self.mode != "follow"
@@ -1718,6 +1843,19 @@ fn clear_marker_if_matches(marker_path: &Path, project_id: &str) {
     if let Ok(contents) = fs::read_to_string(marker_path) {
         if marker_project_id(&contents) == project_id {
             let _ = fs::remove_file(marker_path);
+        }
+    }
+    let state_path = state_path_for_marker(marker_path);
+    if let Ok(raw) = fs::read_to_string(&state_path) {
+        if let Ok(mut state) = ContractStateV1::parse_v1(&raw) {
+            if state
+                .recording
+                .as_ref()
+                .is_some_and(|rec| rec.id == project_id)
+            {
+                state.recording = None;
+                write_contract_state(&state_path, &state);
+            }
         }
     }
 }
@@ -3213,6 +3351,23 @@ impl RecorderController {
                 proj.id, proj.duration_ms, safe_title, proj.video_path
             );
             let _ = write_file_durable(&recording_saved_marker_path(), saved_line.as_bytes());
+            let state_path = state_json_path();
+            let mut state = fs::read_to_string(&state_path)
+                .ok()
+                .and_then(|raw| ContractStateV1::parse_v1(&raw).ok())
+                .unwrap_or(ContractStateV1 {
+                    v: 1,
+                    recording: None,
+                    last_saved: None,
+                });
+            state.last_saved = Some(ContractLastSavedV1 {
+                id: proj.id.clone(),
+                path: proj.video_path.clone(),
+                title: safe_title,
+                duration_ms: proj.duration_ms,
+                at: now_realtime_us() / 1_000_000,
+            });
+            write_contract_state(&state_path, &state);
         }
         commit_point("saved-marker");
 
@@ -6099,6 +6254,56 @@ mod tests {
         );
         assert!(!sock.exists(), "replay socket should be removed on drop");
         let _ = fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn contract_v1_golden_fixtures_parse_and_validate() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contract/v1");
+        let recording =
+            ContractStateV1::parse_v1(&fs::read_to_string(dir.join("recording.json"))?)?;
+        assert_eq!(
+            recording.recording.as_ref().map(|r| r.phase.as_str()),
+            Some("recording")
+        );
+        assert_eq!(
+            recording.recording.as_ref().map(|r| r.screens.clone()),
+            Some(vec!["DP-3".to_owned()])
+        );
+
+        let paused = ContractStateV1::parse_v1(&fs::read_to_string(dir.join("paused.json"))?)?;
+        assert_eq!(
+            paused.recording.as_ref().map(|r| r.phase.as_str()),
+            Some("paused")
+        );
+        assert_eq!(
+            paused.recording.as_ref().map(|r| r.paused_total_ms),
+            Some(4200)
+        );
+
+        let stopping = ContractStateV1::parse_v1(&fs::read_to_string(dir.join("stopping.json"))?)?;
+        assert_eq!(
+            stopping.recording.as_ref().map(|r| r.phase.as_str()),
+            Some("stopping")
+        );
+
+        let idle = ContractStateV1::parse_v1(&fs::read_to_string(dir.join("idle.json"))?)?;
+        assert!(idle.recording.is_none());
+        assert_eq!(
+            idle.last_saved.as_ref().map(|s| s.id.as_str()),
+            Some("vid_01abc")
+        );
+
+        let stale = ContractStateV1::parse_v1(&fs::read_to_string(dir.join("stale.json"))?)?;
+        assert!(
+            !stale.is_recording_live(),
+            "stale fixture must report not live"
+        );
+
+        assert!(
+            ContractStateV1::parse_v1(&fs::read_to_string(dir.join("future-v2.json"))?).is_err(),
+            "v2 contract must be rejected by v1 parser"
+        );
         Ok(())
     }
 }
