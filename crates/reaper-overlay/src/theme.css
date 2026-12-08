@@ -746,6 +746,7 @@ tooltip.background {
 .pin-card {
   border-radius: 10px;
   outline: none;
+  transition: opacity 120ms ease-out;
 }
 
 .pin-card:focus-visible .pin-thumb {
@@ -829,6 +830,11 @@ tooltip.background {
 
 .pin-drag .pin-thumb {
   border: 1px solid rgba(255, 255, 255, 0.30);
+  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.30), 0 1px 2px rgba(0, 0, 0, 0.22);
+}
+
+.pin-card.is-dragging {
+  opacity: 0.4;
 }
 
 /* Quick-Annotate: one opaque studio surface, a preview well painted in Cairo, a bottom
@@ -1253,6 +1259,7 @@ tooltip.background {
    surface (a Cairo squircle with its own hairline rim), so the frame paints nothing */
 .ct-root {
   padding: 0;
+  transition: opacity 120ms ease-out;
 }
 
 .ct-frame {
@@ -1281,6 +1288,27 @@ tooltip.background {
 
 .ct-root.is-hovered .ct-controls {
   opacity: 1;
+}
+
+/* The capture lifted out: the source dims in place and its hover controls stay down */
+.ct-root.is-dragging {
+  opacity: 0.28;
+}
+
+.ct-root.is-dragging .ct-controls,
+.ct-root.is-hovered.is-dragging .ct-controls {
+  opacity: 0;
+}
+
+.shot-toast-thumb.is-dragging {
+  opacity: 0.4;
+}
+
+/* A drag preview is the capture at its own size; only a soft shadow lifts it */
+.ct-drag-icon {
+  border-radius: 14px;
+  background-color: transparent;
+  box-shadow: 0 6px 14px rgba(0, 0, 0, 0.32), 0 1px 3px rgba(0, 0, 0, 0.24);
 }
 
 .reaper-window button.ct-corner {

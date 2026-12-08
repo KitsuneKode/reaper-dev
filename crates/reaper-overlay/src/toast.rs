@@ -2,6 +2,7 @@
 //! rest; corner micro-actions and Copy / Open / Delete pills on hover) and the shot countdown.
 
 use crate::bridge_client::BridgeClient;
+use crate::fixed_thumb::{self, DRAG_PAD};
 use crate::glass::{self, GlassTheme};
 use crate::icons::{Icon, IconView};
 use crate::pins_tray;
@@ -93,6 +94,94 @@ pub fn draw_thumbnail(
     cr.stroke()
 }
 
+/// The logical size of a capture's drag preview: the box it was dragged out of, never larger.
+pub fn drag_preview_size(box_w: i32, box_h: i32) -> (i32, i32) {
+    (
+        box_w.clamp(1, THUMB_LONG as i32),
+        box_h.clamp(1, THUMB_LONG as i32),
+    )
+}
+
+/// Gives `drag` a preview of the capture painted at exactly `size` logical pixels (crisp
+/// from a 2× pixbuf, squircle, rim and sheen, no hover scrim) with a soft shadow, held so
+/// the point `grab` it was picked up at stays under the pointer.
+pub fn set_drag_preview(
+    drag: &gdk::Drag,
+    image: Option<Pixbuf>,
+    size: (i32, i32),
+    grab: (f64, f64),
+) {
+    let (w, h) = drag_preview_size(size.0, size.1);
+    let canvas = DrawingArea::new();
+    canvas.set_content_width(w);
+    canvas.set_content_height(h);
+    canvas.set_draw_func(move |_, cr, cw, ch| {
+        let _ = draw_thumbnail(
+            cr,
+            f64::from(cw),
+            f64::from(ch),
+            image.as_ref(),
+            crate::current_theme(),
+            false,
+        );
+    });
+    let wrap = GtkBox::new(Orientation::Vertical, 0);
+    wrap.add_css_class("ct-drag-icon");
+    wrap.set_halign(Align::Start);
+    wrap.set_valign(Align::Start);
+    wrap.set_margin_top(DRAG_PAD);
+    wrap.set_margin_bottom(DRAG_PAD);
+    wrap.set_margin_start(DRAG_PAD);
+    wrap.set_margin_end(DRAG_PAD);
+    wrap.append(&canvas);
+    gtk4::DragIcon::for_drag(drag).set_child(Some(&wrap));
+    let (hx, hy) = fixed_thumb::drag_hotspot(grab, (w, h), DRAG_PAD);
+    drag.set_hotspot(hx, hy);
+}
+
+/// A `DragSource` that offers `path` as PNG bytes and a file, with a `size` preview of
+/// `image` lifted from the grabbed point. `on_drag` hears `true` as the drag starts and
+/// `false` as it ends (`ended` says whether it was dropped rather than cancelled).
+pub fn capture_drag_source(
+    path: PathBuf,
+    image: Rc<RefCell<Option<Pixbuf>>>,
+    size: (i32, i32),
+    on_drag: impl Fn(bool) + 'static,
+    ended: impl Fn(bool) + 'static,
+) -> DragSource {
+    let source = DragSource::new();
+    source.set_actions(gdk::DragAction::COPY);
+    let grab = Rc::new(Cell::new((0.0, 0.0)));
+    {
+        let grab = Rc::clone(&grab);
+        source.connect_prepare(move |_, x, y| {
+            grab.set((x, y));
+            Some(drag_content(&path))
+        });
+    }
+    let on_drag = Rc::new(on_drag);
+    {
+        let on_drag = Rc::clone(&on_drag);
+        source.connect_drag_begin(move |_, drag| {
+            on_drag(true);
+            set_drag_preview(drag, image.borrow().clone(), size, grab.get());
+        });
+    }
+    let cancelled = Rc::new(Cell::new(false));
+    {
+        let cancelled = Rc::clone(&cancelled);
+        source.connect_drag_cancel(move |_, _, _| {
+            cancelled.set(true);
+            false
+        });
+    }
+    source.connect_drag_end(move |_, _, _| {
+        on_drag(false);
+        ended(!cancelled.replace(false));
+    });
+    source
+}
+
 /// What a drop target gets: the file (as a file list and `text/uri-list`), the PNG bytes
 /// themselves and the plain path.
 fn drag_content(path: &Path) -> gdk::ContentProvider {
@@ -162,7 +251,6 @@ pub fn show_thumbnail(
     root.update_property(&[A11y::Label("Screenshot thumbnail: drag it into any app")]);
 
     let image: Rc<RefCell<Option<Pixbuf>>> = Rc::new(RefCell::new(None));
-    let texture: Rc<RefCell<Option<gdk::Texture>>> = Rc::new(RefCell::new(None));
     let hovered = Rc::new(Cell::new(false));
     let canvas = DrawingArea::new();
     canvas.set_content_width(tw);
@@ -185,24 +273,9 @@ pub fn show_thumbnail(
     root.set_child(Some(&canvas));
     {
         let image = Rc::clone(&image);
-        let texture = Rc::clone(&texture);
         let canvas = canvas.downgrade();
         pins_tray::load_pixbuf(path.clone(), tw * 2, th * 2, move |pb| {
             if let Some(pb) = pb {
-                *texture.borrow_mut() = Some(
-                    gdk::MemoryTexture::new(
-                        pb.width(),
-                        pb.height(),
-                        if pb.has_alpha() {
-                            gdk::MemoryFormat::R8g8b8a8
-                        } else {
-                            gdk::MemoryFormat::R8g8b8
-                        },
-                        &pb.read_pixel_bytes(),
-                        usize::try_from(pb.rowstride()).unwrap_or(0),
-                    )
-                    .upcast(),
-                );
                 *image.borrow_mut() = Some(pb);
             }
             if let Some(c) = canvas.upgrade() {
@@ -421,40 +494,31 @@ pub fn show_thumbnail(
     }
 
     let dragging = Rc::new(Cell::new(false));
-    let source_ctl = DragSource::new();
-    source_ctl.set_actions(gdk::DragAction::COPY);
-    {
-        let p = path.clone();
-        source_ctl.connect_prepare(move |_, _, _| Some(drag_content(&p)));
-    }
-    {
-        let texture = Rc::clone(&texture);
+    let source_ctl = {
         let dragging = Rc::clone(&dragging);
-        source_ctl.connect_drag_begin(move |src, _| {
-            dragging.set(true);
-            if let Some(t) = texture.borrow().as_ref() {
-                src.set_icon(Some(t), t.width() / 4, t.height() / 4);
-            }
-        });
-    }
-    let cancelled = Rc::new(Cell::new(false));
-    {
-        let cancelled = Rc::clone(&cancelled);
-        source_ctl.connect_drag_cancel(move |_, _, _| {
-            cancelled.set(true);
-            false
-        });
-    }
-    {
+        let root_ref = root.downgrade();
         let close_now = close_now.clone();
-        let dragging = Rc::clone(&dragging);
-        source_ctl.connect_drag_end(move |_, _, _| {
-            dragging.set(false);
-            if !cancelled.replace(false) {
-                close_now();
-            }
-        });
-    }
+        capture_drag_source(
+            path.clone(),
+            Rc::clone(&image),
+            (tw, th),
+            move |active| {
+                dragging.set(active);
+                if let Some(r) = root_ref.upgrade() {
+                    if active {
+                        r.add_css_class("is-dragging");
+                    } else {
+                        r.remove_css_class("is-dragging");
+                    }
+                }
+            },
+            move |dropped| {
+                if dropped {
+                    close_now();
+                }
+            },
+        )
+    };
     root.add_controller(source_ctl);
 
     let click = gtk4::GestureClick::new();
@@ -517,10 +581,8 @@ pub fn show_thumbnail(
         win.add_controller(motion);
         {
             let image = Rc::clone(&image);
-            let texture = Rc::clone(&texture);
             win.connect_close_request(move |_| {
                 image.borrow_mut().take();
-                texture.borrow_mut().take();
                 glib::Propagation::Proceed
             });
         }
@@ -705,6 +767,47 @@ mod tests {
             "very wide is held at a usable height"
         );
         assert_eq!(thumb_size(100, 100), (248, 248));
+    }
+
+    #[test]
+    fn drag_preview_is_never_larger_than_the_thumbnail_box() {
+        for (w, h) in [
+            (2560, 1440),
+            (1080, 1920),
+            (4000, 400),
+            (100, 100),
+            (7680, 4320),
+        ] {
+            let (tw, th) = thumb_size(w, h);
+            let (dw, dh) = drag_preview_size(tw, th);
+            assert_eq!((dw, dh), (tw, th), "{w}x{h}: preview is the box it left");
+            assert!(dw <= THUMB_LONG as i32 && dh <= THUMB_LONG as i32);
+        }
+        assert_eq!(
+            drag_preview_size(496, 310),
+            (248, 248),
+            "a 2x size is never passed through"
+        );
+        assert_eq!(drag_preview_size(0, -3), (1, 1));
+    }
+
+    #[test]
+    fn drag_hotspot_lifts_from_the_grab_inside_the_shadow_pad() {
+        let (tw, th) = thumb_size(2560, 1440);
+        assert_eq!(
+            fixed_thumb::drag_hotspot((60.0, 30.0), (tw, th), DRAG_PAD),
+            (60 + DRAG_PAD, 30 + DRAG_PAD)
+        );
+        for grab in [
+            (-20.0, -20.0),
+            (1e4, 1e4),
+            (0.0, f64::from(th)),
+            (f64::NAN, 5.0),
+        ] {
+            let (hx, hy) = fixed_thumb::drag_hotspot(grab, (tw, th), DRAG_PAD);
+            assert!((DRAG_PAD..DRAG_PAD + tw).contains(&hx), "{grab:?} -> {hx}");
+            assert!((DRAG_PAD..DRAG_PAD + th).contains(&hy), "{grab:?} -> {hy}");
+        }
     }
 
     #[test]

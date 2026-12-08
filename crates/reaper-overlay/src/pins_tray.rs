@@ -1,3 +1,4 @@
+use crate::fixed_thumb::{self, FixedThumb, DRAG_PAD};
 use crate::glass::{self, GlassTheme, ThemePref};
 use crate::icons::{Icon, IconView};
 use gtk4::gdk_pixbuf::Pixbuf;
@@ -497,7 +498,58 @@ pub struct Placement {
 struct Card {
     root: Overlay,
     ring: GtkBox,
+    picture: Picture,
     path: PathBuf,
+}
+
+/// Where a tray drag preview is held: the grabbed point on the card, kept on the card.
+pub fn card_drag_hotspot(grab: (f64, f64)) -> (i32, i32) {
+    fixed_thumb::drag_hotspot(grab, (CARD_W, CARD_H), DRAG_PAD)
+}
+
+/// A card-sized picture of a decoded thumbnail that measures exactly `CARD_W`×`CARD_H`.
+fn card_picture(paintable: Option<&gdk::Paintable>) -> Picture {
+    let picture = Picture::new();
+    picture.set_content_fit(ContentFit::Cover);
+    picture.set_size_request(CARD_W, CARD_H);
+    picture.set_can_shrink(true);
+    if let Some(p) = paintable {
+        picture.set_paintable(Some(p));
+    }
+    picture
+}
+
+/// Gives `drag` a card-sized preview of `paintable` (with a count badge for several
+/// captures), held so the grabbed point stays under the pointer.
+fn set_card_drag_icon(
+    drag: &gdk::Drag,
+    paintable: Option<gdk::Paintable>,
+    count: usize,
+    grab: (f64, f64),
+) {
+    let frame = GtkBox::new(Orientation::Vertical, 0);
+    frame.add_css_class("pin-thumb");
+    frame.set_overflow(Overflow::Hidden);
+    frame.append(&card_picture(paintable.as_ref()));
+    let icon = Overlay::new();
+    icon.add_css_class("pin-drag");
+    icon.set_halign(Align::Start);
+    icon.set_valign(Align::Start);
+    icon.set_margin_top(DRAG_PAD);
+    icon.set_margin_bottom(DRAG_PAD);
+    icon.set_margin_start(DRAG_PAD);
+    icon.set_margin_end(DRAG_PAD);
+    icon.set_child(Some(&frame));
+    if count > 1 {
+        let n = Label::new(Some(&count.to_string()));
+        n.add_css_class("pin-count");
+        n.set_halign(Align::End);
+        n.set_valign(Align::Start);
+        icon.add_overlay(&n);
+    }
+    DragIcon::for_drag(drag).set_child(Some(&icon));
+    let (hx, hy) = card_drag_hotspot(grab);
+    drag.set_hotspot(hx, hy);
 }
 
 struct TrayUi {
@@ -821,17 +873,42 @@ impl PinsTray {
         {
             let source = DragSource::new();
             source.set_actions(gdk::DragAction::COPY);
-            let tray = Rc::downgrade(self);
-            source.connect_prepare(move |_, _, _| {
-                let tray = tray.upgrade()?;
-                let paths: Vec<_> = tray
-                    .selection
-                    .borrow()
-                    .iter()
-                    .map(|path| crate::provenance::share_path(path))
-                    .collect();
-                (!paths.is_empty()).then(|| uri_provider(&paths))
-            });
+            let grab = Rc::new(Cell::new((0.0, 0.0)));
+            {
+                let tray = Rc::downgrade(self);
+                let grab = Rc::clone(&grab);
+                source.connect_prepare(move |_, x, y| {
+                    let tray = tray.upgrade()?;
+                    grab.set((x, y));
+                    let paths: Vec<_> = tray
+                        .selection
+                        .borrow()
+                        .iter()
+                        .map(|path| crate::provenance::share_path(path))
+                        .collect();
+                    (!paths.is_empty()).then(|| uri_provider(&paths))
+                });
+            }
+            {
+                let tray = Rc::downgrade(self);
+                source.connect_drag_begin(move |_, drag| {
+                    let Some(tray) = tray.upgrade() else {
+                        return;
+                    };
+                    let selection = tray.selection.borrow().clone();
+                    let first = selection.first().and_then(|path| tray.card_paintable(path));
+                    set_card_drag_icon(drag, first, selection.len(), grab.get());
+                    tray.set_dragging(&selection);
+                });
+            }
+            {
+                let tray = Rc::downgrade(self);
+                source.connect_drag_end(move |_, _, _| {
+                    if let Some(tray) = tray.upgrade() {
+                        tray.set_dragging(&[]);
+                    }
+                });
+            }
             drag_btn.add_controller(source);
         }
         {
@@ -978,6 +1055,31 @@ impl PinsTray {
         ui.empty.set_visible(n == 0);
     }
 
+    /// The decoded thumbnail a card shows, for a drag preview.
+    fn card_paintable(&self, path: &Path) -> Option<gdk::Paintable> {
+        let ui = self.ui.borrow();
+        ui.as_ref()?
+            .cards
+            .iter()
+            .find(|c| c.path == path)
+            .and_then(|c| c.picture.paintable())
+    }
+
+    /// Dims the cards being dragged out (none clears them).
+    fn set_dragging(&self, paths: &[PathBuf]) {
+        let ui = self.ui.borrow();
+        let Some(ui) = ui.as_ref() else {
+            return;
+        };
+        for card in &ui.cards {
+            if paths.contains(&card.path) {
+                card.root.add_css_class("is-dragging");
+            } else {
+                card.root.remove_css_class("is-dragging");
+            }
+        }
+    }
+
     fn sync_selection(&self) {
         let ui = self.ui.borrow();
         let Some(ui) = ui.as_ref() else {
@@ -1046,7 +1148,8 @@ impl PinsTray {
                             .upgrade()
                             .is_some_and(|t| t.generation.get() == generation);
                         if alive {
-                            picture.set_paintable(texture.as_ref());
+                            let fixed = texture.map(|t| FixedThumb::new(&t, CARD_W, CARD_H));
+                            picture.set_paintable(fixed.as_ref());
                         }
                     });
                 }
@@ -1092,10 +1195,7 @@ impl PinsTray {
         let frame = GtkBox::new(Orientation::Vertical, 0);
         frame.add_css_class("pin-thumb");
         frame.set_overflow(Overflow::Hidden);
-        let picture = Picture::new();
-        picture.set_content_fit(ContentFit::Cover);
-        picture.set_size_request(CARD_W, CARD_H);
-        picture.set_can_shrink(true);
+        let picture = card_picture(None);
         if capture.thumb.is_some() {
             frame.append(&picture);
         } else {
@@ -1185,11 +1285,14 @@ impl PinsTray {
 
         let source = DragSource::new();
         source.set_actions(gdk::DragAction::COPY);
+        let grab = Rc::new(Cell::new((0.0, 0.0)));
         {
             let tray = Rc::downgrade(self);
             let path = capture.path.clone();
-            source.connect_prepare(move |_, _, _| {
+            let grab = Rc::clone(&grab);
+            source.connect_prepare(move |_, x, y| {
                 let tray = tray.upgrade()?;
+                grab.set((x, y));
                 let sel = tray.selection.borrow();
                 let paths = if sel.contains(&path) {
                     sel.iter()
@@ -1206,35 +1309,30 @@ impl PinsTray {
             let path = capture.path.clone();
             let picture = picture.downgrade();
             source.connect_drag_begin(move |_, drag| {
-                let count = tray.upgrade().map_or(1, |t| {
-                    let sel = t.selection.borrow();
-                    if sel.contains(&path) {
-                        sel.len()
-                    } else {
-                        1
-                    }
-                });
-                let icon = Overlay::new();
-                icon.add_css_class("pin-drag");
-                let pic = Picture::new();
-                pic.set_size_request(CARD_W, CARD_H);
-                pic.set_content_fit(ContentFit::Cover);
-                if let Some(p) = picture.upgrade().and_then(|p| p.paintable()) {
-                    pic.set_paintable(Some(&p));
+                let dragged = tray.upgrade().map_or_else(
+                    || vec![path.clone()],
+                    |t| {
+                        let sel = t.selection.borrow();
+                        if sel.contains(&path) {
+                            sel.clone()
+                        } else {
+                            vec![path.clone()]
+                        }
+                    },
+                );
+                let paintable = picture.upgrade().and_then(|p| p.paintable());
+                set_card_drag_icon(drag, paintable, dragged.len(), grab.get());
+                if let Some(t) = tray.upgrade() {
+                    t.set_dragging(&dragged);
                 }
-                let frame = GtkBox::new(Orientation::Vertical, 0);
-                frame.add_css_class("pin-thumb");
-                frame.set_overflow(Overflow::Hidden);
-                frame.append(&pic);
-                icon.set_child(Some(&frame));
-                if count > 1 {
-                    let n = Label::new(Some(&count.to_string()));
-                    n.add_css_class("pin-count");
-                    n.set_halign(Align::End);
-                    n.set_valign(Align::Start);
-                    icon.add_overlay(&n);
+            });
+        }
+        {
+            let tray = Rc::downgrade(self);
+            source.connect_drag_end(move |_, _, _| {
+                if let Some(t) = tray.upgrade() {
+                    t.set_dragging(&[]);
                 }
-                DragIcon::for_drag(drag).set_child(Some(&icon));
             });
         }
         root.add_controller(source);
@@ -1243,6 +1341,7 @@ impl PinsTray {
             Card {
                 root,
                 ring,
+                picture: picture.clone(),
                 path: capture.path.clone(),
             },
             picture,
@@ -1364,6 +1463,42 @@ fn flash_label(flash: &glib::WeakRef<Label>, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn card_pictures_measure_the_card_not_the_2x_texture() {
+        let px = glib::Bytes::from_owned(vec![0u8; (CARD_W * 2 * CARD_H * 2 * 4) as usize]);
+        let texture: gdk::Texture = gdk::MemoryTexture::new(
+            CARD_W * 2,
+            CARD_H * 2,
+            gdk::MemoryFormat::R8g8b8a8,
+            &px,
+            (CARD_W * 2 * 4) as usize,
+        )
+        .upcast();
+        assert_eq!(texture.intrinsic_width(), CARD_W * 2);
+        let thumb = FixedThumb::new(&texture, CARD_W, CARD_H);
+        assert_eq!(
+            (thumb.intrinsic_width(), thumb.intrinsic_height()),
+            (CARD_W, CARD_H)
+        );
+        assert!(thumb
+            .flags()
+            .contains(gdk::PaintableFlags::STATIC_SIZE | gdk::PaintableFlags::STATIC_CONTENTS));
+    }
+
+    #[test]
+    fn card_drag_hotspot_stays_on_the_card() {
+        assert_eq!(
+            card_drag_hotspot((10.0, 20.0)),
+            (10 + DRAG_PAD, 20 + DRAG_PAD)
+        );
+        assert_eq!(card_drag_hotspot((-4.0, -4.0)), (DRAG_PAD, DRAG_PAD));
+        assert_eq!(
+            card_drag_hotspot((f64::from(CARD_W) + 30.0, f64::from(CARD_H) + 30.0)),
+            (CARD_W - 1 + DRAG_PAD, CARD_H - 1 + DRAG_PAD),
+            "a grab on the border or past it is held on the preview"
+        );
+    }
 
     struct TempDir(PathBuf);
 

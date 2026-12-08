@@ -108,6 +108,17 @@ fn ocr_file_with_bin(bin: &str, path: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// The path handed back for a scanned image. An image that failed the scan
+/// (a secret was found, or OCR could not run) is withheld unless the caller
+/// passes `allow_unsafe: true`, so it cannot reach a cloud model by default.
+fn released_path(path: &Path, safe: bool, allow_unsafe: bool) -> Value {
+    if safe || allow_unsafe {
+        json!(path.to_string_lossy())
+    } else {
+        Value::Null
+    }
+}
+
 fn scan_image_fail_closed(bin: &str, path: &Path) -> (Vec<SecretFinding>, Option<String>, bool) {
     match ocr_file_with_bin(bin, path) {
         Ok(txt) => {
@@ -446,7 +457,38 @@ fn resource_template_definitions() -> Value {
     ])
 }
 
-fn read_resource(uri: &str) -> Result<Value, String> {
+/// A protocol failure: a JSON-RPC error code and its message.
+type RpcError = (i64, String);
+
+const INVALID_REQUEST: i64 = -32600;
+const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+const INTERNAL_ERROR: i64 = -32603;
+const PARSE_ERROR: i64 = -32700;
+const RESOURCE_NOT_FOUND: i64 = -32002;
+
+/// A saved project a resource names, or why it can't be read: a missing project (or an id
+/// that can't name one) is `Resource not found`, anything else an internal error.
+fn load_resource_video(dir: &Path, id: &str, uri: &str) -> Result<VideoProject, RpcError> {
+    match load_project(dir, id) {
+        Ok(ReaperProject::Video(vp)) => Ok(vp),
+        Ok(ReaperProject::Screenshot(_)) => Err((
+            RESOURCE_NOT_FOUND,
+            format!("Resource not found: {uri} (project is not a video project)"),
+        )),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+            ) =>
+        {
+            Err((RESOURCE_NOT_FOUND, format!("Resource not found: {uri}")))
+        }
+        Err(e) => Err((INTERNAL_ERROR, e.to_string())),
+    }
+}
+
+fn read_resource(uri: &str) -> Result<Value, RpcError> {
     let pdir = projects_dir();
     if uri == "reaper://projects" {
         let items: Vec<Value> = list_projects_full(&pdir)
@@ -486,10 +528,7 @@ fn read_resource(uri: &str) -> Result<Value, String> {
     }
     if let Some(rest) = uri.strip_prefix("reaper://projects/") {
         if let Some(id) = rest.strip_suffix("/brief") {
-            let ReaperProject::Video(vp) = load_project(&pdir, id).map_err(|e| e.to_string())?
-            else {
-                return Err("project is not a video project".into());
-            };
+            let vp = load_resource_video(&pdir, id, uri)?;
             return Ok(json!({
                 "contents": [{
                     "uri": uri,
@@ -499,10 +538,7 @@ fn read_resource(uri: &str) -> Result<Value, String> {
             }));
         }
         if let Some(id) = rest.strip_suffix("/edl") {
-            let ReaperProject::Video(vp) = load_project(&pdir, id).map_err(|e| e.to_string())?
-            else {
-                return Err("project is not a video project".into());
-            };
+            let vp = load_resource_video(&pdir, id, uri)?;
             let edl = json!({
                 "id": vp.id,
                 "revision": vp.revision,
@@ -521,7 +557,7 @@ fn read_resource(uri: &str) -> Result<Value, String> {
             }));
         }
     }
-    Err(format!("unknown resource URI: {uri}"))
+    Err((RESOURCE_NOT_FOUND, format!("Resource not found: {uri}")))
 }
 
 fn prompt_definitions() -> Value {
@@ -574,184 +610,256 @@ fn get_prompt(name: &str, args: &Value) -> Result<Value, String> {
     }
 }
 
+/// MCP tool annotations: `(read_only, destructive, idempotent)`; every tool is local, so
+/// none reaches an open world.
+fn annotations(read_only: bool, destructive: bool, idempotent: bool) -> Value {
+    json!({
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
+        "openWorldHint": false,
+    })
+}
+
 fn tool_definitions() -> Value {
+    let project_id = json!({ "type": "string", "description": "Saved Reaper project id (from reaper_list_projects or reaper://projects)." });
+    let video_id = json!({ "type": "string", "description": "Saved Reaper video project id (from reaper_list_projects or reaper://projects)." });
+    let expected_revision = json!({
+        "type": "integer",
+        "minimum": 0,
+        "description": "Compare-and-swap guard: the project `revision` you last read. A stale value fails the edit instead of overwriting newer work."
+    });
+    let allow_unsafe = json!({
+        "type": "boolean",
+        "description": "Return the path even when the secret scan failed. Only for local viewing; never send such an image to a cloud model."
+    });
+    let empty = json!({ "type": "object", "properties": {}, "additionalProperties": false });
+    let read_only = annotations(true, false, true);
     json!([
         {
             "name": "reaper_list_projects",
+            "title": "List projects",
             "description": "List all saved Reaper video and screenshot projects on disk.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "inputSchema": empty,
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "count": { "type": "integer", "minimum": 0 },
+                    "projects": { "type": "array", "items": { "type": "object" } }
+                },
+                "required": ["count", "projects"]
+            },
+            "annotations": read_only
         },
         {
             "name": "reaper_get_project",
-            "description": "Load a Reaper project's full JSON metadata (timeline, zooms, cuts, chapters, backdrop, audio mix).",
+            "title": "Get project",
+            "description": "Load a Reaper project's full JSON metadata (timeline, zooms, cuts, chapters, backdrop, audio mix) and its current `revision`.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "project_id": { "type": "string" } },
+                "properties": { "project_id": project_id },
                 "required": ["project_id"]
-            }
+            },
+            "annotations": read_only
         },
         {
             "name": "reaper_patch_project",
-            "description": "Apply a structured edit patch (cuts, zooms, chapters, backdrop, transition, speed) to a video project.",
+            "title": "Patch video project",
+            "description": "Apply a structured edit patch (cuts, zooms, chapters, backdrop, transition, speed, frame, captions) to a video project.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "project_id": { "type": "string" },
-                    "patch": { "type": "object" },
-                    "expected_revision": { "type": "integer", "minimum": 0 }
+                    "project_id": video_id,
+                    "patch": { "type": "object", "description": "Fields to change, e.g. `cuts`, `trim_start_ms`, `trim_end_ms`, `zooms`, `chapters`, `backdrop`, `transition`, `frame`, `speed_ramps`, `captions`. Omitted fields stay as they are." },
+                    "expected_revision": expected_revision
                 },
                 "required": ["project_id", "patch"]
-            }
+            },
+            "annotations": annotations(false, true, false)
         },
         {
             "name": "reaper_analyze_silences",
-            "description": "Detect silent pauses and chapters in a recorded video project, optionally applying cuts.",
+            "title": "Find silences and chapters",
+            "description": "Detect silent pauses and chapters in a recorded video project, optionally applying the pauses as cuts (merged with existing cuts).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "project_id": { "type": "string" },
-                    "apply": { "type": "boolean" },
-                    "expected_revision": { "type": "integer", "minimum": 0 }
+                    "project_id": video_id,
+                    "apply": { "type": "boolean", "description": "Save the detected pauses as cuts (and chapters when the project has none). Default false: report only." },
+                    "expected_revision": expected_revision
                 },
                 "required": ["project_id"]
-            }
+            },
+            "annotations": annotations(false, false, true)
         },
         {
             "name": "reaper_render_contact_sheet",
-            "description": "Render a 3x2 visual contact sheet PNG for a video project and run a local OCR secret scan on it.",
+            "title": "Render contact sheet",
+            "description": "Render a grid contact sheet PNG of a video project (3x2 by default) and run a local OCR secret scan on it. The path is withheld when the scan finds a secret or cannot run, unless allow_unsafe is true.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "project_id": { "type": "string" },
-                    "cols": { "type": "integer" },
-                    "rows": { "type": "integer" }
+                    "project_id": video_id,
+                    "cols": { "type": "integer", "description": "Columns of sampled frames (1-6, default 3)." },
+                    "rows": { "type": "integer", "description": "Rows of sampled frames (1-4, default 2)." },
+                    "allow_unsafe": allow_unsafe
                 },
                 "required": ["project_id"]
-            }
+            },
+            "annotations": annotations(false, false, true)
         },
         {
             "name": "reaper_scan_secrets",
-            "description": "Run local Tesseract OCR + secret-pattern scan on an image path inside Reaper's media directory.",
-            "inputSchema": {
-                "type": "object",
-                "properties": { "image_path": { "type": "string" } },
-                "required": ["image_path"]
-            }
-        },
-        {
-            "name": "reaper_write_demo_script",
-            "description": "Agent-directed demos: write scripted cursor positions, clicks, and keystrokes directly into a video project's telemetry and regenerate auto-zooms.",
+            "title": "Scan image for secrets",
+            "description": "Run local Tesseract OCR and a secret-pattern scan on an image inside Reaper's media directory. Fails closed: an OCR error reports safe_for_cloud_vision false.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "project_id": { "type": "string" },
-                    "samples": { "type": "array" },
-                    "keystrokes": { "type": "array" },
-                    "zoom_scale": { "type": "number" },
-                    "expected_revision": { "type": "integer", "minimum": 0 }
+                    "image_path": { "type": "string", "description": "Absolute path of an image inside Reaper's media directory." }
+                },
+                "required": ["image_path"]
+            },
+            "annotations": read_only
+        },
+        {
+            "name": "reaper_write_demo_script",
+            "title": "Write demo script",
+            "description": "Agent-directed demos: write scripted cursor positions, clicks, and keystrokes into a video project's telemetry (replacing earlier scripted telemetry) and regenerate its auto-zooms.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_id": video_id,
+                    "samples": { "type": "array", "items": { "type": "object" }, "description": "Cursor samples `{t_ms, x, y, clicked?, button?}`; x and y are 0-1 fractions of the frame." },
+                    "keystrokes": { "type": "array", "items": { "type": "object" }, "description": "Keystroke events `{t_ms, label}` shown as on-screen keys." },
+                    "zoom_scale": { "type": "number", "description": "Zoom factor for the regenerated click zooms (default 2.0)." },
+                    "expected_revision": expected_revision
                 },
                 "required": ["project_id", "samples"]
-            }
+            },
+            "annotations": annotations(false, true, true)
         },
         {
             "name": "reaper_export_video",
+            "title": "Export video",
             "description": "Export a Reaper video project with the compositor and Studio audio mix. Set async:true to start in the background and poll via reaper_export_status.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "project_id": { "type": "string" },
-                    "preset": { "type": "string", "enum": ["share", "sharp", "showcase", "gif"] },
-                    "fps": { "type": "integer" },
-                    "max_height": { "type": "integer" },
-                    "max_size_mb": { "type": "number", "exclusiveMinimum": 0 },
-                    "output_name": { "type": "string" },
-                    "async": { "type": "boolean" },
-                    "expected_revision": { "type": "integer", "minimum": 0 }
+                    "project_id": video_id,
+                    "preset": { "type": "string", "enum": ["share", "sharp", "showcase", "gif"], "description": "Encoding preset (default share)." },
+                    "fps": { "type": "integer", "description": "Output frame rate (default: the recording's)." },
+                    "max_height": { "type": "integer", "description": "Largest output height in pixels." },
+                    "max_size_mb": { "type": "number", "exclusiveMinimum": 0, "description": "Target file size cap in megabytes." },
+                    "output_name": { "type": "string", "description": "Output file name (without directory)." },
+                    "async": { "type": "boolean", "description": "Start in the background and return at once (needs reaper-bridge)." },
+                    "expected_revision": expected_revision
                 },
                 "required": ["project_id"]
-            }
+            },
+            "annotations": annotations(false, false, false)
         },
         {
             "name": "reaper_transcribe",
-            "description": "Run local speech-to-text (voxtype / whisper-cli) on a video project and publish timed captions.",
+            "title": "Transcribe captions",
+            "description": "Run local speech-to-text (voxtype / whisper-cli) on a video project and publish timed captions, replacing its caption track.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "project_id": { "type": "string" } },
+                "properties": { "project_id": video_id },
                 "required": ["project_id"]
-            }
+            },
+            "annotations": annotations(false, true, true)
         },
         {
             "name": "reaper_auto_zoom",
-            "description": "Regenerate non-overlapping auto-zoom keyframes from recorded click telemetry.",
+            "title": "Generate auto-zooms",
+            "description": "Regenerate non-overlapping auto-zoom keyframes from recorded click telemetry, replacing the project's zooms.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "project_id": { "type": "string" },
-                    "scale": { "type": "number" },
-                    "expected_revision": { "type": "integer", "minimum": 0 }
+                    "project_id": video_id,
+                    "scale": { "type": "number", "description": "Zoom factor (1.2-4.0, default 1.65)." },
+                    "expected_revision": expected_revision
                 },
                 "required": ["project_id"]
-            }
+            },
+            "annotations": annotations(false, true, true)
         },
         {
             "name": "reaper_render_frame",
-            "description": "Extract a single frame PNG at t_ms from a video project and run a local fail-closed OCR secret scan.",
+            "title": "Render frame",
+            "description": "Extract a single frame PNG at t_ms from a video project and run a local fail-closed OCR secret scan. The path is withheld when the scan finds a secret or cannot run, unless allow_unsafe is true.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "project_id": { "type": "string" },
-                    "t_ms": { "type": "integer", "minimum": 0 }
+                    "project_id": video_id,
+                    "t_ms": { "type": "integer", "minimum": 0, "description": "Timestamp in milliseconds (default: the midpoint)." },
+                    "allow_unsafe": allow_unsafe
                 },
                 "required": ["project_id"]
-            }
+            },
+            "annotations": annotations(false, false, true)
         },
         {
             "name": "reaper_export_status",
+            "title": "Export status",
             "description": "Read current background export progress, outcome, or output path from reaper-bridge.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "inputSchema": empty,
+            "annotations": read_only
         },
         {
             "name": "reaper_export_cancel",
+            "title": "Cancel export",
             "description": "Cancel an active export running on reaper-bridge.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "inputSchema": empty,
+            "annotations": annotations(false, true, true)
         },
         {
             "name": "reaper_record_status",
+            "title": "Recording status",
             "description": "Read live recording, pause, and replay buffer status from reaper-bridge.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "inputSchema": empty,
+            "annotations": read_only
         },
         {
             "name": "reaper_inspect_capture",
+            "title": "Inspect capture",
             "description": "Inspect one capture in a single read: its .reapercap manifest (kind, media, dims, created_at) plus the OCR text, narrated notes, chapters and captions that go with it. `target` is a .reapercap file, a screenshot or video path, or a saved project id. With `write`, keeps a .reapercap manifest beside the media.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "target": { "type": "string" },
-                    "write": { "type": "boolean" }
+                    "target": { "type": "string", "description": "A .reapercap file, a screenshot or video path, or a saved project id." },
+                    "write": { "type": "boolean", "description": "Write a .reapercap manifest beside the media when it has none (default false)." }
                 },
                 "required": ["target"]
-            }
+            },
+            "annotations": annotations(false, false, true)
         },
         {
             "name": "reaper_add_note",
+            "title": "Add note",
             "description": "Drop a timestamped chapter, note, todo or marker into the take recording now (at its current moment), or into a saved recording with project_id and ts_ms.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "text": { "type": "string" },
-                    "kind": { "type": "string", "enum": ["chapter", "note", "todo", "marker"] },
-                    "project_id": { "type": "string" },
-                    "ts_ms": { "type": "integer", "minimum": 0 }
+                    "text": { "type": "string", "description": "The note's text." },
+                    "kind": { "type": "string", "enum": ["chapter", "note", "todo", "marker"], "description": "What the note is (default note)." },
+                    "project_id": { "type": "string", "description": "A saved recording to annotate instead of the live take." },
+                    "ts_ms": { "type": "integer", "minimum": 0, "description": "Timestamp in the saved recording, in milliseconds." }
                 }
-            }
+            },
+            "annotations": annotations(false, false, false)
         },
         {
             "name": "reaper_list_notes",
+            "title": "List notes",
             "description": "List the narrated notes and chapter markers of the take recording now, or of a saved recording by project_id.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "project_id": { "type": "string" } }
-            }
+                "properties": {
+                    "project_id": { "type": "string", "description": "A saved recording; omit for the live take." }
+                }
+            },
+            "annotations": read_only
         }
     ])
 }
@@ -868,8 +976,10 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 return Err("project is not a video project".into());
             };
             let res = render_contact_sheet_and_scan(&vp, cols, rows)?;
+            let allow_unsafe = args["allow_unsafe"].as_bool().unwrap_or(false);
             Ok(json!({
-                "contact_sheet_path": res.sheet_path.to_string_lossy(),
+                "contact_sheet_path": released_path(&res.sheet_path, res.safe_for_cloud_vision, allow_unsafe),
+                "withheld": !res.safe_for_cloud_vision && !allow_unsafe,
                 "sampled_frames": res.sampled_frames,
                 "scan_scope": "sampled_frames_only",
                 "secret_warnings": res.findings,
@@ -902,8 +1012,10 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 BridgeCall::Unavailable => reaper_core::export::extract_source_frame(&vp, t_ms)?,
             };
             let (findings, scan_error, safe) = scan_image_fail_closed("tesseract", &frame_path);
+            let allow_unsafe = args["allow_unsafe"].as_bool().unwrap_or(false);
             Ok(json!({
-                "frame_path": frame_path.to_string_lossy(),
+                "frame_path": released_path(&frame_path, safe, allow_unsafe),
+                "withheld": !safe && !allow_unsafe,
                 "t_ms": t_ms,
                 "composited": false,
                 "note": "the recording's own frame, before framing, zooms, camera and captions",
@@ -1256,75 +1368,234 @@ fn run_inspect_cli(args: &[String]) -> i32 {
     }
 }
 
-fn handle_rpc(req: &RpcRequest) -> Option<Value> {
-    let id = req.id.clone()?;
-    let result = match req.method.as_str() {
-        "initialize" => Ok(json!({
-            "protocolVersion": "2025-03-26",
-            "capabilities": {
-                "tools": {},
-                "resources": {},
-                "prompts": {}
-            },
-            "serverInfo": {
-                "name": "reaper-mcp",
-                "version": env!("CARGO_PKG_VERSION"),
-            }
-        })),
+/// Protocol revisions this server speaks, newest first.
+const SUPPORTED_PROTOCOL_VERSIONS: [&str; 4] =
+    ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// The client's requested revision when this server speaks it, else the newest one.
+fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
+    requested
+        .and_then(|r| SUPPORTED_PROTOCOL_VERSIONS.iter().find(|v| **v == r))
+        .copied()
+        .unwrap_or(SUPPORTED_PROTOCOL_VERSIONS[0])
+}
+
+const INSTRUCTIONS: &str = "Reaper is a local screen capture and video studio. \
+Start read-only: the `reaper://projects` resource or `reaper_list_projects` lists saved \
+projects, and `reaper_inspect_capture` reads one capture (manifest, OCR text, notes, \
+chapters, captions) without changing it. Frames and contact sheets are OCR-scanned for \
+secrets locally before their path is returned; a path that fails the scan (or whose scan \
+cannot run) comes back null, so never pass `allow_unsafe: true` for an image bound for a \
+cloud vision model. Edits are compare-and-swap: read the project's `revision`, pass it as \
+`expected_revision`, and on a stale-revision error re-read and retry. Long exports run \
+with `async: true` and are polled with `reaper_export_status`.";
+
+fn initialize_result(params: &Value) -> Value {
+    json!({
+        "protocolVersion": negotiate_protocol_version(params["protocolVersion"].as_str()),
+        "capabilities": {
+            "tools": { "listChanged": false },
+            "resources": { "subscribe": false, "listChanged": false },
+            "prompts": { "listChanged": false }
+        },
+        "serverInfo": {
+            "name": "reaper-mcp",
+            "title": "Reaper capture & video studio",
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+        "instructions": INSTRUCTIONS,
+    })
+}
+
+/// A tool's result as MCP `structuredContent`, which must be a JSON object: a project list
+/// becomes `{count, projects}`, any other array `{count, items}` and a scalar `{value}`.
+fn structured_result(name: &str, value: Value) -> Value {
+    match value {
+        Value::Object(_) => value,
+        Value::Array(items) => {
+            let key = if name == "reaper_list_projects" {
+                "projects"
+            } else {
+                "items"
+            };
+            json!({ "count": items.len(), key: items })
+        }
+        other => json!({ "value": other }),
+    }
+}
+
+fn is_known_tool(name: &str) -> bool {
+    tool_definitions()
+        .as_array()
+        .is_some_and(|tools| tools.iter().any(|t| t["name"] == name))
+}
+
+fn tools_call(params: &Value) -> Result<Value, RpcError> {
+    let name = params["name"]
+        .as_str()
+        .ok_or((INVALID_PARAMS, "tools/call needs a tool `name`".to_string()))?;
+    if !is_known_tool(name) {
+        return Err((INVALID_PARAMS, format!("Unknown tool: {name}")));
+    }
+    let args = match params.get("arguments") {
+        None | Some(Value::Null) => json!({}),
+        Some(args @ Value::Object(_)) => args.clone(),
+        Some(_) => {
+            return Err((
+                INVALID_PARAMS,
+                "tool `arguments` must be a JSON object".to_string(),
+            ))
+        }
+    };
+    Ok(tool_result(name, call_tool(name, &args)))
+}
+
+/// A `tools/call` result: a success carries `structuredContent` (always an object) and the
+/// same JSON as text; a runtime failure is `isError` with its message.
+fn tool_result(name: &str, outcome: Result<Value, String>) -> Value {
+    match outcome {
+        Ok(value) => {
+            let structured = structured_result(name, value);
+            json!({
+                "content": [{
+                    "type": "text",
+                    "text": serde_json::to_string_pretty(&structured).unwrap_or_default(),
+                }],
+                "structuredContent": structured,
+                "isError": false,
+            })
+        }
+        Err(msg) => json!({
+            "isError": true,
+            "content": [{ "type": "text", "text": msg }]
+        }),
+    }
+}
+
+fn dispatch(method: &str, params: &Value) -> Result<Value, RpcError> {
+    match method {
+        "initialize" => Ok(initialize_result(params)),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+        "tools/call" => tools_call(params),
         "resources/list" => Ok(json!({ "resources": resource_definitions() })),
         "resources/templates/list" => {
             Ok(json!({ "resourceTemplates": resource_template_definitions() }))
         }
         "resources/read" => {
-            let uri = req.params["uri"].as_str().unwrap_or("");
-            read_resource(uri).map_err(|msg| (-32602, msg))
+            let uri = params["uri"].as_str().ok_or((
+                INVALID_PARAMS,
+                "resources/read needs a string `uri`".to_string(),
+            ))?;
+            read_resource(uri)
         }
         "prompts/list" => Ok(json!({ "prompts": prompt_definitions() })),
         "prompts/get" => {
-            let name = req.params["name"].as_str().unwrap_or("");
-            let args = &req.params["arguments"];
-            get_prompt(name, args).map_err(|msg| (-32602, msg))
+            let name = params["name"].as_str().ok_or((
+                INVALID_PARAMS,
+                "prompts/get needs a prompt `name`".to_string(),
+            ))?;
+            get_prompt(name, &params["arguments"]).map_err(|msg| (INVALID_PARAMS, msg))
         }
-        "tools/call" => {
-            let name = req.params["name"].as_str().unwrap_or("");
-            let args = &req.params["arguments"];
-            match call_tool(name, args) {
-                Ok(val) => Ok(json!({
-                    "content": [{
-                        "type": "text",
-                        "text": serde_json::to_string_pretty(&val).unwrap_or_default(),
-                    }]
-                })),
-                Err(msg) => Ok(json!({
-                    "isError": true,
-                    "content": [{ "type": "text", "text": msg }]
-                })),
-            }
-        }
-        _ => Err((-32601, format!("method not found: {}", req.method))),
-    };
+        _ => Err((METHOD_NOT_FOUND, format!("Method not found: {method}"))),
+    }
+}
 
-    Some(match result {
-        Ok(res) => json!({ "jsonrpc": "2.0", "id": id, "result": res }),
-        Err((code, msg)) => {
-            json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": msg } })
-        }
+fn rpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message.into() } })
+}
+
+/// Answers one request. A notification (no `id`) is accepted and answered with nothing.
+fn handle_rpc(req: &RpcRequest) -> Option<Value> {
+    let id = req.id.clone()?;
+    let params = if req.params.is_null() {
+        json!({})
+    } else {
+        req.params.clone()
+    };
+    Some(match dispatch(&req.method, &params) {
+        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        Err((code, msg)) => rpc_error(id, code, msg),
     })
 }
 
+/// Validates one JSON-RPC 2.0 message and answers it. Notifications and stray responses
+/// (a `result` or `error` with no `method`) get no reply; anything malformed gets `-32600`.
+fn handle_message(msg: &Value) -> Option<Value> {
+    let Some(obj) = msg.as_object() else {
+        return Some(rpc_error(
+            Value::Null,
+            INVALID_REQUEST,
+            "Invalid request: not an object",
+        ));
+    };
+    if !obj.contains_key("method") && (obj.contains_key("result") || obj.contains_key("error")) {
+        return None;
+    }
+    let id = match obj.get("id") {
+        None => None,
+        Some(id @ (Value::String(_) | Value::Number(_) | Value::Null)) => Some(id.clone()),
+        Some(_) => {
+            return Some(rpc_error(
+                Value::Null,
+                INVALID_REQUEST,
+                "Invalid request: `id` must be a string, number or null",
+            ))
+        }
+    };
+    let reply_id = id.clone().unwrap_or(Value::Null);
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(rpc_error(
+            reply_id,
+            INVALID_REQUEST,
+            "Invalid request: `jsonrpc` must be \"2.0\"",
+        ));
+    }
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        return Some(rpc_error(
+            reply_id,
+            INVALID_REQUEST,
+            "Invalid request: `method` must be a string",
+        ));
+    };
+    let params = match obj.get("params") {
+        None => Value::Null,
+        Some(p @ (Value::Object(_) | Value::Array(_))) => p.clone(),
+        Some(_) => {
+            return Some(rpc_error(
+                reply_id,
+                INVALID_REQUEST,
+                "Invalid request: `params` must be an object or array",
+            ))
+        }
+    };
+    handle_rpc(&RpcRequest {
+        jsonrpc: "2.0".into(),
+        id,
+        method: method.to_string(),
+        params,
+    })
+}
+
+/// Answers one line: a message or a batch. An empty batch is invalid; a batch of only
+/// notifications gets no reply.
 fn handle_rpc_line(trimmed: &str) -> Option<Value> {
-    match serde_json::from_str::<RpcRequest>(trimmed) {
-        Ok(req) => handle_rpc(&req),
-        Err(e) => Some(json!({
-            "jsonrpc": "2.0",
-            "id": Value::Null,
-            "error": {
-                "code": -32700,
-                "message": format!("parse error: {e}"),
-            }
-        })),
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::Array(batch)) if batch.is_empty() => Some(rpc_error(
+            Value::Null,
+            INVALID_REQUEST,
+            "Invalid request: empty batch",
+        )),
+        Ok(Value::Array(batch)) => {
+            let replies: Vec<Value> = batch.iter().filter_map(handle_message).collect();
+            (!replies.is_empty()).then_some(Value::Array(replies))
+        }
+        Ok(msg) => handle_message(&msg),
+        Err(e) => Some(rpc_error(
+            Value::Null,
+            PARSE_ERROR,
+            format!("Parse error: {e}"),
+        )),
     }
 }
 
@@ -1369,6 +1640,14 @@ mod tests {
         assert_eq!(findings[2].kind, "gitlab_pat");
         assert_eq!(findings[3].kind, "huggingface_token");
         assert_eq!(findings[4].kind, "private_key_pem");
+    }
+
+    #[test]
+    fn unsafe_image_path_is_withheld_unless_allowed() {
+        let path = Path::new("/tmp/frame.png");
+        assert_eq!(released_path(path, true, false), json!("/tmp/frame.png"));
+        assert_eq!(released_path(path, false, false), Value::Null);
+        assert_eq!(released_path(path, false, true), json!("/tmp/frame.png"));
     }
 
     #[test]
@@ -1442,6 +1721,265 @@ mod tests {
         })
         .unwrap();
         assert_eq!(prompts["result"]["prompts"].as_array().unwrap().len(), 2);
+    }
+
+    fn rpc(line: Value) -> Value {
+        handle_rpc_line(&line.to_string()).expect("a reply")
+    }
+
+    #[test]
+    fn initialize_negotiates_the_protocol_and_describes_the_server() {
+        for v in SUPPORTED_PROTOCOL_VERSIONS {
+            let r = rpc(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": v, "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}));
+            assert_eq!(r["result"]["protocolVersion"], v);
+        }
+        let r = rpc(json!({"jsonrpc": "2.0", "id": "a", "method": "initialize",
+            "params": {"protocolVersion": "1999-01-01"}}));
+        let result = &r["result"];
+        assert_eq!(r["id"], "a");
+        assert_eq!(result["protocolVersion"], "2025-11-25");
+        assert_eq!(
+            result["serverInfo"]["title"],
+            "Reaper capture & video studio"
+        );
+        assert_eq!(result["capabilities"]["tools"]["listChanged"], false);
+        assert_eq!(result["capabilities"]["resources"]["subscribe"], false);
+        assert_eq!(result["capabilities"]["resources"]["listChanged"], false);
+        assert_eq!(result["capabilities"]["prompts"]["listChanged"], false);
+        let instructions = result["instructions"].as_str().unwrap();
+        for needle in [
+            "reaper_inspect_capture",
+            "reaper://projects",
+            "expected_revision",
+            "secret",
+        ] {
+            assert!(
+                instructions.contains(needle),
+                "instructions mention {needle}"
+            );
+        }
+        let bare = rpc(json!({"jsonrpc": "2.0", "id": 2, "method": "initialize"}));
+        assert_eq!(bare["result"]["protocolVersion"], "2025-11-25");
+    }
+
+    #[test]
+    fn notifications_and_stray_responses_get_no_reply() {
+        for line in [
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 3, "reason": "x"}}),
+            json!({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "reaper_export_cancel"}}),
+            json!({"jsonrpc": "2.0", "id": 9, "result": {}}),
+            json!({"jsonrpc": "2.0", "id": 9, "error": {"code": -1, "message": "x"}}),
+        ] {
+            assert_eq!(handle_rpc_line(&line.to_string()), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn batches_answer_each_request_and_skip_notifications() {
+        let r = rpc(json!([
+            {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "nope"},
+            7
+        ]));
+        let replies = r.as_array().unwrap();
+        assert_eq!(replies.len(), 3);
+        assert_eq!(replies[0]["id"], 1);
+        assert_eq!(replies[0]["result"], json!({}));
+        assert_eq!(replies[1]["error"]["code"], -32601);
+        assert_eq!(replies[2]["error"]["code"], -32600);
+        let empty = rpc(json!([]));
+        assert_eq!(empty["error"]["code"], -32600);
+        assert!(empty["id"].is_null());
+        let quiet = json!([{"jsonrpc": "2.0", "method": "notifications/initialized"}]);
+        assert_eq!(handle_rpc_line(&quiet.to_string()), None);
+    }
+
+    #[test]
+    fn malformed_requests_are_invalid_requests() {
+        let cases = [
+            (json!({"id": 1, "method": "ping"}), json!(1)),
+            (
+                json!({"jsonrpc": "1.0", "id": 1, "method": "ping"}),
+                json!(1),
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": {"x": 1}, "method": "ping"}),
+                Value::Null,
+            ),
+            (
+                json!({"jsonrpc": "2.0", "id": [1], "method": "ping"}),
+                Value::Null,
+            ),
+            (json!({"jsonrpc": "2.0", "id": 1, "method": 5}), json!(1)),
+            (json!({"jsonrpc": "2.0", "id": 1}), json!(1)),
+            (
+                json!({"jsonrpc": "2.0", "id": 1, "method": "ping", "params": "x"}),
+                json!(1),
+            ),
+            (json!("ping"), Value::Null),
+        ];
+        for (msg, id) in cases {
+            let r = rpc(msg.clone());
+            assert_eq!(r["jsonrpc"], "2.0");
+            assert_eq!(r["error"]["code"], -32600, "{msg}");
+            assert_eq!(r["id"], id, "{msg}");
+        }
+        let null_id = rpc(json!({"jsonrpc": "2.0", "id": null, "method": "ping"}));
+        assert!(null_id["id"].is_null());
+        assert_eq!(null_id["result"], json!({}));
+    }
+
+    #[test]
+    fn bad_params_are_protocol_errors_not_tool_errors() {
+        let call = |params: Value| {
+            rpc(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}))
+        };
+        assert_eq!(call(json!({}))["error"]["code"], -32602);
+        assert_eq!(call(json!({"name": 3}))["error"]["code"], -32602);
+        let unknown = call(json!({"name": "reaper_delete_everything"}));
+        assert_eq!(unknown["error"]["code"], -32602);
+        assert!(
+            unknown.get("result").is_none(),
+            "an unknown tool is not isError"
+        );
+        let bad_args = call(json!({"name": "reaper_get_project", "arguments": [1]}));
+        assert_eq!(bad_args["error"]["code"], -32602);
+        let bad_args = call(json!({"name": "reaper_get_project", "arguments": "x"}));
+        assert_eq!(bad_args["error"]["code"], -32602);
+
+        let read = |params: Value| {
+            rpc(json!({"jsonrpc": "2.0", "id": 2, "method": "resources/read", "params": params}))
+        };
+        assert_eq!(read(json!({}))["error"]["code"], -32602);
+        assert_eq!(read(json!({"uri": 4}))["error"]["code"], -32602);
+        assert_eq!(
+            read(json!({"uri": "reaper://nope"}))["error"]["code"],
+            -32002
+        );
+        assert_eq!(
+            read(json!({"uri": "file:///etc/passwd"}))["error"]["code"],
+            -32002
+        );
+
+        let prompt = |params: Value| {
+            rpc(json!({"jsonrpc": "2.0", "id": 3, "method": "prompts/get", "params": params}))
+        };
+        assert_eq!(prompt(json!({}))["error"]["code"], -32602);
+        assert_eq!(prompt(json!({"name": "nope"}))["error"]["code"], -32602);
+        let ok = prompt(json!({"name": "polish-product-demo", "arguments": {"project_id": "p1"}}));
+        assert!(ok["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("p1"));
+    }
+
+    #[test]
+    fn a_missing_project_resource_is_resource_not_found() {
+        let dir = std::env::temp_dir().join(format!(
+            "reaper-mcp-res-{}-{}",
+            std::process::id(),
+            new_id("t")
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let uri = "reaper://projects/missing/brief";
+        let (code, msg) = load_resource_video(&dir, "missing", uri).unwrap_err();
+        assert_eq!(code, -32002);
+        assert!(msg.contains(uri));
+        let (code, _) = load_resource_video(&dir, "../escape", uri).unwrap_err();
+        assert_eq!(code, -32002);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn every_tool_has_a_title_annotations_and_described_properties() {
+        let tools = tool_definitions();
+        let tools = tools.as_array().unwrap();
+        assert_eq!(tools.len(), 17);
+        let read_only = [
+            "reaper_list_projects",
+            "reaper_get_project",
+            "reaper_scan_secrets",
+            "reaper_export_status",
+            "reaper_record_status",
+            "reaper_list_notes",
+        ];
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap();
+            assert!(
+                !tool["title"].as_str().unwrap_or("").is_empty(),
+                "{name} title"
+            );
+            assert_eq!(tool["inputSchema"]["type"], "object", "{name}");
+            let a = &tool["annotations"];
+            for hint in [
+                "readOnlyHint",
+                "destructiveHint",
+                "idempotentHint",
+                "openWorldHint",
+            ] {
+                assert!(a[hint].is_boolean(), "{name} {hint}");
+            }
+            assert_eq!(a["openWorldHint"], false, "{name}");
+            let ro = read_only.contains(&name);
+            assert_eq!(a["readOnlyHint"], ro, "{name}");
+            if ro {
+                assert_eq!(a["destructiveHint"], false, "{name}");
+                assert_eq!(a["idempotentHint"], true, "{name}");
+            }
+            for (prop, schema) in tool["inputSchema"]["properties"].as_object().unwrap() {
+                assert!(
+                    schema["description"].is_string(),
+                    "{name}.{prop} description"
+                );
+            }
+        }
+        let inspect = tools
+            .iter()
+            .find(|t| t["name"] == "reaper_inspect_capture")
+            .unwrap();
+        assert_eq!(
+            inspect["annotations"],
+            json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false})
+        );
+    }
+
+    #[test]
+    fn structured_content_is_always_an_object() {
+        let list = tool_result(
+            "reaper_list_projects",
+            Ok(json!([{"id": "a"}, {"id": "b"}])),
+        );
+        assert_eq!(list["isError"], false);
+        assert_eq!(
+            list["structuredContent"],
+            json!({"count": 2, "projects": [{"id": "a"}, {"id": "b"}]})
+        );
+        let text: Value =
+            serde_json::from_str(list["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(text, list["structuredContent"]);
+
+        let obj = tool_result("reaper_get_project", Ok(json!({"id": "a", "revision": 3})));
+        assert_eq!(obj["structuredContent"], json!({"id": "a", "revision": 3}));
+        assert_eq!(obj["content"][0]["type"], "text");
+
+        let notes = tool_result("reaper_list_notes", Ok(json!([1, 2, 3])));
+        assert_eq!(
+            notes["structuredContent"],
+            json!({"count": 3, "items": [1, 2, 3]})
+        );
+        let scalar = tool_result("reaper_export_cancel", Ok(json!(true)));
+        assert_eq!(scalar["structuredContent"], json!({"value": true}));
+        for r in [&list, &obj, &notes, &scalar] {
+            assert!(r["structuredContent"].is_object());
+        }
+
+        let err = tool_result("reaper_get_project", Err("project_id required".into()));
+        assert_eq!(err["isError"], true);
+        assert_eq!(err["content"][0]["text"], "project_id required");
+        assert!(err.get("structuredContent").is_none());
     }
 
     #[test]

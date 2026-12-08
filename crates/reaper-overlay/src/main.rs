@@ -1,4 +1,5 @@
 mod bridge_client;
+mod fixed_thumb;
 mod fonts;
 mod freeze_shot;
 mod glass;
@@ -1076,6 +1077,25 @@ fn close_on_click(btn: &Button, win: &ApplicationWindow) {
 }
 
 /// Floating preview of one capture; a recording shows its poster with an Open in Studio action.
+const PIN_W: i32 = 420;
+const PIN_H: i32 = 260;
+
+/// A GPU texture of a decoded pixbuf.
+fn pixbuf_texture(pb: &gtk4::gdk_pixbuf::Pixbuf) -> gdk::Texture {
+    gdk::MemoryTexture::new(
+        pb.width(),
+        pb.height(),
+        if pb.has_alpha() {
+            gdk::MemoryFormat::R8g8b8a8
+        } else {
+            gdk::MemoryFormat::R8g8b8
+        },
+        &pb.read_pixel_bytes(),
+        usize::try_from(pb.rowstride()).unwrap_or(0),
+    )
+    .upcast()
+}
+
 pub(crate) fn open_floating_pin(app: &Application, image: &Path, is_video: bool) {
     let Some(monitor) = recording_overlay_monitor() else {
         return;
@@ -1140,14 +1160,58 @@ pub(crate) fn open_floating_pin(app: &Application, image: &Path, is_video: bool)
     frame.set_overflow(Overflow::Hidden);
     let pic = Picture::new();
     pic.set_content_fit(ContentFit::Contain);
-    pic.set_size_request(420, 260);
+    pic.set_can_shrink(true);
+    pic.set_size_request(PIN_W, PIN_H);
     frame.append(&pic);
     body.append(&frame);
-    let weak = pic.downgrade();
-    pins_tray::load_texture(image.to_path_buf(), 960, 600, move |texture| {
-        if let Some(pic) = weak.upgrade() {
-            pic.set_paintable(texture.as_ref());
-        }
+    let drag_image: Rc<RefCell<Option<gtk4::gdk_pixbuf::Pixbuf>>> = Rc::new(RefCell::new(None));
+    let dims = gtk4::gdk_pixbuf::Pixbuf::file_info(image).map_or((16, 10), |(_, w, h)| (w, h));
+    let drag_size = toast::thumb_size(dims.0, dims.1);
+    {
+        let weak = pic.downgrade();
+        let drag_image = Rc::clone(&drag_image);
+        pins_tray::load_pixbuf(image.to_path_buf(), PIN_W * 2, PIN_H * 2, move |pb| {
+            let Some(pb) = pb else {
+                return;
+            };
+            if !is_video {
+                *drag_image.borrow_mut() = pb.scale_simple(
+                    drag_size.0 * 2,
+                    drag_size.1 * 2,
+                    gtk4::gdk_pixbuf::InterpType::Bilinear,
+                );
+            }
+            if let Some(pic) = weak.upgrade() {
+                let (w, h) = fixed_thumb::fit_within(pb.width(), pb.height(), PIN_W, PIN_H);
+                let texture = pixbuf_texture(&pb);
+                pic.set_paintable(Some(&fixed_thumb::FixedThumb::new(&texture, w, h)));
+            }
+        });
+    }
+    if !is_video {
+        frame.set_cursor_from_name(Some("grab"));
+        frame.add_controller(toast::capture_drag_source(
+            image.to_path_buf(),
+            Rc::clone(&drag_image),
+            drag_size,
+            {
+                let frame = frame.downgrade();
+                move |active| {
+                    if let Some(f) = frame.upgrade() {
+                        if active {
+                            f.add_css_class("is-dragging");
+                        } else {
+                            f.remove_css_class("is-dragging");
+                        }
+                    }
+                }
+            },
+            |_| {},
+        ));
+    }
+    win.connect_close_request(move |_| {
+        drag_image.borrow_mut().take();
+        glib::Propagation::Proceed
     });
 
     let surface = GtkBox::new(Orientation::Vertical, 0);
