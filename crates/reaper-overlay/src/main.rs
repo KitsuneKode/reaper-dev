@@ -1144,7 +1144,10 @@ pub(crate) fn open_floating_pin(app: &Application, image: &Path, is_video: bool)
         }
     });
 
-    win.set_child(Some(&glass::glass_surface(&body, 16.0, &theme_cell())));
+    let surface = GtkBox::new(Orientation::Vertical, 0);
+    surface.add_css_class("shot-pin-surface");
+    surface.append(&body);
+    win.set_child(Some(&surface));
     win.present();
 }
 
@@ -6161,8 +6164,8 @@ mod proof {
         let (wx, wy) = (QA_PAD, y);
         let (cw, ch) = CANVAS;
         cr.save()?;
-        glass::rounded_rect(cr, wx + 0.5, wy + 0.5, cw - 1.0, ch - 1.0, 12.0);
-        cr.set_source_rgba(0.0, 0.0, 0.0, if light { 0.06 } else { 0.32 });
+        glass::rounded_rect(cr, wx, wy, cw, ch, 10.0);
+        quick_annotate::well_fill(theme).set(cr);
         cr.fill_preserve()?;
         cr.clip();
         let s = (cw / f64::from(shot.width())).min(ch / f64::from(shot.height()));
@@ -6174,11 +6177,11 @@ mod proof {
         cr.source().set_filter(cairo::Filter::Best);
         cr.paint()?;
         cr.restore()?;
-        glass::rounded_rect(cr, wx + 0.5, wy + 0.5, cw - 1.0, ch - 1.0, 12.0);
+        glass::rounded_rect(cr, wx + 0.5, wy + 0.5, cw - 1.0, ch - 1.0, 10.0);
         if light {
-            cr.set_source_rgba(0.0, 0.0, 0.0, 0.10);
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.08);
         } else {
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.10);
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.08);
         }
         cr.set_line_width(1.0);
         cr.stroke()?;
@@ -6286,14 +6289,29 @@ mod proof {
         Ok(())
     }
 
-    /// The Quick-Annotate window as `quick_annotate::open` builds it: glass, the top bar,
-    /// the preview well and the bottom toolbar.
+    /// The Quick-Annotate window as `quick_annotate::open` builds it: the opaque studio
+    /// surface (`.qa-surface`), the top bar, the preview well and the bottom toolbar.
     fn quick_annotate_frame(
         cr: &cairo::Context,
         theme: GlassTheme,
         shot: &cairo::ImageSurface,
     ) -> Res {
-        glass::draw_glass_panel(cr, QA_W, qa_height(), 22.0, theme)?;
+        let (fill, line) = match theme {
+            GlassTheme::Light => (
+                Rgba::rgb8(0xf4, 0xf4, 0xf6, 1.0),
+                Rgba::new(0.0, 0.0, 0.0, 0.08),
+            ),
+            GlassTheme::Dark => (
+                Rgba::rgb8(0x11, 0x12, 0x16, 1.0),
+                Rgba::new(1.0, 1.0, 1.0, 0.08),
+            ),
+        };
+        glass::rounded_rect(cr, 0.5, 0.5, QA_W - 1.0, qa_height() - 1.0, 12.0);
+        fill.set(cr);
+        cr.fill_preserve()?;
+        line.set(cr);
+        cr.set_line_width(1.0);
+        cr.stroke()?;
         top_bar(cr, theme, shot)?;
         let well_y = QA_PAD + QA_TOP + QA_GAP;
         well(cr, theme, shot, well_y)?;

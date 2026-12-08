@@ -523,6 +523,16 @@ tooltip.background {
   padding: 8px;
 }
 
+.shot-pin-surface .shot-toast-thumb {
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background-color: #0b0c0f;
+}
+
+.theme-light .shot-pin-surface .shot-toast-thumb {
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  background-color: #e8eaef;
+}
+
 .shot-chip {
   padding: 8px 15px 8px 12px;
   font-size: 12px;
@@ -821,7 +831,42 @@ tooltip.background {
   border: 1px solid rgba(255, 255, 255, 0.30);
 }
 
-/* Quick-Annotate: one glass frame, a preview well painted in Cairo, a bottom toolbar */
+/* Quick-Annotate: one opaque studio surface, a preview well painted in Cairo, a bottom
+   toolbar. The screenshot is the only thing with colour: no glass, no gloss, no wallpaper
+   showing through, and nothing repainted in software while the window resizes. */
+.qa-surface,
+.shot-pin-surface {
+  background-color: #111216;
+  background-image: none;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 12px;
+  box-shadow: none;
+}
+
+.theme-light .qa-surface,
+.theme-light .shot-pin-surface {
+  background-color: #f4f4f6;
+  border: 1px solid rgba(0, 0, 0, 0.08);
+}
+
+/* Maximized: edge to edge, square, the well running the full width between the bars */
+.reaper-annotate-window.is-maximized .qa-surface {
+  border: none;
+  border-radius: 0;
+}
+
+.reaper-annotate-window.is-maximized .qa-body {
+  padding: 0;
+}
+
+.reaper-annotate-window.is-maximized .qa-topbar {
+  padding: 8px 12px 4px 12px;
+}
+
+.reaper-annotate-window.is-maximized .qa-toolbar {
+  padding: 0 12px 8px 12px;
+}
+
 .qa-stage {
   opacity: 1;
   transform: translate(0px, 0px) scale(1);
@@ -855,7 +900,11 @@ tooltip.background {
 }
 
 .qa-canvas {
-  border-radius: 14px;
+  border-radius: 10px;
+}
+
+.reaper-annotate-window.is-maximized .qa-canvas {
+  border-radius: 0;
 }
 
 .qa-toolbar {
@@ -894,11 +943,11 @@ tooltip.background {
 
 /* The status pill over the bottom of the preview: messages and hints, never cut short */
 .qa-status {
-  background-color: rgba(18, 18, 22, 0.92);
-  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.11) 0%, rgba(255, 255, 255, 0.0) 50%);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  border-radius: 14px;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.20), 0 4px 14px rgba(0, 0, 0, 0.28);
+  background-color: #16181d;
+  background-image: none;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 12px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.24);
   padding: 5px 12px;
   font-size: 12px;
   font-weight: 500;
@@ -906,20 +955,20 @@ tooltip.background {
 }
 
 .theme-light .qa-status {
-  background-color: rgba(252, 252, 254, 0.97);
+  background-color: #ffffff;
   background-image: none;
-  border: 1px solid rgba(0, 0, 0, 0.12);
-  box-shadow: inset 0 1px 0 #ffffff, 0 4px 14px rgba(0, 0, 0, 0.14);
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.10);
   color: rgba(10, 12, 16, 0.86);
 }
 
 /* The shortcut sheet (?): one calm card over the preview, keys as small raised caps */
 .qa-keys {
-  background-color: rgba(18, 18, 22, 0.94);
-  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.08) 0%, rgba(255, 255, 255, 0.0) 40%);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  border-radius: 16px;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 12px 32px rgba(0, 0, 0, 0.34);
+  background-color: #16181d;
+  background-image: none;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 12px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.32);
   padding: 16px 20px;
 }
 
@@ -949,10 +998,10 @@ tooltip.background {
 }
 
 .theme-light .qa-keys {
-  background-color: rgba(252, 252, 254, 0.98);
+  background-color: #ffffff;
   background-image: none;
-  border: 1px solid rgba(0, 0, 0, 0.10);
-  box-shadow: inset 0 1px 0 #ffffff, 0 12px 32px rgba(0, 0, 0, 0.16);
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.12);
 }
 
 .theme-light .qa-keys-title {

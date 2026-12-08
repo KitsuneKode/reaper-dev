@@ -44,6 +44,9 @@ const PAD: f64 = 12.0;
 const TOOLBAR_H: f64 = 46.0;
 const TOPBAR_H: f64 = 44.0;
 const WELL_RADIUS: f64 = 10.0;
+/// How long the preview waits after the last resize, zoom or pan tick before it repaints
+/// the picture at full quality.
+const SETTLE: Duration = Duration::from_millis(120);
 const HISTORY_CAP: usize = 200;
 /// Arrow-key nudges of one mark that follow each other this closely are one undo step.
 const NUDGE_BURST: Duration = Duration::from_millis(500);
@@ -2036,6 +2039,26 @@ fn inserted_surface(pixels: &Inserted) -> Result<cairo::ImageSurface, cairo::Err
     })
 }
 
+/// Drops this thread's cached surfaces of placed pictures no mark holds any more.
+fn prune_inserted_surfaces() {
+    INSERTED.with(|cache| {
+        cache
+            .borrow_mut()
+            .retain(|(weak, _)| weak.strong_count() > 0);
+    });
+}
+
+/// Drops every cached placed-picture surface on this thread: an export draws each once, so
+/// a worker thread keeps nothing after it.
+fn release_inserted_surfaces() {
+    INSERTED.with(|cache| cache.borrow_mut().clear());
+}
+
+#[cfg(test)]
+fn inserted_surfaces_cached() -> usize {
+    INSERTED.with(|cache| cache.borrow().len())
+}
+
 /// A placed picture stretched over `area`, smoothly filtered.
 fn draw_inserted(cr: &cairo::Context, area: Area, pixels: &Inserted) -> Result<(), cairo::Error> {
     if area.w < 0.5 || area.h < 0.5 {
@@ -2145,9 +2168,13 @@ fn render_pixels(img: &Image, snap: &Snapshot, with_marks: bool) -> Result<cairo
     {
         let cr = cairo::Context::new(&full)?;
         let unit = mark_unit(img, snap);
-        for mark in snap.marks.iter().filter(|m| with_marks || m.is_burned()) {
-            draw_mark(&cr, mark, unit)?;
-        }
+        let drawn = snap
+            .marks
+            .iter()
+            .filter(|m| with_marks || m.is_burned())
+            .try_for_each(|mark| draw_mark(&cr, mark, unit));
+        release_inserted_surfaces();
+        drawn?;
     }
     full.flush();
     let [x, y, w, h] = crop_pixels(img, snap);
@@ -2916,6 +2943,71 @@ struct ViewKey {
     blurs: Vec<(Area, Redact)>,
     visible: Area,
     size: (i32, i32),
+    /// Rendered with the settled, smooth filter rather than the quick one used mid-gesture.
+    smooth: bool,
+}
+
+impl ViewKey {
+    /// A cached view serves `want` when it shows the same pixels at the same size, at least
+    /// as smoothly: a settled render is never thrown away for a quick one.
+    fn serves(&self, want: &ViewKey) -> bool {
+        self.blurs == want.blurs
+            && self.visible == want.visible
+            && self.size == want.size
+            && (self.smooth || !want.smooth)
+    }
+}
+
+/// The filter that scales the picture into the preview at `ratio` device pixels per image
+/// pixel: nearest from 100 % up so pixels stay crisp, bilinear while a resize, zoom or pan is
+/// still moving (cheap on a 4K or very tall shot), and a smooth downscale once it settles.
+fn view_filter(ratio: f64, moving: bool) -> cairo::Filter {
+    if ratio >= 0.999 {
+        cairo::Filter::Nearest
+    } else if moving {
+        cairo::Filter::Bilinear
+    } else {
+        cairo::Filter::Good
+    }
+}
+
+/// Whether the studio's pixelate and blur grids are needed: only once a pixelate or blur
+/// redaction exists (or is being drawn), or the Redact tool is out with one of those styles.
+fn needs_redaction_cells<'a>(
+    marks: impl IntoIterator<Item = &'a Mark>,
+    tool: Tool,
+    style: Redact,
+) -> bool {
+    (tool == Tool::Redact && style != Redact::Solid)
+        || marks
+            .into_iter()
+            .any(|m| matches!(m.shape, Shape::Redact { style, .. } if style != Redact::Solid))
+}
+
+/// The preview well's corner radius: rounded in the floating card, square edge to edge when
+/// the window is maximized.
+fn well_radius(expanded: bool) -> f64 {
+    if expanded {
+        0.0
+    } else {
+        WELL_RADIUS
+    }
+}
+
+/// The opaque canvas well the screenshot sits in, a step darker than the chrome around it.
+pub fn well_fill(theme: GlassTheme) -> Rgba {
+    match theme {
+        GlassTheme::Light => Rgba::rgb8(0xe8, 0xea, 0xef, 1.0),
+        GlassTheme::Dark => Rgba::rgb8(0x0b, 0x0c, 0x0f, 1.0),
+    }
+}
+
+/// The hairline between the well and the chrome.
+fn well_line(theme: GlassTheme) -> Rgba {
+    match theme {
+        GlassTheme::Light => Rgba::new(0.0, 0.0, 0.0, 0.08),
+        GlassTheme::Dark => Rgba::new(1.0, 1.0, 1.0, 0.08),
+    }
 }
 
 struct ViewCache {
@@ -3045,6 +3137,9 @@ struct Editor {
     /// The studio's redaction grids for the open picture, made on first need.
     cells: RefCell<Option<Rc<RedactionCells>>>,
     view_cache: RefCell<Option<ViewCache>>,
+    /// A resize, zoom or pan is still moving: the preview scales quickly until it settles.
+    moving: Rc<Cell<bool>>,
+    settle_gen: Rc<Cell<u64>>,
     status: Label,
     status_pill: Revealer,
     last_hint: Cell<&'static str>,
@@ -3099,6 +3194,55 @@ impl Editor {
 
     fn device_scale(&self) -> f64 {
         self.win.surface().map_or(1.0, |s| s.scale()).max(1.0)
+    }
+
+    fn is_expanded(&self) -> bool {
+        self.win.is_maximized() || self.expanded.get()
+    }
+
+    /// The preview is mid-gesture: scale it quickly now, smoothly once nothing has moved for
+    /// `SETTLE`.
+    fn mark_moving(&self) {
+        self.moving.set(true);
+        let generation = self.settle_gen.get().wrapping_add(1);
+        self.settle_gen.set(generation);
+        let settle_gen = Rc::clone(&self.settle_gen);
+        let moving = Rc::clone(&self.moving);
+        let canvas = self.canvas.downgrade();
+        glib::timeout_add_local_once(SETTLE, move || {
+            if settle_gen.get() != generation {
+                return;
+            }
+            moving.set(false);
+            if let Some(canvas) = canvas.upgrade() {
+                canvas.queue_draw();
+            }
+        });
+    }
+
+    /// Puts freshly decoded pixels in, dropping every surface made from the previous ones.
+    fn set_image(&self, img: Arc<Image>) {
+        self.view_cache.borrow_mut().take();
+        self.base.borrow_mut().take();
+        self.cells.borrow_mut().take();
+        self.dims.set((img.width, img.height));
+        *self.image.borrow_mut() = Some(img);
+    }
+
+    fn wants_cells(&self) -> bool {
+        let history = self.history.borrow();
+        let draft = self.draft.borrow();
+        let preview = self.preview.borrow();
+        needs_redaction_cells(
+            history
+                .current()
+                .marks
+                .iter()
+                .chain(draft.as_ref())
+                .chain(preview.as_ref().map(|(_, m)| m)),
+            self.tool.get(),
+            self.redact.get(),
+        )
     }
 
     fn view(&self) -> Area {
@@ -3201,6 +3345,7 @@ impl Editor {
         let now = self.current_zoom();
         let next = zoom_scroll(now, dy, wheel);
         if (next - now).abs() > 1e-6 {
+            self.mark_moving();
             self.set_zoom(Some(next), Some(self.pointer.get()));
         }
     }
@@ -3214,6 +3359,7 @@ impl Editor {
         let (px, py) = self.pan.get();
         self.pan
             .set(clamp_pan((px + dx, py + dy), content, self.canvas_size()));
+        self.mark_moving();
         self.canvas.queue_draw();
     }
 
@@ -3645,12 +3791,17 @@ impl Editor {
         } else {
             tool.cursor()
         });
-        self.expand_view
-            .set_icon(if self.win.is_maximized() || self.expanded.get() {
-                Icon::Restore
-            } else {
-                Icon::Maximize
-            });
+        let expanded = self.is_expanded();
+        self.expand_view.set_icon(if expanded {
+            Icon::Restore
+        } else {
+            Icon::Maximize
+        });
+        if expanded {
+            self.win.add_css_class("is-maximized");
+        } else {
+            self.win.remove_css_class("is-maximized");
+        }
         self.sync_zoom();
         self.canvas.queue_draw();
     }
@@ -4032,6 +4183,8 @@ impl Editor {
         self.grab.borrow_mut().take();
         self.preview.borrow_mut().take();
         *self.history.borrow_mut() = History::default();
+        self.settle_gen.set(self.settle_gen.get().wrapping_add(1));
+        prune_inserted_surfaces();
         discard_draft(&self.source, &runtime_dir());
     }
 
@@ -4327,7 +4480,11 @@ impl Editor {
                 return Ok(surface.clone());
             }
         }
-        let cells = self.cells(img);
+        let cells = if blurs.iter().any(|(_, s)| *s != Redact::Solid) {
+            self.cells(img)
+        } else {
+            None
+        };
         let surface = img.redacted(blurs, cells.as_deref())?;
         *base = Some((blurs.to_vec(), surface.clone()));
         Ok(surface)
@@ -4359,24 +4516,23 @@ impl Editor {
             ((visible.w * f.scale * dev).round() as i32).max(1),
             ((visible.h * f.scale * dev).round() as i32).max(1),
         );
+        let ratio = f.scale * dev;
+        let moving = self.moving.get();
         let key = ViewKey {
             blurs: self.base_redactions(),
             visible,
             size,
+            smooth: !moving || ratio >= 0.999,
         };
         let mut cache = self.view_cache.borrow_mut();
-        if cache.as_ref().is_none_or(|c| c.key != key) {
+        if cache.as_ref().is_none_or(|c| !c.key.serves(&key)) {
             let base = self.redacted_base(img, &key.blurs)?;
             let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, size.0, size.1)?;
             {
                 let c = cairo::Context::new(&surface)?;
                 c.scale(f64::from(size.0) / visible.w, f64::from(size.1) / visible.h);
                 c.set_source_surface(&base, -visible.x, -visible.y)?;
-                c.source().set_filter(if f.scale * dev >= 0.999 {
-                    cairo::Filter::Nearest
-                } else {
-                    cairo::Filter::Best
-                });
+                c.source().set_filter(view_filter(ratio, moving));
                 c.paint()?;
             }
             let at = (
@@ -4464,14 +4620,12 @@ impl Editor {
     }
 
     fn draw(&self, cr: &cairo::Context, cw: f64, ch: f64) -> Result<()> {
-        let light = self.theme() == GlassTheme::Light;
+        let theme = self.theme();
+        let expanded = self.is_expanded();
+        let radius = well_radius(expanded);
         cr.save()?;
-        glass::rounded_rect(cr, 0.5, 0.5, cw - 1.0, ch - 1.0, WELL_RADIUS);
-        if light {
-            cr.set_source_rgba(0.0, 0.0, 0.0, 0.06);
-        } else {
-            cr.set_source_rgba(0.0, 0.0, 0.0, 0.32);
-        }
+        glass::rounded_rect(cr, 0.0, 0.0, cw, ch, radius);
+        well_fill(theme).set(cr);
         cr.fill_preserve()?;
         cr.clip();
         let img = self.image.borrow().clone();
@@ -4479,7 +4633,11 @@ impl Editor {
             let f = self.fit();
             self.paint_image(&img, &f, cr)?;
             let unit = self.unit();
-            let cells = self.cells(&img);
+            let cells = if self.wants_cells() {
+                self.cells(&img)
+            } else {
+                None
+            };
             let redact = (unit_for(img.width, img.height), cells.as_deref());
             cr.save()?;
             cr.rectangle(f.ox, f.oy, f.view.w * f.scale, f.view.h * f.scale);
@@ -4525,13 +4683,16 @@ impl Editor {
             }
         }
         cr.restore()?;
-        glass::rounded_rect(cr, 0.5, 0.5, cw - 1.0, ch - 1.0, WELL_RADIUS);
-        if light {
-            cr.set_source_rgba(0.0, 0.0, 0.0, 0.10);
-        } else {
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.10);
-        }
+        well_line(theme).set(cr);
         cr.set_line_width(1.0);
+        if expanded {
+            cr.move_to(0.0, 0.5);
+            cr.line_to(cw, 0.5);
+            cr.move_to(0.0, ch - 0.5);
+            cr.line_to(cw, ch - 0.5);
+        } else {
+            glass::rounded_rect(cr, 0.5, 0.5, cw - 1.0, ch - 1.0, radius);
+        }
         cr.stroke()?;
         Ok(())
     }
@@ -5296,6 +5457,8 @@ fn open_with_image(
         base: RefCell::new(None),
         cells: RefCell::new(None),
         view_cache: RefCell::new(None),
+        moving: Rc::new(Cell::new(false)),
+        settle_gen: Rc::new(Cell::new(0)),
         status,
         status_pill,
         last_hint: Cell::new(""),
@@ -5378,6 +5541,7 @@ fn open_with_image(
         let weak = Rc::downgrade(&ed);
         canvas.connect_resize(move |_, _, _| {
             if let Some(ed) = weak.upgrade() {
+                ed.mark_moving();
                 ed.sync_zoom();
             }
         });
@@ -6054,11 +6218,10 @@ fn open_with_image(
     let frame = Overlay::new();
     frame.set_hexpand(true);
     frame.set_vexpand(true);
-    frame.set_child(Some(&glass::glass_surface(
-        &body,
-        22.0,
-        &crate::theme_cell(),
-    )));
+    let surface = GtkBox::new(Orientation::Vertical, 0);
+    surface.add_css_class("qa-surface");
+    surface.append(&body);
+    frame.set_child(Some(&surface));
     add_resize_handles(&win, &frame);
     stage.append(&frame);
     win.set_child(Some(&stage));
@@ -6066,8 +6229,7 @@ fn open_with_image(
     let (minimum_width, _, _, _) = body.measure(Orientation::Horizontal, -1);
     win.set_default_size(width.max(minimum_width), height);
     if let Some(img) = preloaded {
-        ed.dims.set((img.width, img.height));
-        *ed.image.borrow_mut() = Some(img);
+        ed.set_image(img);
         ed.say_dims();
         ed.say_hint();
         ed.sync();
@@ -6089,8 +6251,7 @@ fn open_with_image(
         };
         match decoded {
             Ok(Ok(img)) => {
-                ed.dims.set((img.width, img.height));
-                *ed.image.borrow_mut() = Some(Arc::new(img));
+                ed.set_image(Arc::new(img));
                 ed.say_dims();
                 ed.sync();
                 if let Some(kind) = ed.queued.take() {
@@ -6351,6 +6512,138 @@ mod tests {
             "deterministic"
         );
         Ok(())
+    }
+
+    #[test]
+    fn redaction_cells_are_made_only_for_pixelate_or_blur() {
+        let area = Area::full(10, 10);
+        let redact = |style| Mark {
+            shape: Shape::Redact { area, style },
+            color: SWATCHES[0].1,
+            size: Size::Medium,
+        };
+        let arrow = mark(
+            Shape::Arrow {
+                from: (0.0, 0.0),
+                to: (5.0, 5.0),
+            },
+            SWATCHES[0].1,
+        );
+        assert!(
+            !needs_redaction_cells(std::iter::empty(), Tool::Arrow, Redact::Pixelate),
+            "opening a screenshot makes no grids"
+        );
+        assert!(!needs_redaction_cells([&arrow], Tool::Pen, Redact::Blur));
+        let solid = redact(Redact::Solid);
+        assert!(
+            !needs_redaction_cells([&solid], Tool::Redact, Redact::Solid),
+            "a solid bar never samples the picture"
+        );
+        assert!(needs_redaction_cells(
+            std::iter::empty(),
+            Tool::Redact,
+            Redact::Blur
+        ));
+        let blur = redact(Redact::Pixelate);
+        assert!(needs_redaction_cells(
+            [&arrow, &blur],
+            Tool::Arrow,
+            Redact::Solid
+        ));
+    }
+
+    #[test]
+    fn preview_scales_quickly_while_moving_and_settles_smooth() {
+        assert_eq!(view_filter(0.4, true), cairo::Filter::Bilinear);
+        assert_eq!(view_filter(0.4, false), cairo::Filter::Good);
+        assert_eq!(view_filter(1.0, true), cairo::Filter::Nearest);
+        assert_eq!(view_filter(3.0, false), cairo::Filter::Nearest);
+        let key = |size: (i32, i32), smooth| ViewKey {
+            blurs: Vec::new(),
+            visible: Area::full(100, 100),
+            size,
+            smooth,
+        };
+        assert!(
+            key((50, 50), true).serves(&key((50, 50), false)),
+            "a settled render is kept through the next gesture"
+        );
+        assert!(
+            !key((50, 50), false).serves(&key((50, 50), true)),
+            "a quick render is replaced once the gesture settles"
+        );
+        assert!(
+            !key((50, 50), true).serves(&key((51, 50), true)),
+            "a resize renders at the new size"
+        );
+    }
+
+    #[test]
+    fn placed_picture_surfaces_are_released_after_export_and_close() -> Res {
+        let pixels = Arc::new(fixture());
+        let placed = Inserted(Arc::clone(&pixels));
+        inserted_surface(&placed)?;
+        assert_eq!(inserted_surfaces_cached(), 1);
+        let snap = Snapshot {
+            marks: vec![mark(
+                Shape::Image {
+                    area: Area::full(16, 12),
+                    pixels: placed.clone(),
+                },
+                SWATCHES[0].1,
+            )],
+            crop: None,
+        };
+        flatten(&fixture(), &snap)?;
+        assert_eq!(
+            inserted_surfaces_cached(),
+            0,
+            "an export keeps no copy of a placed picture on its thread"
+        );
+        inserted_surface(&placed)?;
+        drop((snap, placed, pixels));
+        prune_inserted_surfaces();
+        assert_eq!(
+            inserted_surfaces_cached(),
+            0,
+            "closing the editor frees pictures nothing holds"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn maximized_preview_runs_edge_to_edge_on_an_opaque_studio_surface() {
+        assert_eq!(well_radius(true), 0.0, "maximized: square, edge to edge");
+        assert_eq!(well_radius(false), WELL_RADIUS);
+        for theme in [GlassTheme::Dark, GlassTheme::Light] {
+            assert_eq!(
+                well_fill(theme).a,
+                1.0,
+                "the well never shows the wallpaper"
+            );
+        }
+        let css = include_str!("theme.css");
+        let rule = |selector: &str| {
+            let start = css.find(&format!("\n{selector} {{"));
+            assert!(start.is_some(), "theme.css has no `{selector}` rule");
+            let body = &css[start.unwrap_or(0)..];
+            body[..body.find('}').unwrap_or(body.len())].to_owned()
+        };
+        let surface = rule(".shot-pin-surface");
+        assert!(surface.contains("background-color: #111216;"));
+        assert!(surface.contains("background-image: none;"));
+        assert!(surface.contains("border: 1px solid rgba(255, 255, 255, 0.08);"));
+        let light = rule(".theme-light .shot-pin-surface");
+        assert!(light.contains("background-color: #f4f4f6;"));
+        let maximized = rule(".reaper-annotate-window.is-maximized .qa-surface");
+        assert!(maximized.contains("border-radius: 0;"));
+        assert!(maximized.contains("border: none;"));
+        assert!(rule(".reaper-annotate-window.is-maximized .qa-body").contains("padding: 0;"));
+        let source = include_str!("quick_annotate.rs");
+        assert!(
+            !source.contains(&["glass::glass_", "surface("].concat()),
+            "Quick Annotate paints no software glass behind its window"
+        );
     }
 
     #[test]
