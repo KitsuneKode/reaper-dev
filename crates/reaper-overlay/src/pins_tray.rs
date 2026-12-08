@@ -48,6 +48,9 @@ pub struct Prefs {
     pub annotate_keeps_raw: bool,
     /// The `tesseract -l` languages for reading text, `eng` by default (`eng+deu` for two).
     pub ocr_lang: String,
+    /// Keep `<picture>.ocr.json` (the text and each word's box) beside a saved picture
+    /// whenever its text is read, so an indexer never has to read it again.
+    pub ocr_sidecar: bool,
     /// No corner thumbnail when kuwai hosts Reaper: its clipboard island already shows the copy.
     pub kuwai_skips_thumbnail: bool,
 }
@@ -65,6 +68,7 @@ impl Default for Prefs {
             hide_during_recording: false,
             annotate_keeps_raw: true,
             ocr_lang: crate::ocr::DEFAULT_LANGUAGE.to_owned(),
+            ocr_sidecar: true,
             kuwai_skips_thumbnail: false,
         }
     }
@@ -1447,6 +1451,7 @@ mod tests {
             hide_during_recording: true,
             annotate_keeps_raw: false,
             ocr_lang: "eng+deu".into(),
+            ocr_sidecar: false,
             kuwai_skips_thumbnail: false,
         };
         prefs.unpin(&[PathBuf::from("/a.png"), PathBuf::from("/a.png")]);
@@ -1462,6 +1467,7 @@ mod tests {
         assert!(partial.fast_paste);
         assert!(!partial.compact, "compact defaults to the full pill");
         assert_eq!(partial.theme, ThemePref::Auto);
+        assert!(partial.ocr_sidecar, "sidecars are kept unless turned off");
 
         fs::write(&path, "not json")?;
         assert_eq!(Prefs::load_from(&path), Prefs::default());

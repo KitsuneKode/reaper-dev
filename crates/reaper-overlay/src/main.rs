@@ -6,6 +6,7 @@ mod hypr;
 mod icons;
 mod mark_spec;
 mod ocr;
+mod overlay_socket;
 mod park;
 mod pill_drag;
 mod pins_tray;
@@ -42,10 +43,8 @@ use serde::{Deserialize, Serialize};
 use sfx::Sound;
 use std::cell::{Cell, RefCell};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -822,6 +821,21 @@ fn pill_extent(win: &ApplicationWindow) -> (i32, i32) {
     )
 }
 
+/// A region drawn with `slurp`, for when the freeze picker can't open (no layer shell, or
+/// not Hyprland). `None` when it is cancelled or missing.
+fn slurp_region() -> Option<RegionRect> {
+    let out = if Path::new("/usr/bin/setpriv").is_file() {
+        Command::new("/usr/bin/setpriv")
+            .args(["--pdeathsig=TERM", "--", "slurp"])
+            .output()
+    } else {
+        Command::new("slurp").output()
+    };
+    out.ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_slurp_region(&String::from_utf8_lossy(&o.stdout)))
+}
+
 fn parse_slurp_region(raw: &str) -> Option<RegionRect> {
     let (pos, dim) = raw.trim().split_once(' ')?;
     let (xs, ys) = pos.split_once(',')?;
@@ -856,7 +870,7 @@ fn unpark(win: &ApplicationWindow, pos: &Rc<Cell<Option<PillPos>>>, saved: Parke
 }
 
 fn overlay_socket_path() -> PathBuf {
-    runtime_dir().join("overlay.sock")
+    overlay_socket::socket_path()
 }
 
 fn acquire_overlay_lock() -> std::io::Result<fs::File> {
@@ -865,27 +879,19 @@ fn acquire_overlay_lock() -> std::io::Result<fs::File> {
         .write(true)
         .truncate(false)
         .mode(0o600)
-        .open(runtime_dir().join("overlay.lock"))?;
+        .open(overlay_socket::lock_path())?;
     file.try_lock()?;
     Ok(file)
 }
 
-fn send_ipc_command(cmd: &str) -> Result<String, String> {
-    let sock = overlay_socket_path();
-    let mut stream = UnixStream::connect(&sock).map_err(|e| e.to_string())?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    stream
-        .write_all(format!("{cmd}\n").as_bytes())
-        .map_err(|e| e.to_string())?;
-    let mut resp = String::new();
-    let mut reader = BufReader::new(stream);
-    reader.read_line(&mut resp).map_err(|e| e.to_string())?;
-    if resp.trim() == "ok" {
-        Ok(resp)
-    } else {
-        Err(format!("overlay didn't accept {cmd}"))
-    }
+/// Hands `cmd` to the running overlay; an error when none is listening or it refused.
+fn send_ipc_command(cmd: &str) -> Result<(), overlay_socket::SendError> {
+    overlay_socket::send_to(
+        &overlay_socket::socket_path(),
+        &overlay_socket::lock_path(),
+        cmd,
+        overlay_socket::REPLY_BUDGET,
+    )
 }
 
 fn format_timer(ms: u64) -> String {
@@ -1454,8 +1460,13 @@ enum IpcCommand {
     HideForCapture,
     /// Gives back the pins `HideForCapture` took away.
     RestoreAfterCapture,
-    /// A capture, after a `delay`-second countdown when non-zero.
-    Shot(ShotRequest, u32),
+    /// A capture, after a `delay`-second countdown when non-zero, with what the request
+    /// adds to the preferences.
+    Shot(ShotRequest, u32, freeze_shot::ShotOptions),
+    /// Answers `ok` and does nothing: whether a warm overlay is listening.
+    Ping,
+    /// A region recording, picked on the frozen desk like a region screenshot.
+    RecordRegion,
 }
 
 /// The longest countdown `--shot-delay` accepts.
@@ -1472,13 +1483,23 @@ impl IpcCommand {
         }
         let mut words = command.split(' ');
         let first = words.next()?;
+        let options = |words: std::str::Split<'_, char>| {
+            let mut options = freeze_shot::ShotOptions::default();
+            for word in words {
+                options.take_word(word)?;
+            }
+            Some(options)
+        };
         if first == "delay" {
             let secs: u32 = words.next()?.parse().ok()?;
             let shot = ShotRequest::from_command(words.next()?)?;
-            if words.next().is_some() || !(1..=MAX_SHOT_DELAY).contains(&secs) {
+            if !(1..=MAX_SHOT_DELAY).contains(&secs) {
                 return None;
             }
-            return Some(Self::Shot(shot, secs));
+            return Some(Self::Shot(shot, secs, options(words)?));
+        }
+        if let Some(shot) = ShotRequest::from_command(first) {
+            return Some(Self::Shot(shot, 0, options(words)?));
         }
         if words.next().is_some() {
             return None;
@@ -1495,14 +1516,29 @@ impl IpcCommand {
             "update-executable" => Self::UpdateExecutable,
             "hide-for-capture" => Self::HideForCapture,
             "restore-after-capture" => Self::RestoreAfterCapture,
-            other => Self::Shot(ShotRequest::from_command(other)?, 0),
+            "ping" => Self::Ping,
+            "record-region" => Self::RecordRegion,
+            _ => return None,
         })
     }
 
     fn line(&self) -> String {
         match self {
-            Self::Shot(shot, 0) => shot.command().to_owned(),
-            Self::Shot(shot, secs) => format!("delay {secs} {}", shot.command()),
+            Self::Shot(shot, secs, options) => {
+                let mut words = if *secs == 0 {
+                    vec![shot.command().to_owned()]
+                } else {
+                    vec![
+                        "delay".to_owned(),
+                        secs.to_string(),
+                        shot.command().to_owned(),
+                    ]
+                };
+                words.extend(options.words());
+                words.join(" ")
+            }
+            Self::Ping => "ping".into(),
+            Self::RecordRegion => "record-region".into(),
             Self::Show => "show".into(),
             Self::Hide => "hide".into(),
             Self::Toggle => "toggle".into(),
@@ -1534,6 +1570,7 @@ fn flag_command(arg: &str) -> Option<&'static str> {
         "--shot-all" => Some("all-shot"),
         "--stop" => Some("stop"),
         "--toggle-record" => Some("toggle-record"),
+        "--record-region" => Some("record-region"),
         _ => None,
     }
 }
@@ -1564,13 +1601,32 @@ fn args_command(args: &[String]) -> Option<IpcCommand> {
         .find_map(|a| flag_command(a))
         .and_then(IpcCommand::parse);
     match (action, delay) {
-        (Some(IpcCommand::Shot(shot, _)), Some(secs)) => Some(IpcCommand::Shot(shot, secs)),
+        (Some(IpcCommand::Shot(shot, _, options)), Some(secs)) => {
+            Some(IpcCommand::Shot(shot, secs, options))
+        }
         (None, Some(secs)) => Some(IpcCommand::Shot(
             ShotRequest::Freeze(freeze_shot::Mode::Screenshot),
             secs,
+            freeze_shot::ShotOptions::default(),
         )),
         (action, _) => action,
     }
+}
+
+/// What `-l`/`--ocr-lang` and `--ocr-json` add to a capture asked for on the command line.
+fn shot_options_arg(
+    args: &[String],
+) -> Result<freeze_shot::ShotOptions, reaper_core::ocr::OcrError> {
+    Ok(freeze_shot::ShotOptions {
+        lang: ocr::lang_arg(args)?,
+        ocr_json: args.iter().any(|a| a == "--ocr-json"),
+    })
+}
+
+fn has_idle_exit_arg(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        a == "--idle-exit" || a == "--idle-exit-secs" || a.starts_with("--idle-exit-secs=")
+    })
 }
 
 fn idle_exit_arg(args: &[String]) -> u64 {
@@ -3571,7 +3627,7 @@ fn build_ui(
                     other != window.upcast_ref::<gtk4::Window>() && other.is_visible()
                 });
             if busy_now {
-                if matches!(action, Some(IpcCommand::Shot(_, _))) {
+                if matches!(action, Some(IpcCommand::Shot(..))) {
                     return true;
                 }
                 if action.is_some() {
@@ -3618,10 +3674,11 @@ fn build_ui(
         let hide_surfaces = Rc::clone(&hide_transient_surfaces);
         let prepare = Rc::clone(&prepare_executable);
         Rc::new(move |shot: ShotRequest| {
+            let options = freeze_shot::take_next_options();
             if shot.interactive() && hypr::session_locked() {
                 return;
             }
-            if !prepare(Some(IpcCommand::Shot(shot, 0))) {
+            if !prepare(Some(IpcCommand::Shot(shot, 0, options.clone()))) {
                 return;
             }
             if pending.get() {
@@ -3661,6 +3718,7 @@ fn build_ui(
             let pending = Rc::clone(&pending);
             let user_shown = Rc::clone(&user_shown);
             let run = move || {
+                freeze_shot::set_next_options(options);
                 shot.start(&app, &cli, &pending);
                 let capture_pending = Rc::clone(&pending);
                 let capture_app = app.clone();
@@ -3954,59 +4012,18 @@ fn build_ui(
             if is_region_source {
                 let hidden = hide_surfaces(true, PinCover::All);
                 pins_c.borrow_mut().extend(hidden.pins);
-                let (tx, rx) = mpsc::channel::<Result<Option<RegionRect>, String>>();
-                let mut bridge = cli_c.borrow().clone();
-                let run_slurp = move || {
-                    thread::spawn(move || {
-                        bridge.refresh_token();
-                        match bridge.export_active() {
-                            Ok(false) => {}
-                            Ok(true) => {
-                                let _ = tx
-                                    .send(Err("Finish the active export before recording".into()));
-                                return;
-                            }
-                            Err(error) => {
-                                let _ = tx.send(Err(error));
-                                return;
-                            }
+                let finish = {
+                    let win_cancel = win_c.clone();
+                    let pins_cancel = Rc::clone(&pins_c);
+                    let pending = Rc::clone(&pending);
+                    let state = Rc::clone(&st_c);
+                    let refresh = Rc::clone(&ref_c);
+                    let app = app.clone();
+                    move |result: Result<Option<RegionRect>, String>| {
+                        if let Ok(Some(rect)) = result {
+                            launch_with_region(Some(rect), true);
+                            return;
                         }
-                        let out = if Path::new("/usr/bin/setpriv").is_file() {
-                            Command::new("/usr/bin/setpriv")
-                                .args(["--pdeathsig=TERM", "--", "slurp"])
-                                .output()
-                        } else {
-                            Command::new("slurp").output()
-                        };
-                        let picked = out
-                            .ok()
-                            .filter(|o| o.status.success())
-                            .and_then(|o| parse_slurp_region(&String::from_utf8_lossy(&o.stdout)));
-                        let _ = tx.send(Ok(picked));
-                    });
-                };
-                if hidden.any {
-                    glib::timeout_add_local_once(CAPTURE_SETTLE, run_slurp);
-                } else {
-                    run_slurp();
-                }
-                let win_cancel = win_c.clone();
-                let pins_cancel = Rc::clone(&pins_c);
-                let pending = Rc::clone(&pending);
-                let state = Rc::clone(&st_c);
-                let refresh = Rc::clone(&ref_c);
-                let app = app.clone();
-                glib::timeout_add_local(Duration::from_millis(40), move || {
-                    let result = match rx.try_recv() {
-                        Ok(result) => result,
-                        Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
-                        Err(mpsc::TryRecvError::Disconnected) => {
-                            Err("Region selection ended".into())
-                        }
-                    };
-                    if let Ok(Some(rect)) = result {
-                        launch_with_region(Some(rect), true);
-                    } else {
                         if let Err(error) = result {
                             show_recording_problem(&app, "start region recording", &error);
                         }
@@ -4016,8 +4033,53 @@ fn build_ui(
                         win_cancel.set_visible(hidden.pill);
                         refresh();
                     }
-                    glib::ControlFlow::Break
-                });
+                };
+                let mut bridge = cli_c.borrow().clone();
+                let picker_app = app.clone();
+                let pick = move || {
+                    glib::spawn_future_local(async move {
+                        let export = gio::spawn_blocking(move || {
+                            bridge.refresh_token();
+                            bridge.export_active()
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err("Export check ended".into()));
+                        match export {
+                            Ok(false) => {}
+                            Ok(true) => {
+                                finish(Err("Finish the active export before recording".into()));
+                                return;
+                            }
+                            Err(error) => {
+                                finish(Err(error));
+                                return;
+                            }
+                        }
+                        freeze_shot::pick_record_region(&picker_app, move |picked| match picked {
+                            Ok(Some(region)) => {
+                                glib::timeout_add_local_once(CAPTURE_SETTLE, move || {
+                                    finish(Ok(Some(region)));
+                                });
+                            }
+                            Ok(None) => finish(Ok(None)),
+                            Err(error) => {
+                                eprintln!(
+                                    "reaper-overlay: freeze picker unavailable ({error:#}); using slurp"
+                                );
+                                glib::spawn_future_local(async move {
+                                    let picked =
+                                        gio::spawn_blocking(slurp_region).await.unwrap_or(None);
+                                    finish(Ok(picked));
+                                });
+                            }
+                        });
+                    });
+                };
+                if hidden.any {
+                    glib::timeout_add_local_once(CAPTURE_SETTLE, pick);
+                } else {
+                    pick();
+                }
             } else {
                 launch_with_region(None, false);
             }
@@ -4299,12 +4361,13 @@ fn build_ui(
                         win.set_visible(true);
                     }
                 }
-                IpcCommand::Shot(shot, 0) => {
+                IpcCommand::Shot(shot, 0, options) => {
                     if !cancel_countdown() {
+                        freeze_shot::set_next_options(options);
                         start_shot(shot);
                     }
                 }
-                IpcCommand::Shot(shot, secs) => {
+                IpcCommand::Shot(shot, secs, options) => {
                     if cancel_countdown()
                         || recording_overlay_monitor().is_none()
                         || (shot.interactive() && hypr::session_locked())
@@ -4314,6 +4377,7 @@ fn build_ui(
                     let start = Rc::clone(&start_shot);
                     *countdown.borrow_mut() = toast::countdown(&app, secs, move |ready| {
                         if ready {
+                            freeze_shot::set_next_options(options);
                             start(shot);
                         }
                     });
@@ -4336,6 +4400,20 @@ fn build_ui(
                     } else {
                         stop_record();
                     }
+                }
+                IpcCommand::Ping => {}
+                IpcCommand::RecordRegion => {
+                    if record_pending.get() || state.borrow().recording {
+                        return Duration::ZERO;
+                    }
+                    if !prepare(Some(IpcCommand::RecordRegion)) {
+                        return Duration::ZERO;
+                    }
+                    let chosen =
+                        std::mem::replace(&mut state.borrow_mut().source, PillSource::Region);
+                    start_record(true);
+                    state.borrow_mut().source = chosen;
+                    refresh();
                 }
                 IpcCommand::Pins => {
                     if recording_overlay_monitor().is_some() {
@@ -4436,6 +4514,11 @@ fn build_ui(
 
     let socket = gio::SocketService::new();
     let sock_path = overlay_socket_path();
+    if let Some(dir) = sock_path.parent() {
+        if let Err(error) = overlay_socket::harden_dir(dir) {
+            eprintln!("reaper-overlay: {error}");
+        }
+    }
     let _ = fs::remove_file(&sock_path);
     match socket.add_address(
         &gio::UnixSocketAddress::new(&sock_path),
@@ -4752,6 +4835,18 @@ fn main() {
         return;
     }
 
+    if let Some(request) = ocr::file_request(&args) {
+        std::process::exit(match request {
+            Ok(request) => ocr::run_file(&request),
+            Err(error) => {
+                eprintln!("reaper-overlay: {error}");
+                2
+            }
+        });
+    }
+    if args.iter().any(|a| a == "--ping") {
+        std::process::exit(i32::from(send_ipc_command("ping").is_err()));
+    }
     if args.iter().any(|a| a == "--hide") {
         let _ = send_ipc_command("hide");
         return;
@@ -4768,12 +4863,26 @@ fn main() {
     }
 
     let resuming = args.iter().any(|arg| arg == "--resume-overlay");
+    let warm = args.iter().any(|arg| arg == "--warm");
     let action = if resuming {
         args.iter()
             .find_map(|arg| IpcCommand::parse(arg.strip_prefix("--resume-action=")?))
     } else {
-        args_command(&args)
+        let options = match shot_options_arg(&args) {
+            Ok(options) => options,
+            Err(error) => {
+                eprintln!("reaper-overlay: {error}");
+                std::process::exit(2);
+            }
+        };
+        args_command(&args).map(|command| match command {
+            IpcCommand::Shot(shot, secs, _) => IpcCommand::Shot(shot, secs, options),
+            other => other,
+        })
     };
+    if warm && action.is_none() && send_ipc_command("ping").is_ok() {
+        return;
+    }
     if let Some(command) = action.as_ref().filter(|_| !resuming) {
         if send_ipc_command(&command.line()).is_ok() {
             return;
@@ -4795,14 +4904,34 @@ fn main() {
     let _instance_lock = match acquire_overlay_lock() {
         Ok(file) => file,
         Err(error) => {
+            let line = match &action {
+                Some(command) if !resuming => Some(command.line()),
+                None if warm => Some("ping".to_owned()),
+                _ => None,
+            };
+            if let Some(line) = line {
+                match overlay_socket::send_when_listening(
+                    &overlay_socket::socket_path(),
+                    &overlay_socket::lock_path(),
+                    &line,
+                    overlay_socket::STARTING_WAIT,
+                ) {
+                    Ok(()) => return,
+                    Err(sent) => eprintln!("reaper-overlay: {sent}"),
+                }
+            }
             eprintln!("reaper-overlay: couldn't lock overlay instance: {error}");
             return;
         }
     };
 
     fonts::ensure_bundled_fonts();
-    let idle_exit_secs = idle_exit_arg(&args);
-    let start_visible = !args.iter().any(|a| a == "--hidden");
+    let idle_exit_secs = if warm && !has_idle_exit_arg(&args) {
+        0
+    } else {
+        idle_exit_arg(&args)
+    };
+    let start_visible = !args.iter().any(|a| a == "--hidden" || a == "--warm");
     let initial = RefCell::new(action);
 
     let app = Application::builder()
@@ -4826,6 +4955,10 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    }
 
     #[test]
     fn ipc_parses_every_command_and_rejects_unknown() {
@@ -4854,19 +4987,21 @@ mod tests {
             IpcCommand::parse("annotate-shot"),
             Some(IpcCommand::Shot(
                 ShotRequest::Freeze(freeze_shot::Mode::Annotate),
-                0
+                0,
+                _
             ))
         ));
         assert!(matches!(
             IpcCommand::parse("ocr-shot"),
             Some(IpcCommand::Shot(
                 ShotRequest::Freeze(freeze_shot::Mode::Ocr),
-                0
+                0,
+                _
             ))
         ));
         assert!(matches!(
             IpcCommand::parse("window-shot"),
-            Some(IpcCommand::Shot(ShotRequest::Direct("window"), 0))
+            Some(IpcCommand::Shot(ShotRequest::Direct("window"), 0, _))
         ));
         assert!(IpcCommand::parse("rm -rf").is_none());
         assert!(IpcCommand::parse("").is_none());
@@ -4896,6 +5031,82 @@ mod tests {
         }
         assert_eq!(capture_settle(true), CAPTURE_SETTLE);
         assert_eq!(capture_settle(false), Duration::ZERO, "nothing to wait for");
+    }
+
+    #[test]
+    fn shot_options_ride_the_ipc_line_and_survive_a_resume() {
+        let options = freeze_shot::ShotOptions {
+            lang: Some("deu+eng".into()),
+            ocr_json: true,
+        };
+        let ocr = IpcCommand::Shot(
+            ShotRequest::Freeze(freeze_shot::Mode::Ocr),
+            0,
+            options.clone(),
+        );
+        assert_eq!(ocr.line(), "ocr-shot lang=deu+eng ocr-json");
+        assert_eq!(IpcCommand::parse(&ocr.line()), Some(ocr));
+        let delayed = IpcCommand::Shot(ShotRequest::Direct("screen"), 3, options);
+        assert_eq!(delayed.line(), "delay 3 monitor-shot lang=deu+eng ocr-json");
+        assert_eq!(IpcCommand::parse(&delayed.line()), Some(delayed));
+        for bad in [
+            "ocr-shot lang=eng;id",
+            "ocr-shot lang=",
+            "ocr-shot  ocr-json",
+            "ocr-shot --psm",
+            "ocr-shot lang=eng lang=deu",
+            "delay 3 ocr-shot lang=../x",
+            "pins ocr-json",
+            "ping now",
+        ] {
+            assert_eq!(IpcCommand::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn ping_and_region_recording_are_commands_of_their_own() {
+        assert_eq!(IpcCommand::parse("ping"), Some(IpcCommand::Ping));
+        assert_eq!(
+            IpcCommand::parse("record-region"),
+            Some(IpcCommand::RecordRegion)
+        );
+        for command in [IpcCommand::Ping, IpcCommand::RecordRegion] {
+            assert_eq!(IpcCommand::parse(&command.line()), Some(command));
+        }
+        assert_eq!(flag_command("--record-region"), Some("record-region"));
+        assert_eq!(
+            args_command(&args(&["x", "--record-region"])),
+            Some(IpcCommand::RecordRegion)
+        );
+    }
+
+    #[test]
+    fn the_command_line_language_is_checked_before_anything_starts() {
+        let options = shot_options_arg(&args(&["x", "--ocr-shot", "-l", "jpn", "--ocr-json"]));
+        assert_eq!(
+            options.ok(),
+            Some(freeze_shot::ShotOptions {
+                lang: Some("jpn".into()),
+                ocr_json: true,
+            })
+        );
+        assert_eq!(
+            shot_options_arg(&args(&["x", "--freeze-shot"])).ok(),
+            Some(freeze_shot::ShotOptions::default())
+        );
+        assert!(shot_options_arg(&args(&["x", "--ocr-shot", "-l", "eng;id"])).is_err());
+    }
+
+    #[test]
+    fn a_warm_overlay_stays_unless_told_when_to_leave() {
+        assert!(!has_idle_exit_arg(&args(&["x", "--warm"])));
+        assert!(has_idle_exit_arg(&args(&[
+            "x",
+            "--warm",
+            "--idle-exit",
+            "600"
+        ])));
+        assert!(has_idle_exit_arg(&args(&["x", "--idle-exit-secs=60"])));
     }
 
     #[test]
@@ -5234,11 +5445,19 @@ mod tests {
         let freeze = ShotRequest::Freeze(freeze_shot::Mode::Screenshot);
         assert_eq!(
             IpcCommand::parse("delay 3 freeze-shot"),
-            Some(IpcCommand::Shot(freeze, 3))
+            Some(IpcCommand::Shot(
+                freeze,
+                3,
+                freeze_shot::ShotOptions::default()
+            ))
         );
         assert_eq!(
             IpcCommand::parse("delay 10 all-shot"),
-            Some(IpcCommand::Shot(ShotRequest::All, 10))
+            Some(IpcCommand::Shot(
+                ShotRequest::All,
+                10,
+                freeze_shot::ShotOptions::default()
+            ))
         );
         for bad in [
             "delay 0 freeze-shot",
@@ -5253,9 +5472,17 @@ mod tests {
             assert_eq!(IpcCommand::parse(bad), None, "{bad}");
         }
         for cmd in [
-            IpcCommand::Shot(freeze, 0),
-            IpcCommand::Shot(ShotRequest::Freeze(freeze_shot::Mode::Quick), 5),
-            IpcCommand::Shot(ShotRequest::Direct("window"), 2),
+            IpcCommand::Shot(freeze, 0, freeze_shot::ShotOptions::default()),
+            IpcCommand::Shot(
+                ShotRequest::Freeze(freeze_shot::Mode::Quick),
+                5,
+                freeze_shot::ShotOptions::default(),
+            ),
+            IpcCommand::Shot(
+                ShotRequest::Direct("window"),
+                2,
+                freeze_shot::ShotOptions::default(),
+            ),
             IpcCommand::Stop,
         ] {
             assert_eq!(
@@ -5274,29 +5501,53 @@ mod tests {
         let freeze = ShotRequest::Freeze(freeze_shot::Mode::Screenshot);
         assert_eq!(
             args_command(&args(&["x", "--shot-quick"])),
-            Some(IpcCommand::Shot(quick, 0))
+            Some(IpcCommand::Shot(
+                quick,
+                0,
+                freeze_shot::ShotOptions::default()
+            ))
         );
         assert_eq!(
             args_command(&args(&["x", "--shot-all"])),
-            Some(IpcCommand::Shot(ShotRequest::All, 0))
+            Some(IpcCommand::Shot(
+                ShotRequest::All,
+                0,
+                freeze_shot::ShotOptions::default()
+            ))
         );
         assert_eq!(
             args_command(&args(&["x", "--shot-quick", "--shot-delay", "4"])),
-            Some(IpcCommand::Shot(quick, 4))
+            Some(IpcCommand::Shot(
+                quick,
+                4,
+                freeze_shot::ShotOptions::default()
+            ))
         );
         assert_eq!(
             args_command(&args(&["x", "--shot-delay=2"])),
-            Some(IpcCommand::Shot(freeze, 2)),
+            Some(IpcCommand::Shot(
+                freeze,
+                2,
+                freeze_shot::ShotOptions::default()
+            )),
             "a delay alone is a delayed freeze-shot"
         );
         assert_eq!(
             args_command(&args(&["x", "--shot-delay", "99", "--shot-all"])),
-            Some(IpcCommand::Shot(ShotRequest::All, MAX_SHOT_DELAY)),
+            Some(IpcCommand::Shot(
+                ShotRequest::All,
+                MAX_SHOT_DELAY,
+                freeze_shot::ShotOptions::default()
+            )),
             "clamped to the longest countdown"
         );
         assert_eq!(
             args_command(&args(&["x", "--shot-delay", "0"])),
-            Some(IpcCommand::Shot(freeze, 1))
+            Some(IpcCommand::Shot(
+                freeze,
+                1,
+                freeze_shot::ShotOptions::default()
+            ))
         );
         assert_eq!(
             args_command(&args(&["x", "--stop", "--shot-delay", "3"])),
@@ -5306,16 +5557,28 @@ mod tests {
         assert_eq!(args_command(&args(&["x", "--shot-delay", "soon"])), None);
         assert_eq!(
             args_command(&args(&["x", "--window-shot", "--shot-delay", "5"])),
-            Some(IpcCommand::Shot(ShotRequest::Direct("window"), 5)),
+            Some(IpcCommand::Shot(
+                ShotRequest::Direct("window"),
+                5,
+                freeze_shot::ShotOptions::default()
+            )),
             "reaper shot delay 5 window"
         );
         assert_eq!(
             args_command(&args(&["x", "--monitor-shot", "--shot-delay", "3"])),
-            Some(IpcCommand::Shot(ShotRequest::Direct("screen"), 3))
+            Some(IpcCommand::Shot(
+                ShotRequest::Direct("screen"),
+                3,
+                freeze_shot::ShotOptions::default()
+            ))
         );
         assert_eq!(
             IpcCommand::parse("delay 4 window-shot"),
-            Some(IpcCommand::Shot(ShotRequest::Direct("window"), 4)),
+            Some(IpcCommand::Shot(
+                ShotRequest::Direct("window"),
+                4,
+                freeze_shot::ShotOptions::default()
+            )),
             "the line a running overlay gets"
         );
         assert_eq!(args_command(&args(&["x"])), None);

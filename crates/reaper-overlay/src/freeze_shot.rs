@@ -1,3 +1,4 @@
+use crate::bridge_client::RegionRect;
 use crate::provenance::{self, Source};
 use crate::sfx::{self, Sound};
 use crate::{quick_annotate, show_corner_screenshot_toast, show_shot_status, BridgeClient};
@@ -1856,11 +1857,11 @@ fn copy_bytes(mime: &str, bytes: &[u8]) -> Result<()> {
 }
 
 /// Reads the words in `png` from a private temporary file that is gone when this returns.
-fn ocr_png(png: &[u8]) -> Result<&'static str> {
+fn ocr_png(png: &[u8], lang: &str) -> Result<&'static str> {
     let temp = TempCapture::new()?;
     let path = temp.0.join("frame.png");
     write_new_png(&path, png)?;
-    let text = crate::ocr::read_text(&path, &crate::ocr::preferred_language());
+    let text = crate::ocr::read_text(&path, lang);
     drop(temp);
     let Some(text) = text? else {
         bail!("tesseract isn't installed");
@@ -2107,20 +2108,101 @@ fn render_pick_with_image(
     Ok((png, image))
 }
 
-/// The preferences a capture reads, taken on the main thread before it starts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What one capture request adds to the preferences: the `tesseract -l` languages for this
+/// shot, and whether a saved shot's text is read and kept as its `.ocr.json` sidecar.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShotOptions {
+    pub lang: Option<String>,
+    pub ocr_json: bool,
+}
+
+impl ShotOptions {
+    /// The words an IPC line carries after the capture: `lang=<codes>` and `ocr-json`.
+    pub fn words(&self) -> Vec<String> {
+        let mut words = Vec::new();
+        if let Some(lang) = &self.lang {
+            words.push(format!("lang={lang}"));
+        }
+        if self.ocr_json {
+            words.push("ocr-json".to_owned());
+        }
+        words
+    }
+
+    /// Reads one of [`words`](Self::words) into `self`; `None` for anything else, a
+    /// language that isn't language codes included.
+    pub fn take_word(&mut self, word: &str) -> Option<()> {
+        if word == "ocr-json" && !self.ocr_json {
+            self.ocr_json = true;
+            return Some(());
+        }
+        let lang = word.strip_prefix("lang=")?;
+        if self.lang.is_some() {
+            return None;
+        }
+        self.lang = Some(reaper_core::ocr::parse_language(lang).ok()?);
+        Some(())
+    }
+}
+
+thread_local! {
+    static NEXT_OPTIONS: RefCell<ShotOptions> = RefCell::new(ShotOptions::default());
+}
+
+/// Hands `options` to the capture about to start on this thread.
+pub(crate) fn set_next_options(options: ShotOptions) {
+    NEXT_OPTIONS.with(|next| *next.borrow_mut() = options);
+}
+
+/// The options [`set_next_options`] left, leaving none for the capture after.
+pub(crate) fn take_next_options() -> ShotOptions {
+    NEXT_OPTIONS.with(|next| std::mem::take(&mut *next.borrow_mut()))
+}
+
+/// The preferences a capture reads, taken on the main thread when it starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ShotPrefs {
     /// Annotate saves and copies the raw shot the moment the editor opens.
     pub annotate_keeps_raw: bool,
+    /// The `tesseract -l` languages text is read in.
+    pub ocr_lang: String,
+    /// Read a saved shot's text and keep it beside the picture.
+    pub index_text: bool,
 }
 
 impl ShotPrefs {
+    /// The preferences with this request's [`ShotOptions`] over them.
     pub fn current() -> Self {
-        let keeps_raw = crate::ui().map(|ui| ui.prefs.borrow().annotate_keeps_raw);
+        let options = take_next_options();
+        let (keeps_raw, lang) = crate::ui().map_or_else(
+            || {
+                let prefs = crate::pins_tray::Prefs::load();
+                (prefs.annotate_keeps_raw, prefs.ocr_lang)
+            },
+            |ui| {
+                let prefs = ui.prefs.borrow();
+                (prefs.annotate_keeps_raw, prefs.ocr_lang.clone())
+            },
+        );
         Self {
-            annotate_keeps_raw: keeps_raw
-                .unwrap_or_else(|| crate::pins_tray::Prefs::load().annotate_keeps_raw),
+            annotate_keeps_raw: keeps_raw,
+            ocr_lang: options.lang.unwrap_or_else(|| crate::ocr::language(&lang)),
+            index_text: options.ocr_json,
         }
+    }
+}
+
+/// Reads a saved shot's text into its sidecar in the background when the request asked.
+fn index_saved(result: &Result<ShotResult>, prefs: &ShotPrefs) {
+    if !prefs.index_text {
+        return;
+    }
+    if let Ok(ShotResult::Screenshot { source, .. }) = result {
+        let picture = source
+            .picture
+            .clone()
+            .unwrap_or_else(|| source.path.clone());
+        crate::ocr::index_in_background(picture, prefs.ocr_lang.clone());
     }
 }
 
@@ -2137,7 +2219,7 @@ fn finish_png(
             store_screenshot(bridge, png, true, Keep { studio: false })?;
             Ok(ShotResult::Copied)
         }
-        Mode::Ocr => ocr_png(png).map(ShotResult::Ocr),
+        Mode::Ocr => ocr_png(png, &prefs.ocr_lang).map(ShotResult::Ocr),
         Mode::Annotate if prefs.annotate_keeps_raw => {
             store_screenshot(bridge, png, true, Keep { studio: true })
                 .map(|(source, _)| ShotResult::Annotate(source, preloaded))
@@ -2960,6 +3042,16 @@ pub fn open(
     pending: &Rc<Cell<bool>>,
     mode: Mode,
 ) {
+    let prefs = ShotPrefs::current();
+    if !pending.get()
+        && app
+            .windows()
+            .iter()
+            .any(|w| w.has_css_class("reaper-freeze-window"))
+    {
+        show_shot_status(app, "Finish picking the region to record first");
+        return;
+    }
     if pending.replace(true) {
         if let Some(scroll_win) = app
             .windows()
@@ -3008,19 +3100,21 @@ pub fn open(
                     return;
                 }
                 let bridge = client.borrow().clone();
-                let prefs = ShotPrefs::current();
+                let prefs = prefs.clone();
                 glib::spawn_future_local(async move {
                     let busy = crate::BusyGuard::new();
                     let frozen = held.frozen_under(pick.rect).await;
                     drop(held);
+                    let worker_prefs = prefs.clone();
                     let result = gio::spawn_blocking(move || {
-                        finish_capture(bridge, mode, frozen, pick, prefs)
+                        finish_capture(bridge, mode, frozen, pick, worker_prefs)
                     })
                     .await
                     .map_err(|_| anyhow!("screenshot worker stopped"))
                     .and_then(|result| result);
                     drop(busy);
                     done.set(false);
+                    index_saved(&result, &prefs);
                     deliver(&shot_app, &client, mode, result);
                 });
             }));
@@ -3031,6 +3125,76 @@ pub fn open(
             pending.set(false);
             report_error(&app, mode, &error);
         }
+    });
+}
+
+/// The region to record for a selection `rect` (layout px), in the layout px `slurp`
+/// prints: each edge moved out to a whole logical pixel, so nothing that was inside the
+/// frame on screen is left out, and kept on the output it was picked on, so a selection
+/// against a monitor's edge never takes a column of its neighbour. `None` when it is less
+/// than 2 px either way.
+fn record_region(desk: &Desk, rect: Rect) -> Option<RegionRect> {
+    let bounds = desk
+        .outputs
+        .iter()
+        .map(|o| o.bounds)
+        .find(|b| rect.inside(*b))
+        .unwrap_or(desk.extent);
+    let rect = rect.within(bounds)?;
+    let left = snap(rect.left).floor().max(snap(bounds.left).ceil());
+    let top = snap(rect.top).floor().max(snap(bounds.top).ceil());
+    let right = snap(rect.right).ceil().min(snap(bounds.right).floor());
+    let bottom = snap(rect.bottom).ceil().min(snap(bounds.bottom).floor());
+    let width = (right - left) as i32;
+    let height = (bottom - top) as i32;
+    (width >= 2 && height >= 2).then_some(RegionRect {
+        x: left as i32,
+        y: top as i32,
+        width,
+        height,
+    })
+}
+
+/// Freezes every output and lets the person pick the region to record exactly as a region
+/// screenshot is picked: the same frozen frame, frame, size badge, window snapping, arrow
+/// keys, `Enter` to take it, `Space` for the whole monitor and `Esc` to cancel. `done` gets
+/// the region once the picker is off screen, `None` when they cancel, or why the picker
+/// couldn't open (the caller falls back to `slurp`).
+pub(crate) fn pick_record_region(
+    app: &Application,
+    done: impl FnOnce(Result<Option<RegionRect>>) + 'static,
+) {
+    if app
+        .windows()
+        .iter()
+        .any(|w| w.has_css_class("reaper-freeze-window") || w.has_css_class("reaper-scroll-window"))
+    {
+        done(Err(anyhow!("A selection is already open")));
+        return;
+    }
+    let app = app.clone();
+    glib::spawn_future_local(async move {
+        let picker = async {
+            if !gtk4_layer_shell::is_supported() {
+                bail!("layer shell isn't available");
+            }
+            freeze_desk(&app).await
+        }
+        .await;
+        let picker = match picker {
+            Ok(picker) => picker,
+            Err(error) => {
+                done(Err(error));
+                return;
+            }
+        };
+        let weak = Rc::downgrade(&picker);
+        *picker.complete.borrow_mut() = Some(Box::new(move |selection: Option<Pick>| {
+            let region = selection
+                .zip(weak.upgrade())
+                .and_then(|(pick, picker)| record_region(&picker.desk, pick.rect));
+            done(Ok(region));
+        }));
     });
 }
 
@@ -3166,6 +3330,7 @@ fn capture_all_png() -> Result<Vec<u8>> {
 
 /// `--shot-all`: every monitor in one image, saved, copied and shown as a thumbnail.
 pub fn open_all(app: &Application, client: &Rc<RefCell<BridgeClient>>, pending: &Rc<Cell<bool>>) {
+    let prefs = ShotPrefs::current();
     if pending.replace(true) {
         if let Some(scroll_win) = app
             .windows()
@@ -3196,6 +3361,7 @@ pub fn open_all(app: &Application, client: &Rc<RefCell<BridgeClient>>, pending: 
             sfx::play(Sound::Shutter);
         }
         let result = result.map(|(source, status)| ShotResult::Screenshot { source, status });
+        index_saved(&result, &prefs);
         deliver(&app, &client, Mode::Screenshot, result);
     });
 }
@@ -3296,6 +3462,7 @@ pub fn open_direct(
     pending: &Rc<Cell<bool>>,
     what: Direct,
 ) {
+    let prefs = ShotPrefs::current();
     if pending.replace(true) {
         if let Some(scroll_win) = app
             .windows()
@@ -3329,6 +3496,7 @@ pub fn open_direct(
             sfx::play(Sound::Shutter);
         }
         let result = result.map(|(source, status)| ShotResult::Screenshot { source, status });
+        index_saved(&result, &prefs);
         deliver(&app, &client, Mode::Screenshot, result);
     });
 }
@@ -3687,6 +3855,134 @@ pub(crate) mod tests {
             ],
             windows,
         )
+    }
+
+    #[test]
+    fn a_recording_region_is_the_frame_on_screen_in_whole_layout_pixels() {
+        let desk = dual(Vec::new());
+        let region = |l, t, r, b| record_region(&desk, Rect::between((l, t), (r, b)));
+        assert_eq!(
+            region(100.0, 50.0, 740.0, 410.0),
+            Some(RegionRect {
+                x: 100,
+                y: 50,
+                width: 640,
+                height: 360
+            }),
+            "whole pixels stay as they are"
+        );
+        assert_eq!(
+            region(100.4, 50.8, 739.2, 409.6),
+            Some(RegionRect {
+                x: 100,
+                y: 50,
+                width: 640,
+                height: 360
+            }),
+            "fractional edges (1.25 scale) grow out to whole pixels"
+        );
+        assert_eq!(
+            region(
+                99.999_999_999_9,
+                50.000_000_000_1,
+                740.000_000_000_1,
+                409.999_999_999_9
+            ),
+            Some(RegionRect {
+                x: 100,
+                y: 50,
+                width: 640,
+                height: 360
+            }),
+            "float noise from the scale round trip never adds a pixel"
+        );
+        assert_eq!(region(10.0, 10.0, 10.8, 40.0), None, "under 2 px wide");
+    }
+
+    #[test]
+    fn a_recording_region_never_bleeds_onto_the_neighbouring_monitor() {
+        let desk = dual(Vec::new());
+        let edge = record_region(&desk, Rect::between((1200.3, 10.0), (1536.0, 300.0)));
+        assert_eq!(
+            edge,
+            Some(RegionRect {
+                x: 1200,
+                y: 10,
+                width: 336,
+                height: 290
+            }),
+            "ends at the left monitor's edge"
+        );
+        let whole_right = record_region(&desk, Rect::between((1536.0, 0.0), (4096.0, 1440.0)));
+        assert_eq!(
+            whole_right,
+            Some(RegionRect {
+                x: 1536,
+                y: 0,
+                width: 2560,
+                height: 1440
+            }),
+            "Space on the right monitor records exactly that monitor"
+        );
+        let across = record_region(&desk, Rect::between((1400.5, 100.0), (1700.2, 500.0)));
+        assert_eq!(
+            across,
+            Some(RegionRect {
+                x: 1400,
+                y: 100,
+                width: 301,
+                height: 400
+            }),
+            "a selection across both keeps both parts"
+        );
+    }
+
+    #[test]
+    fn a_recording_region_on_a_monitor_left_of_and_above_the_origin() {
+        let desk = Desk::laid_out(
+            vec![
+                output(Rect::between((-1280.0, -720.0), (0.0, 0.0)), (2560, 1440)),
+                output(full(1920.0, 1080.0), (1920, 1080)),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(
+            record_region(&desk, Rect::between((-640.6, -360.2), (-0.4, -0.1))),
+            Some(RegionRect {
+                x: -641,
+                y: -361,
+                width: 641,
+                height: 361
+            })
+        );
+        assert_eq!(
+            record_region(&desk, Rect::between((-5000.0, -5000.0), (-4000.0, -4000.0))),
+            None,
+            "off every monitor"
+        );
+    }
+
+    #[test]
+    fn shot_options_ride_the_ipc_line_and_refuse_anything_else() {
+        let options = ShotOptions {
+            lang: Some("eng+deu".into()),
+            ocr_json: true,
+        };
+        assert_eq!(options.words(), ["lang=eng+deu", "ocr-json"]);
+        let mut read = ShotOptions::default();
+        for word in options.words() {
+            assert_eq!(read.take_word(&word), Some(()));
+        }
+        assert_eq!(read, options);
+        let mut fresh = ShotOptions::default();
+        for bad in ["lang=eng;id", "lang=", "lang=../x", "ocr_json", "json", ""] {
+            assert_eq!(fresh.take_word(bad), None, "{bad:?}");
+        }
+        assert_eq!(read.take_word("lang=fra"), None, "one language per request");
+        assert_eq!(read.take_word("ocr-json"), None, "no repeats");
+        set_next_options(options.clone());
+        assert_eq!(take_next_options(), options);
+        assert_eq!(take_next_options(), ShotOptions::default(), "taken once");
     }
 
     #[test]

@@ -42,18 +42,28 @@ pub fn evaluate_dmabuf_readiness(
     }
 }
 
-/// Detects available hardware video encoders (NVENC, VA-API, QSV, AMF) reported by `ffmpeg -encoders`.
+/// The hardware video encoders (NVENC, VA-API, QSV, AMF) that `ffmpeg -encoders` lists,
+/// kept for the boot until `ffmpeg` itself changes (see [`reaper_core::probe_cache`]).
 pub fn detect_hw_encoders() -> Vec<String> {
-    let Ok(out) = Command::new("ffmpeg")
+    reaper_core::probe_cache::ProbeCache::open()
+        .get_or_probe_tool("hw-encoders", "ffmpeg", probe_hw_encoders)
+        .unwrap_or_default()
+}
+
+fn probe_hw_encoders() -> Option<Vec<String>> {
+    let out = Command::new("ffmpeg")
         .args(["-hide_banner", "-encoders"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .output()
-    else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
+        .ok()?;
+    out.status
+        .success()
+        .then(|| parse_hw_encoders(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// The hardware video encoders named in `ffmpeg -encoders` output.
+pub fn parse_hw_encoders(text: &str) -> Vec<String> {
     let mut found = Vec::new();
     for want in [
         "h264_nvenc",
@@ -106,6 +116,13 @@ pub fn has_drm_render_node() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hardware_encoders_are_read_from_the_encoder_list() {
+        let listing = "Encoders:\n V..... = Video\n ------\n V....D libx264              libx264 H.264\n V....D h264_nvenc           NVIDIA NVENC H.264 encoder\n V....D hevc_vaapi           H.265/HEVC (VAAPI)\n A....D aac                  AAC\n";
+        assert_eq!(parse_hw_encoders(listing), ["h264_nvenc", "hevc_vaapi"]);
+        assert!(parse_hw_encoders("").is_empty());
+    }
 
     #[test]
     fn dmabuf_readiness_requires_all_four_capabilities() {

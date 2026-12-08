@@ -208,7 +208,29 @@ shot_delay_flag() {
 }
 
 shot_cmd() {
-    local mode=${1:-freeze} flag obin secs="" target=""
+    local flag obin secs="" target="" ocr_opts=() rest=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -l|--ocr-lang)
+                if [ $# -lt 2 ]; then
+                    echo "Usage: reaper shot ocr -l <lang>  (eng, deu, eng+chi_sim…)" >&2
+                    return 2
+                fi
+                ocr_opts+=(--ocr-lang "$2")
+                shift 2
+                ;;
+            --ocr-lang=*|--ocr-json)
+                ocr_opts+=("$1")
+                shift
+                ;;
+            *)
+                rest+=("$1")
+                shift
+                ;;
+        esac
+    done
+    set -- "${rest[@]}"
+    local mode=${1:-freeze}
     case "$mode" in
         freeze|area|region) flag=--freeze-shot ;;
         ocr) flag=--ocr-shot ;;
@@ -233,7 +255,7 @@ shot_cmd() {
             fi
             ;;
         *)
-            echo "Usage: reaper shot [freeze|region|quick|all|delay [secs] [monitor|window|all|region]|ocr|annotate|scroll|window|monitor]" >&2
+            echo "Usage: reaper shot [freeze|region|quick|all|delay [secs] [monitor|window|all|region]|ocr|annotate|scroll|window|monitor] [-l <lang>] [--ocr-json]" >&2
             return 2
             ;;
     esac
@@ -242,9 +264,34 @@ shot_cmd() {
         return 1
     fi
     if [ -n "$secs" ]; then
-        exec_overlay "$obin" "$flag" --shot-delay "$secs"
+        exec_overlay "$obin" "$flag" --shot-delay "$secs" "${ocr_opts[@]}"
     fi
-    exec_overlay "$obin" "$flag"
+    exec_overlay "$obin" "$flag" "${ocr_opts[@]}"
+}
+
+warm_cmd() {
+    local obin
+    if ! obin=$(overlay_bin); then
+        echo "reaper: overlay binary not built (run: cd $ROOT && cargo build --release -p reaper-overlay)" >&2
+        return 1
+    fi
+    exec_overlay "$obin" --warm "$@"
+}
+
+ocr_cmd() {
+    local obin target abs
+    target="${1:-}"
+    if [ -z "$target" ] || [ ! -r "$target" ]; then
+        echo "Usage: reaper ocr <image-path> [-l <lang>] [--ocr-json]" >&2
+        return 2
+    fi
+    shift
+    abs=$(readlink -f -- "$target" 2>/dev/null || printf '%s' "$target")
+    if ! obin=$(overlay_bin); then
+        echo "reaper: overlay binary not built (run: cd $ROOT && cargo build --release -p reaper-overlay)" >&2
+        return 1
+    fi
+    exec "$obin" --ocr-file "$abs" "$@"
 }
 
 pins_cmd() {
@@ -1053,6 +1100,15 @@ case "$cmd" in
     toggle-record)
         toggle_pill --toggle-record
         ;;
+    record-region)
+        toggle_pill --record-region
+        ;;
+    warm)
+        warm_cmd "$@"
+        ;;
+    ocr)
+        ocr_cmd "$@"
+        ;;
     toggle-pause)
         api_call POST "/api/record/pause" "{}" "pause or resume"
         ;;
@@ -1092,7 +1148,7 @@ case "$cmd" in
                 -d "{\"button\":\"${1:-left}\"}" >/dev/null 2>&1 || true
         ;;
     *)
-        echo "Usage: reaper-studio [pill|shot|scroll-shot|pins|last|pause|resume|toggle-pause|toggle-record|stop|studio|status|setup|bridge|bridge-fg|mcp|doctor|install|agent|iphone-cam|click]" >&2
+        echo "Usage: reaper-studio [pill|shot|scroll-shot|pins|last|ocr|pause|resume|toggle-pause|toggle-record|record-region|stop|studio|status|setup|bridge|bridge-fg|warm|mcp|doctor|install|agent|iphone-cam|click]" >&2
         exit 2
         ;;
 esac

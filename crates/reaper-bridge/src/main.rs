@@ -148,6 +148,15 @@ struct AgentComposePayload {
 struct OcrPayload {
     #[serde(default)]
     image_path: Option<String>,
+    /// `tesseract -l` languages (`eng`, `eng+deu`); refused unless they are language codes.
+    #[serde(default)]
+    lang: Option<String>,
+    /// Answer with each word's box as well as the text.
+    #[serde(default)]
+    words: Option<bool>,
+    /// Keep `<image>.ocr.json` beside a media file that was read.
+    #[serde(default)]
+    sidecar: Option<bool>,
     #[serde(default)]
     data_url: Option<String>,
     #[serde(default)]
@@ -615,16 +624,7 @@ fn file_uri(path: &Path) -> String {
 fn copy_file_uri_to_clipboard(path: &Path, roots: &[PathBuf]) -> Result<(), String> {
     let canon = reaper_core::project::confine_user_file(path, roots)?;
     let uri = format!("{}\r\n", file_uri(&canon));
-    let mut cmd = if Command::new("systemctl")
-        .args(["--user", "is-system-running"])
-        .stderr(Stdio::null())
-        .output()
-        .is_ok_and(|o| {
-            matches!(
-                String::from_utf8_lossy(&o.stdout).trim(),
-                "running" | "degraded"
-            )
-        }) {
+    let mut cmd = if reaper_core::capture::is_systemd_user_active() {
         let mut scoped = Command::new("systemd-run");
         scoped.args([
             "--user",
@@ -3440,23 +3440,18 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                 };
                 let resp = match target_path {
                     Some(safe_path) => {
-                        let out = std::process::Command::new("tesseract")
-                            .arg(&safe_path)
-                            .arg("stdout")
-                            .arg("--psm")
-                            .arg("3")
-                            .output();
-                        match out {
-                            Ok(o) if o.status.success() => {
-                                let text = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                        let requested = payload.lang.as_deref().unwrap_or(reaper_core::ocr::DEFAULT_LANGUAGE);
+                        let from_file = temp_ocr_file.is_none();
+                        let outcome = reaper_core::ocr::parse_language(requested).and_then(|lang| {
+                            let result = reaper_core::ocr::recognize(&safe_path, &lang, reaper_core::ocr::OCR_BUDGET)?;
+                            Ok((lang, result))
+                        });
+                        match outcome {
+                            Ok((lang, Some(result))) => {
+                                let text = result.text.clone();
                                 let mut copied = false;
                                 if payload.copy.unwrap_or(true) && !text.is_empty() {
-                                    let mut cmd = if Command::new("systemctl")
-                                        .args(["--user", "is-system-running"])
-                                        .stderr(Stdio::null())
-                                        .output()
-                                        .is_ok_and(|o| matches!(String::from_utf8_lossy(&o.stdout).trim(), "running" | "degraded"))
-                                    {
+                                    let mut cmd = if reaper_core::capture::is_systemd_user_active() {
                                         let mut scoped = Command::new("systemd-run");
                                         scoped.args([
                                             "--user", "--scope", "--collect", "--quiet",
@@ -3481,20 +3476,31 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
                                         copied = child.wait().is_ok_and(|s| s.success());
                                     }
                                 }
-                                json_response(
-                                    200,
-                                    serde_json::json!({"text": text, "copied": copied}).to_string(),
-                                    origin_ref,
-                                )
+                                let sidecar = (from_file && payload.sidecar.unwrap_or(false))
+                                    .then(|| reaper_core::ocr::write_sidecar(&safe_path, &lang, &result))
+                                    .and_then(|written| written.map_err(|e| eprintln!("reaper-bridge: OCR sidecar: {e}")).ok());
+                                let mut body = serde_json::json!({"text": text, "copied": copied, "lang": lang});
+                                if payload.words.unwrap_or(false) {
+                                    body["words"] = serde_json::to_value(&result.words).unwrap_or_default();
+                                }
+                                if let Some(path) = sidecar {
+                                    body["sidecar"] = serde_json::Value::String(path.to_string_lossy().into_owned());
+                                }
+                                json_response(200, body.to_string(), origin_ref)
                             }
-                            Ok(o) => json_response(
+                            Ok((_, None)) => json_response(
                                 500,
-                                serde_json::json!({"error": String::from_utf8_lossy(&o.stderr).trim()}).to_string(),
+                                serde_json::json!({"error": "tesseract unavailable"}).to_string(),
+                                origin_ref,
+                            ),
+                            Err(e @ reaper_core::ocr::OcrError::BadLanguage(_)) => json_response(
+                                400,
+                                serde_json::json!({"error": e.to_string()}).to_string(),
                                 origin_ref,
                             ),
                             Err(e) => json_response(
                                 500,
-                                serde_json::json!({"error": format!("tesseract unavailable: {e}")}).to_string(),
+                                serde_json::json!({"error": e.to_string()}).to_string(),
                                 origin_ref,
                             ),
                         }

@@ -1464,7 +1464,7 @@ fn validate_and_select_audio(
     Ok(())
 }
 
-fn is_systemd_user_active() -> bool {
+fn probe_systemd_user_running() -> bool {
     let Ok(out) = Command::new("systemctl")
         .args(["--user", "is-system-running"])
         .stderr(Stdio::null())
@@ -1474,6 +1474,24 @@ fn is_systemd_user_active() -> bool {
     };
     let state = String::from_utf8_lossy(&out.stdout);
     matches!(state.trim(), "running" | "degraded")
+}
+
+/// Whether the user's service manager runs, so helpers can go in their own scope. A yes is
+/// kept for the boot (see [`crate::probe_cache`]) while the manager's socket is still there;
+/// a no is asked again, since the manager may still be starting.
+pub fn is_systemd_user_active() -> bool {
+    let manager_socket = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(|dir| Path::new(&dir).join("systemd").join("private"));
+    let cache = crate::probe_cache::ProbeCache::open();
+    if !manager_socket.is_some_and(|socket| socket.exists()) {
+        cache.invalidate("systemd-user");
+        return probe_systemd_user_running();
+    }
+    cache
+        .get_or_probe_tool("systemd-user", "systemctl", || {
+            probe_systemd_user_running().then_some(true)
+        })
+        .unwrap_or(false)
 }
 
 fn spawn_gsr_process(unit_name: &str, args: &[String], stderr_file: File) -> Result<Child, String> {

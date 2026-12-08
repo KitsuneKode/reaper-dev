@@ -138,7 +138,7 @@ fn flash(label: &glib::WeakRef<Label>, text: &str) {
 }
 
 fn local_ocr(path: &Path) -> Result<Option<String>, String> {
-    crate::ocr::read_text(path, &crate::ocr::preferred_language()).map_err(|e| format!("{e:#}"))
+    crate::ocr::read_saved(path, &crate::ocr::preferred_language()).map_err(|e| format!("{e:#}"))
 }
 
 /// The CleanShot-style corner thumbnail for a saved capture.
@@ -373,7 +373,7 @@ pub fn show_thumbnail(
         });
     }
     {
-        let p = path.clone();
+        let p = source.picture.clone().unwrap_or_else(|| path.clone());
         let note = note_ref.clone();
         let client = Rc::clone(client);
         let busy = Rc::clone(&busy);

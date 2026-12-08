@@ -76,7 +76,7 @@ pub struct BridgeAudioLevel {
     pub mic_muted: bool,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct RegionRect {
     pub x: i32,
     pub y: i32,
