@@ -36,6 +36,8 @@ pub enum NoteKind {
     Note,
     /// A bare point in time to come back to.
     Marker,
+    /// Something to do after the take, at the moment it came up.
+    Todo,
 }
 
 /// One timestamped note.
@@ -210,6 +212,20 @@ pub fn chapters(notes: &[Note]) -> Vec<ChapterMarker> {
         .collect()
 }
 
+/// The chapters noted for project `id` in `projects`, each kept inside `[0, duration_ms]`;
+/// none when the id isn't a project id or nothing was noted.
+pub fn chapters_for_project(projects: &Path, id: &str, duration_ms: u64) -> Vec<ChapterMarker> {
+    let Ok(path) = project_notes_path(projects, id) else {
+        return Vec::new();
+    };
+    let notes = read_notes(&path).unwrap_or_default();
+    let mut marks = chapters(&notes);
+    for mark in &mut marks {
+        mark.t_ms = mark.t_ms.min(duration_ms);
+    }
+    marks
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,6 +341,39 @@ mod tests {
         assert!(append_note(&path, &note).is_err());
         assert!(read_notes(&path).is_err());
         assert_eq!(fs::read_to_string(&target)?, "", "the target is untouched");
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_take_gets_its_noted_chapters_inside_its_length() -> Result<(), NoteError> {
+        let dir = temp_dir("take");
+        let path = project_notes_path(&dir, "rec-7").map_err(io::Error::other)?;
+        append_note(
+            &path,
+            &Note::new(4_000, NoteKind::Chapter, "Deploy", "shuush")?,
+        )?;
+        append_note(
+            &path,
+            &Note::new(9_000, NoteKind::Todo, "fix copy", "keyboard")?,
+        )?;
+        append_note(&path, &Note::new(99_000, NoteKind::Chapter, "", "voice")?)?;
+        assert!(fs::read_to_string(&path)?.contains(r#""kind":"todo""#));
+        assert_eq!(
+            chapters_for_project(&dir, "rec-7", 60_000),
+            vec![
+                ChapterMarker {
+                    t_ms: 4_000,
+                    title: "Deploy".into()
+                },
+                ChapterMarker {
+                    t_ms: 60_000,
+                    title: "Chapter 2".into()
+                },
+            ]
+        );
+        assert!(chapters_for_project(&dir, "../rec-7", 60_000).is_empty());
+        assert!(chapters_for_project(&dir, "rec-8", 60_000).is_empty());
         let _ = fs::remove_dir_all(dir);
         Ok(())
     }

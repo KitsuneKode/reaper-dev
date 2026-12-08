@@ -3325,7 +3325,11 @@ impl RecorderController {
                 speed_ramps: Vec::new(),
             },
             zooms,
-            chapters: Vec::new(),
+            chapters: crate::notes::chapters_for_project(
+                &projects_dir(),
+                &rec.project_id,
+                duration_ms,
+            ),
             transition: "cut".into(),
             smooth_cursor: true,
             click_ripples: true,

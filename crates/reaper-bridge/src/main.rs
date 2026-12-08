@@ -12,13 +12,15 @@ use reaper_core::export::{
     export_video_checked, export_video_with_progress, ExportFailure, ExportOptions, ExportPreset,
     ExportProgress, EXPORT_CANCELLED,
 };
+use reaper_core::notes::{self, Note, NoteKind};
 use reaper_core::presets;
 use reaper_core::project::{
     data_dir, delete_project, export_captions_srt, export_captions_vtt, exports_dir,
     list_projects_full, load_project, load_project_telemetry, media_dir, new_id, now_iso,
-    projects_dir, sanitize_filename, save_project_cas, screenshots_dir, validate_project_id,
-    write_file_durable, BackdropConfig, CaptionStyle, ChapterMarker, FrameStyle, ReaperProject,
-    SaveError, ScreenshotProject, TakeRemoval, VideoProject, VideoTrimRange, WebcamConfig,
+    project_file, projects_dir, sanitize_filename, save_project_cas, screenshots_dir,
+    validate_project_id, write_file_durable, BackdropConfig, CaptionStyle, ChapterMarker,
+    FrameStyle, ReaperProject, SaveError, ScreenshotProject, TakeRemoval, VideoProject,
+    VideoTrimRange, WebcamConfig,
 };
 use reaper_core::scroll::stitch_png_files;
 use reaper_core::telemetry::{
@@ -2665,6 +2667,121 @@ fn finite(v: f64) -> Option<f64> {
     v.is_finite().then(|| (v * 10.0).round() / 10.0)
 }
 
+/// A note sent to `POST /api/notes`. With no `project_id` it goes to the take recording
+/// now, and with no `ts_ms` it lands at that take's current moment.
+#[derive(Debug, Deserialize)]
+struct NotePayload {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    ts_ms: Option<u64>,
+    #[serde(default = "default_note_kind")]
+    kind: NoteKind,
+    #[serde(default)]
+    text: String,
+    #[serde(default = "default_note_source")]
+    source: String,
+}
+
+fn default_note_kind() -> NoteKind {
+    NoteKind::Note
+}
+
+fn default_note_source() -> String {
+    "api".into()
+}
+
+/// The take recording now: its project and how far in it is (pauses left out).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveTake {
+    project_id: String,
+    elapsed_ms: u64,
+}
+
+fn active_take(status: &RecordingStatus) -> Option<ActiveTake> {
+    if !status.recording {
+        return None;
+    }
+    Some(ActiveTake {
+        project_id: status.active_project_id.clone()?,
+        elapsed_ms: status.elapsed_ms,
+    })
+}
+
+type NotesReply = Result<serde_json::Value, (u16, String)>;
+
+/// The project a notes request is about and its notes file: the one named (a checked id
+/// of a saved project or the take recording now) or else the take recording now.
+fn notes_target(
+    projects: &Path,
+    requested: Option<&str>,
+    active: Option<&ActiveTake>,
+) -> Result<(String, PathBuf, bool), (u16, String)> {
+    let id = match requested.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => validate_project_id(raw).map_err(|e| (400, e))?,
+        None => active
+            .map(|a| a.project_id.clone())
+            .ok_or_else(|| (409, "no active recording".to_string()))?,
+    };
+    let recording = active.is_some_and(|a| a.project_id == id);
+    if !recording && !project_file(projects, &id).is_ok_and(|p| p.is_file()) {
+        return Err((404, "project not found".into()));
+    }
+    let path = notes::project_notes_path(projects, &id).map_err(|e| (400, e))?;
+    Ok((id, path, recording))
+}
+
+fn add_note(projects: &Path, body: &str, active: Option<&ActiveTake>) -> NotesReply {
+    let payload: NotePayload =
+        serde_json::from_str(body).map_err(|e| (400, format!("invalid note: {e}")))?;
+    let (id, path, recording) = notes_target(projects, payload.project_id.as_deref(), active)?;
+    let ts_ms = match (payload.ts_ms, active) {
+        (Some(ts), _) => ts,
+        (None, Some(take)) if recording => take.elapsed_ms,
+        _ => {
+            return Err((
+                400,
+                "ts_ms is needed for a take that isn't recording".into(),
+            ))
+        }
+    };
+    let note = Note::new(ts_ms, payload.kind, &payload.text, &payload.source)
+        .map_err(|e| (400, e.to_string()))?;
+    notes::append_note(&path, &note).map_err(|e| {
+        eprintln!("reaper-bridge: couldn't append a note for {id}: {e}");
+        (500, "couldn't save the note".to_string())
+    })?;
+    Ok(serde_json::json!({"project_id": id, "recording": recording, "note": note}))
+}
+
+fn list_notes(projects: &Path, query: Option<&str>, active: Option<&ActiveTake>) -> NotesReply {
+    let requested = query.and_then(|q| {
+        extract_query_param(q, "project_id").or_else(|| extract_query_param(q, "project"))
+    });
+    let (id, path, recording) = notes_target(projects, requested, active)?;
+    let list = notes::read_notes(&path).map_err(|e| {
+        eprintln!("reaper-bridge: couldn't read the notes for {id}: {e}");
+        (500, "couldn't read the notes".to_string())
+    })?;
+    Ok(serde_json::json!({
+        "project_id": id,
+        "recording": recording,
+        "chapters": notes::chapters(&list),
+        "notes": list,
+    }))
+}
+
+fn notes_response(reply: NotesReply, origin: Option<&str>) -> Response<io::Cursor<Vec<u8>>> {
+    match reply {
+        Ok(value) => json_response(200, value.to_string(), origin),
+        Err((status, error)) => json_response(
+            status,
+            serde_json::json!({ "error": error }).to_string(),
+            origin,
+        ),
+    }
+}
+
 fn handle_request(mut req: Request, state: Arc<BridgeState>) {
     state.touch();
     let _in_flight = InFlight::enter(&state.in_flight);
@@ -3135,6 +3252,18 @@ fn handle_request(mut req: Request, state: Arc<BridgeState>) {
             json_ok(&serde_json::json!({"cancelled": job.is_some(), "job": job}), origin_ref)
         }
         (Method::Get, "/api/status") => json_ok(&state.ctrl.status(), origin_ref),
+        (Method::Post, "/api/notes") => notes_response(
+            add_note(&projects_dir(), &body, active_take(&state.ctrl.status()).as_ref()),
+            origin_ref,
+        ),
+        (Method::Get, "/api/notes") => notes_response(
+            list_notes(
+                &projects_dir(),
+                query_opt.as_deref(),
+                active_take(&state.ctrl.status()).as_ref(),
+            ),
+            origin_ref,
+        ),
         (Method::Get, "/api/appearance") => json_ok(
             &serde_json::json!({"mode": state_home().as_deref().and_then(desktop_appearance)}),
             origin_ref,
@@ -5426,5 +5555,188 @@ mod tests {
         tracker.update(job, done);
         assert_eq!(tracker.request_cancel(None), None);
         assert!(!flag.load(Ordering::Relaxed));
+    }
+
+    mod notes_api {
+        use super::*;
+
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn scratch(tag: &str) -> Scratch {
+            let dir = std::env::temp_dir().join(format!(
+                "reaper-notes-api-{tag}-{}-{}",
+                std::process::id(),
+                new_id("t")
+            ));
+            fs::create_dir_all(dir.join("projects")).unwrap();
+            Scratch(dir)
+        }
+
+        fn take() -> ActiveTake {
+            ActiveTake {
+                project_id: "rec-live".into(),
+                elapsed_ms: 12_500,
+            }
+        }
+
+        #[test]
+        fn a_note_lands_on_the_take_recording_now() {
+            let dir = scratch("live");
+            let projects = dir.0.join("projects");
+            let live = take();
+            let reply = add_note(
+                &projects,
+                r#"{"kind":"chapter","text":"Setup","source":"shuush"}"#,
+                Some(&live),
+            )
+            .unwrap();
+            assert_eq!(reply["project_id"], "rec-live");
+            assert_eq!(reply["recording"], true);
+            assert_eq!(reply["note"]["ts_ms"], 12_500);
+            add_note(
+                &projects,
+                r#"{"ts_ms":3000,"kind":"todo","text":"fix the typo"}"#,
+                Some(&live),
+            )
+            .unwrap();
+            add_note(&projects, r#"{"text":"plain"}"#, Some(&live)).unwrap();
+            let body = fs::read_to_string(projects.join("rec-live.notes.jsonl")).unwrap();
+            assert_eq!(body.lines().count(), 3);
+            assert!(body.contains(r#""source":"api""#));
+
+            let listed = list_notes(&projects, None, Some(&live)).unwrap();
+            let kinds: Vec<&str> = listed["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| n["kind"].as_str().unwrap())
+                .collect();
+            assert_eq!(kinds, ["todo", "chapter", "note"]);
+            assert_eq!(
+                listed["chapters"],
+                serde_json::json!([{"t_ms": 12500, "title": "Setup"}])
+            );
+            let by_id = list_notes(&projects, Some("project=rec-live"), Some(&live)).unwrap();
+            assert_eq!(by_id["notes"], listed["notes"]);
+        }
+
+        #[test]
+        fn a_saved_project_takes_notes_only_with_a_time() {
+            let dir = scratch("saved");
+            let projects = dir.0.join("projects");
+            fs::write(projects.join("rec-old.reaper.json"), "{}").unwrap();
+            let missing_time = add_note(&projects, r#"{"project_id":"rec-old","text":"x"}"#, None);
+            assert_eq!(missing_time.unwrap_err().0, 400);
+            let ok = add_note(
+                &projects,
+                r#"{"project_id":"rec-old","ts_ms":900,"kind":"marker"}"#,
+                Some(&take()),
+            )
+            .unwrap();
+            assert_eq!(ok["recording"], false);
+            let listed = list_notes(&projects, Some("project_id=rec-old"), None).unwrap();
+            assert_eq!(listed["notes"][0]["ts_ms"], 900);
+            assert_eq!(
+                add_note(&projects, r#"{"project_id":"rec-none","ts_ms":1}"#, None)
+                    .unwrap_err()
+                    .0,
+                404
+            );
+            assert_eq!(
+                add_note(&projects, r#"{"text":"x"}"#, None).unwrap_err().0,
+                409
+            );
+            assert_eq!(list_notes(&projects, None, None).unwrap_err().0, 409);
+            assert_eq!(
+                add_note(
+                    &projects,
+                    r#"{"text":"x","source":"Bad Source"}"#,
+                    Some(&take())
+                )
+                .unwrap_err()
+                .0,
+                400
+            );
+            assert_eq!(
+                add_note(&projects, r#"{"kind":"shout"}"#, Some(&take()))
+                    .unwrap_err()
+                    .0,
+                400
+            );
+        }
+
+        #[test]
+        fn a_project_id_can_never_reach_outside_the_projects_folder() {
+            let dir = scratch("traversal");
+            let projects = dir.0.join("projects");
+            fs::write(dir.0.join("victim.reaper.json"), "{}").unwrap();
+            let hostile = [
+                "../victim",
+                "..",
+                "../../etc/passwd",
+                "a/b",
+                "/etc/passwd",
+                ".hidden",
+                "rec.evil",
+                "%2e%2e%2fvictim",
+                "rec\\..\\x",
+                "rec\u{0}x",
+            ];
+            for id in hostile {
+                let body =
+                    serde_json::json!({"project_id": id, "ts_ms": 1, "text": "x"}).to_string();
+                let err = add_note(&projects, &body, Some(&take())).unwrap_err();
+                assert_eq!(err.0, 400, "{id:?} -> {err:?}");
+                let err = list_notes(&projects, Some(&format!("project={id}")), None).unwrap_err();
+                assert!(matches!(err.0, 400 | 409), "{id:?} -> {err:?}");
+            }
+            let left: Vec<_> = fs::read_dir(&dir.0)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                left.len(),
+                2,
+                "nothing written beside the projects: {left:?}"
+            );
+            assert_eq!(fs::read_dir(&projects).unwrap().count(), 0);
+        }
+
+        #[test]
+        fn the_notes_endpoint_needs_the_token() {
+            use std::net::TcpStream;
+            let server = Server::http("127.0.0.1:0").unwrap();
+            let addr = server.server_addr().to_ip().unwrap();
+            let state = Arc::new(test_state(addr.port()));
+            let ask = |token: &str| {
+                let mut tcp = TcpStream::connect(addr).unwrap();
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let body = r#"{"text":"hi"}"#;
+                write!(
+                    tcp,
+                    "POST /api/notes HTTP/1.1\r\nHost: {addr}\r\nX-Reaper-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                let req = server
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap()
+                    .unwrap();
+                handle_request(req, Arc::clone(&state));
+                let mut reply = String::new();
+                let _ = tcp.read_to_string(&mut reply);
+                reply
+            };
+            assert!(ask("wrong").starts_with("HTTP/1.1 401"));
+            let idle = ask("test-token");
+            assert!(idle.starts_with("HTTP/1.1 409"), "{idle}");
+            assert!(idle.contains("no active recording"));
+        }
     }
 }

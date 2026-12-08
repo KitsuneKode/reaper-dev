@@ -2,6 +2,7 @@ use reaper_core::ai_cut::{
     analyze_video_project, apply_agent_patch, transcribe_video_project, AgentVideoPatch,
     AnalyzeOptions,
 };
+use reaper_core::bundle;
 use reaper_core::export::{export_video, ExportOptions, ExportPreset};
 use reaper_core::project::{
     list_projects_full, load_project, load_project_telemetry, media_dir, new_id, projects_dir,
@@ -718,6 +719,39 @@ fn tool_definitions() -> Value {
             "name": "reaper_record_status",
             "description": "Read live recording, pause, and replay buffer status from reaper-bridge.",
             "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "reaper_inspect_capture",
+            "description": "Inspect one capture in a single read: its .reapercap manifest (kind, media, dims, created_at) plus the OCR text, narrated notes, chapters and captions that go with it. `target` is a .reapercap file, a screenshot or video path, or a saved project id. With `write`, keeps a .reapercap manifest beside the media.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string" },
+                    "write": { "type": "boolean" }
+                },
+                "required": ["target"]
+            }
+        },
+        {
+            "name": "reaper_add_note",
+            "description": "Drop a timestamped chapter, note, todo or marker into the take recording now (at its current moment), or into a saved recording with project_id and ts_ms.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["chapter", "note", "todo", "marker"] },
+                    "project_id": { "type": "string" },
+                    "ts_ms": { "type": "integer", "minimum": 0 }
+                }
+            }
+        },
+        {
+            "name": "reaper_list_notes",
+            "description": "List the narrated notes and chapter markers of the take recording now, or of a saved recording by project_id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "project_id": { "type": "string" } }
+            }
         }
     ])
 }
@@ -1123,6 +1157,45 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 BridgeCall::Unavailable => Err("reaper-bridge is not running".into()),
             }
         }
+        "reaper_inspect_capture" => {
+            let target = args["target"].as_str().unwrap_or("");
+            inspect_capture(target, &pdir, args["write"].as_bool().unwrap_or(false))
+        }
+        "reaper_add_note" => {
+            let mut body = json!({
+                "text": args["text"].as_str().unwrap_or(""),
+                "kind": args["kind"].as_str().unwrap_or("note"),
+                "source": "agent",
+            });
+            if let Some(id) = args["project_id"].as_str() {
+                body["project_id"] = json!(validate_project_id(id)?);
+            }
+            if let Some(ts) = args["ts_ms"].as_u64() {
+                body["ts_ms"] = json!(ts);
+            }
+            match bridge_request(
+                "POST",
+                "/api/notes",
+                Some(&body),
+                None,
+                Duration::from_secs(5),
+            ) {
+                BridgeCall::Ok(v) => Ok(v),
+                BridgeCall::Err(e) => Err(e),
+                BridgeCall::Unavailable => Err("reaper-bridge is not running".into()),
+            }
+        }
+        "reaper_list_notes" => {
+            let path = match args["project_id"].as_str() {
+                Some(id) => format!("/api/notes?project_id={}", validate_project_id(id)?),
+                None => "/api/notes".into(),
+            };
+            match bridge_request("GET", &path, None, None, Duration::from_secs(5)) {
+                BridgeCall::Ok(v) => Ok(v),
+                BridgeCall::Err(e) => Err(e),
+                BridgeCall::Unavailable => Err("reaper-bridge is not running".into()),
+            }
+        }
         "reaper_record_status" => {
             match bridge_request("GET", "/api/status", None, None, Duration::from_secs(5)) {
                 BridgeCall::Ok(v) => Ok(v),
@@ -1131,6 +1204,55 @@ fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             }
         }
         _ => Err(format!("unknown tool: {name}")),
+    }
+}
+
+/// Inspects `target`: a `.reapercap`, a picture or video path, or a saved project id.
+/// With `write`, a capture that has no manifest yet gets one beside its media.
+fn inspect_capture(target: &str, projects: &Path, write: bool) -> Result<Value, String> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err("target (a capture path or project id) is required".into());
+    }
+    let path = Path::new(target);
+    let summary = if path.exists() {
+        bundle::inspect(path).map_err(|e| e.to_string())?
+    } else {
+        let id = validate_project_id(target).map_err(|_| format!("no capture at {target}"))?;
+        let project = load_project(projects, &id)
+            .map_err(|_| format!("no capture file or saved project named {target}"))?;
+        bundle::inspect_project(&project, projects).map_err(|e| e.to_string())?
+    };
+    let mut value = serde_json::to_value(&summary).map_err(|e| e.to_string())?;
+    if write && summary.manifest_path.is_none() {
+        let dest = bundle::manifest_path_for(Path::new(&summary.media_path))
+            .ok_or("the media has no file name")?;
+        bundle::write_manifest(&dest, &summary.manifest).map_err(|e| e.to_string())?;
+        value["manifest_path"] = json!(dest.display().to_string());
+    }
+    Ok(value)
+}
+
+/// `reaper-mcp inspect <path|project-id> [--write]`: prints the capture summary as JSON.
+fn run_inspect_cli(args: &[String]) -> i32 {
+    let write = args.iter().any(|a| a == "--write");
+    let targets: Vec<&String> = args.iter().filter(|a| *a != "--write").collect();
+    let [target] = targets.as_slice() else {
+        eprintln!("Usage: reaper inspect <capture.reapercap|picture|video|project-id> [--write]");
+        return 2;
+    };
+    match inspect_capture(target, &projects_dir(), write) {
+        Ok(value) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&value).unwrap_or_default()
+            );
+            0
+        }
+        Err(error) => {
+            eprintln!("reaper: {error}");
+            1
+        }
     }
 }
 
@@ -1207,6 +1329,10 @@ fn handle_rpc_line(trimmed: &str) -> Option<Value> {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "inspect") {
+        std::process::exit(run_inspect_cli(&args[1..]));
+    }
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     for line in stdin.lock().lines().map_while(Result::ok) {
@@ -1286,7 +1412,7 @@ mod tests {
         })
         .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 14);
+        assert_eq!(tools.len(), 17);
         let export = tools
             .iter()
             .find(|tool| tool["name"] == "reaper_export_video")
@@ -1316,5 +1442,42 @@ mod tests {
         })
         .unwrap();
         assert_eq!(prompts["result"]["prompts"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn inspect_reads_a_capture_and_keeps_its_manifest() {
+        let dir = std::env::temp_dir().join(format!(
+            "reaper-mcp-inspect-{}-{}",
+            std::process::id(),
+            new_id("t")
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let shot = dir.join("shot.png");
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend(640u32.to_be_bytes());
+        png.extend(480u32.to_be_bytes());
+        fs::write(&shot, &png).unwrap();
+        let shown = inspect_capture(&shot.to_string_lossy(), &dir, true).unwrap();
+        assert_eq!(shown["manifest"]["kind"], "screenshot");
+        assert_eq!(shown["manifest"]["dims"]["width"], 640);
+        let manifest = dir.join("shot.png.reapercap");
+        assert_eq!(shown["manifest_path"], manifest.to_string_lossy().as_ref());
+        let again = inspect_capture(&manifest.to_string_lossy(), &dir, false).unwrap();
+        assert_eq!(again["manifest"], shown["manifest"]);
+        assert!(inspect_capture("../nope", &dir, false).is_err());
+        assert!(inspect_capture("", &dir, false).is_err());
+        assert!(inspect_capture("rec-missing", &dir, false).is_err());
+        let tools = tool_definitions();
+        for name in [
+            "reaper_inspect_capture",
+            "reaper_add_note",
+            "reaper_list_notes",
+        ] {
+            assert!(
+                tools.as_array().unwrap().iter().any(|t| t["name"] == name),
+                "{name}"
+            );
+        }
+        let _ = fs::remove_dir_all(dir);
     }
 }

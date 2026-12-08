@@ -1,4 +1,5 @@
 pub mod ai_cut;
+pub mod bundle;
 mod camera_rec;
 pub mod cameras;
 pub mod capture;
@@ -19,6 +20,7 @@ pub mod render_plan;
 pub mod scroll;
 pub mod telemetry;
 pub mod user_file;
+pub mod voxtype;
 
 pub use ai_cut::{
     analyze_video_project, apply_agent_patch, transcribe_video_project, AgentVideoPatch,

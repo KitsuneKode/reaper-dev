@@ -487,24 +487,62 @@ pub fn voiced_spans_from_silences(silences: &[CutSuggestion], duration_ms: u64) 
     chunked
 }
 
-fn find_stt_engine() -> Option<(&'static str, std::path::PathBuf)> {
-    for name in ["voxtype", "whisper-cli", "whisper"] {
+/// Every local speech-to-text tool installed, best first: `voxtype` (warm daemon, word
+/// times), then `whisper-cli`, then `whisper`.
+fn find_stt_engines() -> Vec<(&'static str, std::path::PathBuf)> {
+    let mut found = Vec::new();
+    'names: for name in ["voxtype", "whisper-cli", "whisper"] {
         if let Ok(path_var) = std::env::var("PATH") {
             for dir in std::env::split_paths(&path_var) {
                 let cand = dir.join(name);
                 if cand.is_file() {
-                    return Some((name, cand));
+                    found.push((name, cand));
+                    continue 'names;
                 }
             }
         }
         if let Some(home) = dirs::home_dir() {
             let local = home.join(".local/bin").join(name);
             if local.is_file() {
-                return Some((name, local));
+                found.push((name, local));
             }
         }
     }
-    None
+    found
+}
+
+/// One slice's transcript: its text, its words on the recording's timeline, and whether
+/// those word times came from the decoder.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SliceTranscript {
+    pub text: String,
+    pub words: Vec<CaptionWord>,
+    pub precise: bool,
+}
+
+/// Runs `run` with the first engine in `engines`; when it fails and another engine is
+/// left, that engine is dropped for the rest of the job and the next one is tried, so a
+/// voxtype without `--json` or a whisper-cli without a model costs one attempt.
+pub fn transcribe_with_fallback<F>(
+    engines: &mut Vec<(&'static str, std::path::PathBuf)>,
+    mut run: F,
+) -> Result<SliceTranscript, String>
+where
+    F: FnMut(&str, &Path) -> Result<SliceTranscript, String>,
+{
+    loop {
+        let Some((engine, bin)) = engines.first().cloned() else {
+            return Err("no speech-to-text tool is left to try".into());
+        };
+        match run(engine, &bin) {
+            Ok(transcript) => return Ok(transcript),
+            Err(error) if engines.len() > 1 => {
+                eprintln!("reaper: {engine} failed ({error}); trying {}", engines[1].0);
+                engines.remove(0);
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn find_whisper_model() -> Option<std::path::PathBuf> {
@@ -695,14 +733,31 @@ fn transcribe_wav_slice(
     wav_path: &Path,
     start_ms: u64,
     end_ms: u64,
-) -> Result<(String, Vec<CaptionWord>), String> {
+) -> Result<SliceTranscript, String> {
+    if engine == "voxtype" {
+        let budget = crate::voxtype::budget_for(end_ms.saturating_sub(start_ms));
+        let t =
+            crate::voxtype::transcribe_file(bin, wav_path, budget).map_err(|e| e.to_string())?;
+        let words = t.caption_words(start_ms, end_ms);
+        let text = if t.text.trim().is_empty() {
+            words
+                .iter()
+                .map(|w| w.word.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            transcript_text(&t.text)
+        };
+        return Ok(SliceTranscript {
+            text,
+            precise: t.timing_source.is_precise() && !t.words.is_empty(),
+            words,
+        });
+    }
     let mut cmd = crate::capture::pdeathsig_command(&bin.to_string_lossy());
     let json_prefix = wav_path.with_extension("out");
     let json_path = wav_path.with_extension("out.json");
     match engine {
-        "voxtype" => {
-            cmd.args(["transcribe"]).arg(wav_path);
-        }
         "whisper-cli" => {
             let model = find_whisper_model().ok_or_else(|| {
                 "whisper-cli needs a GGML model (set REAPER_WHISPER_MODEL or place ggml-*.bin in ~/.local/share/whisper.cpp)".to_string()
@@ -738,14 +793,19 @@ fn transcribe_wav_slice(
                     .map(|w| w.word.as_str())
                     .collect::<Vec<_>>()
                     .join(" ");
-                return Ok((text, words));
+                return Ok(SliceTranscript {
+                    text,
+                    words,
+                    precise: true,
+                });
             }
         }
     }
-    Ok((
-        transcript_text(&String::from_utf8_lossy(&out.stdout)),
-        Vec::new(),
-    ))
+    Ok(SliceTranscript {
+        text: transcript_text(&String::from_utf8_lossy(&out.stdout)),
+        words: Vec::new(),
+        precise: false,
+    })
 }
 
 const FRAME_MS: u64 = 20;
@@ -991,15 +1051,17 @@ pub fn transcript_text(stdout: &str) -> String {
     }
 }
 
-/// Runs local speech-to-text (`voxtype` / `whisper-cli`) across voiced spans to produce
-/// timed caption cues with per-word highlight timing.
+/// Runs local speech-to-text across voiced spans to produce timed caption cues with
+/// per-word highlight timing: the warm `voxtype transcribe --json --words` first, falling
+/// back to `whisper-cli` / `whisper` when voxtype is missing or fails.
 pub fn transcribe_video_project(project: &VideoProject) -> Result<Vec<CaptionCue>, String> {
     if project.video_path.is_empty() || !Path::new(&project.video_path).exists() {
         return Err("source video file does not exist for transcription".into());
     }
-    let Some((engine, bin)) = find_stt_engine() else {
+    let mut engines = find_stt_engines();
+    if engines.is_empty() {
         return Err("No local speech-to-text tool found (install voxtype or whisper-cli)".into());
-    };
+    }
     let silences = analyze_video_project(
         project,
         &AnalyzeOptions {
@@ -1040,6 +1102,7 @@ pub fn transcribe_video_project(project: &VideoProject) -> Result<Vec<CaptionCue
     let audio_map = preferred_speech_audio_map(project);
 
     let mut all_words: Vec<CaptionWord> = Vec::new();
+    let mut all_precise = true;
     let mut last_err = None;
     let mut slice_counter = 0usize;
     for (idx, (start_ms, end_ms)) in spans.into_iter().enumerate() {
@@ -1112,8 +1175,15 @@ pub fn transcribe_video_project(project: &VideoProject) -> Result<Vec<CaptionCue
                 }
                 sub_wav
             };
-            match transcribe_wav_slice(engine, &bin, &wav, cs, ce) {
-                Ok((text, timed_words)) => {
+            let slice = transcribe_with_fallback(&mut engines, |engine, bin| {
+                transcribe_wav_slice(engine, bin, &wav, cs, ce)
+            });
+            match slice {
+                Ok(SliceTranscript {
+                    text,
+                    words: timed_words,
+                    precise,
+                }) => {
                     if !timed_words.is_empty() {
                         let joined: String = timed_words
                             .iter()
@@ -1121,6 +1191,7 @@ pub fn transcribe_video_project(project: &VideoProject) -> Result<Vec<CaptionCue
                             .collect::<Vec<_>>()
                             .join(" ");
                         if !is_hallucination_phrase(&joined) {
+                            all_precise &= precise;
                             stitch_overlapped_words(&mut all_words, timed_words);
                         }
                     } else if !text.is_empty() {
@@ -1129,6 +1200,7 @@ pub fn transcribe_video_project(project: &VideoProject) -> Result<Vec<CaptionCue
                                 .into_iter()
                                 .flat_map(|c| c.words)
                                 .collect();
+                        all_precise = false;
                         stitch_overlapped_words(&mut all_words, approx);
                     }
                 }
@@ -1136,7 +1208,11 @@ pub fn transcribe_video_project(project: &VideoProject) -> Result<Vec<CaptionCue
             }
         }
     }
-    let cues = build_caption_cues_from_words(all_words, 7, 0);
+    let cues = crate::voxtype::group_cues(
+        &all_words,
+        crate::voxtype::CueRules::for_timing(all_precise),
+        0,
+    );
     match last_err {
         Some(e) if cues.is_empty() => Err(e),
         _ => Ok(cues),
@@ -1387,5 +1463,58 @@ mod tests {
             "Thanks for watching the demo together"
         ));
         assert_eq!(transcript_text("Thanks for watching."), "");
+    }
+
+    #[test]
+    fn a_failing_voxtype_falls_back_to_whisper_for_the_rest_of_the_job() {
+        let mut engines = vec![
+            ("voxtype", std::path::PathBuf::from("/x/voxtype")),
+            ("whisper-cli", std::path::PathBuf::from("/x/whisper-cli")),
+        ];
+        let mut tried = Vec::new();
+        let first = transcribe_with_fallback(&mut engines, |engine, _| {
+            tried.push(engine.to_owned());
+            if engine == "voxtype" {
+                Err("voxtype failed: unexpected argument '--json'".into())
+            } else {
+                Ok(SliceTranscript {
+                    text: "hello there".into(),
+                    words: Vec::new(),
+                    precise: false,
+                })
+            }
+        });
+        assert_eq!(first.map(|t| t.text).ok().as_deref(), Some("hello there"));
+        assert_eq!(tried, ["voxtype", "whisper-cli"]);
+        assert_eq!(engines.len(), 1, "voxtype isn't asked again");
+
+        tried.clear();
+        let second = transcribe_with_fallback(&mut engines, |engine, _| {
+            tried.push(engine.to_owned());
+            Err("whisper-cli failed: no model".into())
+        });
+        assert!(second.is_err());
+        assert_eq!(tried, ["whisper-cli"]);
+        assert_eq!(engines.len(), 1, "the last engine stays for the next slice");
+
+        let mut warm = vec![("voxtype", std::path::PathBuf::from("/x/voxtype"))];
+        let ok = transcribe_with_fallback(&mut warm, |_, _| {
+            let t = crate::voxtype::parse_transcript(
+                r#"{"text":"Ship it.","timing_source":"tdt","words":[{"word":"Ship","start_ms":0,"end_ms":200},{"word":"it.","start_ms":210,"end_ms":400}]}"#,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(SliceTranscript {
+                text: t.text.clone(),
+                words: t.caption_words(1_000, 3_000),
+                precise: t.timing_source.is_precise(),
+            })
+        });
+        let ok = ok.unwrap_or_default();
+        assert!(ok.precise);
+        assert_eq!(ok.words[1].start_ms, 1_210);
+        assert!(
+            transcribe_with_fallback(&mut Vec::new(), |_, _| Ok(SliceTranscript::default()))
+                .is_err()
+        );
     }
 }

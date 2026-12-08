@@ -27,7 +27,22 @@ reaper agent patch vid-abc1234567 '{"keep_pause_near_ms": 8500, "transition": "d
 
 # 3. Hardware NVENC render (share | sharp | showcase | gif)
 reaper agent render vid-abc1234567 sharp 60
+
+# Drop a chapter into the take recording now, at its current moment (hotkeys, Shuush, agents)
+reaper note "Setup" --kind chapter --source shuush
+reaper note "fix the copy here" --todo
+reaper note "Intro" --kind chapter --project vid-abc1234567 --at 4000   # a saved take
+
+# Everything one capture has, in one read: manifest, OCR text, notes, chapters, captions
+reaper inspect ~/Pictures/Screenshots/shot.png --write   # --write keeps shot.png.reapercap
+reaper inspect vid-abc1234567
 ```
+
+### `.reapercap` manifests
+
+`<media>.reapercap` is a small JSON file beside a capture:
+`{"version": 1, "kind": "screenshot" | "recording", "media", "ocr_sidecar"?, "notes"?, "captions"?, "created_at", "dims"?: {"width", "height"}, "project_id"?, "duration_ms"?}`.
+A relative path is read against the manifest's folder and may not leave it; sidecars are read only by their own suffix (`.ocr.json`, `.jsonl`, `.vtt` / `.srt`). Without a manifest, `reaper inspect` finds `<media>.ocr.json`, `<stem>.notes.jsonl` (or `notes.jsonl` beside a video) and `<stem>.vtt` / `.srt` by name.
 
 ## One-Shot Declarative Video Composition (`compose`)
 
@@ -89,7 +104,9 @@ All endpoints require `X-Reaper-Token: <token>` (or `?token=<token>` for `/api/e
 | `POST` | `/api/clipboard/copy-file`       | Copies a confined file as `text/uri-list` (`file://...`) to Wayland clipboard                                   |
 | `GET`  | `/api/projects/:id/peaks`        | Returns 600-bucket normalized audio waveform peaks (generates on demand if missing)                             |
 | `GET`  | `/api/projects/:id/filmstrip`    | Timeline filmstrip grid `{cols,rows,count,tile_w,tile_h,interval_ms,path}` for one JPEG sprite (tile k = frame at k × interval_ms); made on first ask in one ffmpeg pass, 503 while making. Raw recording pixels: a take's redactions are **not** applied |
-| `POST` | `/api/projects/:id/transcribe`   | Runs local speech-to-text (`voxtype` / `whisper-cli`) and saves word-timed captions via CAS; `{"draft": true}` returns them unsaved |
+| `POST` | `/api/projects/:id/transcribe`   | Runs local speech-to-text and saves word-timed captions via CAS; `{"draft": true}` returns them unsaved. Prefers the warm `voxtype transcribe --json --words` (decoder word times from `tdt` / `rnnt` / `whisper`; `estimated` times break cues on length only), falling back to `whisper-cli` / `whisper` |
+| `POST` | `/api/notes`                     | Appends `{ kind: "chapter" \| "note" \| "todo" \| "marker", text, source?, project_id?, ts_ms? }` to the project's `<id>.notes.jsonl` (beside `<id>.reaper.json`); with no `project_id` it goes to the take recording now at its current moment (`409` when nothing records). Chapters become the take's chapter markers when it stops |
+| `GET`  | `/api/notes`                     | Notes and the chapter markers they make, for the take recording now or `?project_id=<id>`: `{ project_id, recording, notes, chapters }` |
 | `POST` | `/api/projects/:id/auto-zoom`    | Regenerates non-overlapping auto-zoom keyframes from recorded click telemetry                                   |
 | `POST` | `/api/projects/:id/render-frame` | Extracts a frame PNG at `t_ms` for visual inspection. Raw recording pixels: a take's redactions are **not** applied (exports always apply them) |
 | `POST` | `/api/projects/:id/demo-script`  | Writes scripted cursor/keystroke telemetry and regenerates auto-zooms                                           |
@@ -108,6 +125,6 @@ Supports `title`, `keep_pause_near_ms`, `transition` (`"cut"` | `"fade"` | `"dis
 
 `reaper-mcp` speaks JSON-RPC 2.0 over stdio and delegates mutations and exports through `reaper-bridge` when running (with offline fallback to `reaper-core`).
 
-- **Tools (14)**: `reaper_list_projects`, `reaper_get_project`, `reaper_patch_project`, `reaper_analyze_silences`, `reaper_transcribe`, `reaper_auto_zoom`, `reaper_render_contact_sheet`, `reaper_render_frame`, `reaper_scan_secrets`, `reaper_write_demo_script`, `reaper_export_video` (supports `async: true`), `reaper_export_status`, `reaper_export_cancel`, `reaper_record_status`.
+- **Tools (17)**: `reaper_inspect_capture` (a `.reapercap`, picture, video or project id in one read), `reaper_add_note`, `reaper_list_notes`, `reaper_list_projects`, `reaper_get_project`, `reaper_patch_project`, `reaper_analyze_silences`, `reaper_transcribe`, `reaper_auto_zoom`, `reaper_render_contact_sheet`, `reaper_render_frame`, `reaper_scan_secrets`, `reaper_write_demo_script`, `reaper_export_video` (supports `async: true`), `reaper_export_status`, `reaper_export_cancel`, `reaper_record_status`.
 - **Resources**: `reaper://projects`, `reaper://capabilities`, `reaper://projects/{id}/brief`, `reaper://projects/{id}/edl`.
 - **Prompts**: `polish-product-demo`, `cut-for-vertical-short`.

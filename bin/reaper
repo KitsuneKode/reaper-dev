@@ -521,6 +521,73 @@ agent_cmd() {
     esac
 }
 
+note_usage() {
+    echo "Usage: reaper note <text> [--kind chapter|note|todo|marker] [--project <id>] [--at <ms>] [--source <name>]" >&2
+}
+
+note_cmd() {
+    local kind="note" project="" at="" source="cli" text="" body
+    local -a words=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --kind|-k)
+                [ $# -ge 2 ] || { note_usage; return 2; }
+                kind=$2; shift 2 ;;
+            --chapter) kind="chapter"; shift ;;
+            --todo) kind="todo"; shift ;;
+            --project)
+                [ $# -ge 2 ] || { note_usage; return 2; }
+                project=$2; shift 2 ;;
+            --at)
+                [ $# -ge 2 ] || { note_usage; return 2; }
+                at=$2; shift 2 ;;
+            --source)
+                [ $# -ge 2 ] || { note_usage; return 2; }
+                source=$2; shift 2 ;;
+            --) shift; words+=("$@"); break ;;
+            -h|--help) note_usage; return 0 ;;
+            -*) note_usage; return 2 ;;
+            *) words+=("$1"); shift ;;
+        esac
+    done
+    case "$kind" in
+        chapter|note|todo|marker) ;;
+        *) note_usage; return 2 ;;
+    esac
+    if [ -n "$project" ] && [[ ! "$project" =~ ^[A-Za-z0-9_-]{1,128}$ ]]; then
+        echo "reaper: a project id is letters, digits, - and _" >&2
+        return 2
+    fi
+    if [ -n "$at" ] && [[ ! "$at" =~ ^[0-9]{1,15}$ ]]; then
+        echo "reaper: --at takes milliseconds into the recording" >&2
+        return 2
+    fi
+    if [[ ! "$source" =~ ^[a-z0-9_-]{1,32}$ ]]; then
+        echo "reaper: --source is a short lowercase name" >&2
+        return 2
+    fi
+    text="${words[*]:-}"
+    text=${text//[[:cntrl:]]/ }
+    body="{\"kind\":\"${kind}\",\"text\":\"$(json_escape "$text")\",\"source\":\"${source}\""
+    [ -n "$project" ] && body+=",\"project_id\":\"${project}\""
+    [ -n "$at" ] && body+=",\"ts_ms\":$((10#$at))"
+    body+="}"
+    api_call POST "/api/notes" "$body"
+}
+
+inspect_cmd() {
+    local mbin
+    if [ $# -eq 0 ]; then
+        echo "Usage: reaper inspect <capture.reapercap|picture|video|project-id> [--write]" >&2
+        return 2
+    fi
+    if ! mbin=$(resolve_bin reaper-mcp); then
+        echo "reaper: reaper-mcp not built (run: cd $ROOT && cargo build --release -p reaper-mcp)" >&2
+        return 1
+    fi
+    exec "$mbin" inspect "$@"
+}
+
 doctor_cmd() {
     local missing=0 ok_count=0 warn_count=0
     local c_bold="" c_dim="" c_green="" c_yellow="" c_red="" c_cyan="" c_reset=""
@@ -1132,6 +1199,12 @@ case "$cmd" in
     agent)
         agent_cmd "$@"
         ;;
+    note)
+        note_cmd "$@"
+        ;;
+    inspect)
+        inspect_cmd "$@"
+        ;;
     iphone-cam)
         if ibin=$(resolve_bin reaper-iphone-cam 2>/dev/null); then
             exec "$ibin" "$@"
@@ -1148,7 +1221,7 @@ case "$cmd" in
                 -d "{\"button\":\"${1:-left}\"}" >/dev/null 2>&1 || true
         ;;
     *)
-        echo "Usage: reaper-studio [pill|shot|scroll-shot|pins|last|ocr|pause|resume|toggle-pause|toggle-record|record-region|stop|studio|status|setup|bridge|bridge-fg|warm|mcp|doctor|install|agent|iphone-cam|click]" >&2
+        echo "Usage: reaper-studio [pill|shot|scroll-shot|pins|last|ocr|pause|resume|toggle-pause|toggle-record|record-region|stop|studio|status|setup|bridge|bridge-fg|warm|mcp|doctor|install|agent|note|inspect|iphone-cam|click]" >&2
         exit 2
         ;;
 esac
